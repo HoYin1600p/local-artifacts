@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from local_artifacts.bridge.discovery import is_batch_shim
 from local_artifacts.bridge.prompt_builder import build_wake_prompt
 from local_artifacts.bridge.state_store import BridgeStateStore
 from local_artifacts.core.config import BridgePolicy
@@ -67,7 +68,7 @@ class DeliveryDispatcher:
 
         self._binding_locks: dict[str, asyncio.Lock] = {}
         self._binding_lock_refs: dict[str, int] = {}
-        self._active_leases: dict[str, _ActiveLease] = {}
+        self._active_leases: dict[tuple[str, str], _ActiveLease] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -79,8 +80,6 @@ class DeliveryDispatcher:
         path = adapter.probe_binary()
         if path is None:
             return False
-        from local_artifacts.bridge.discovery import is_batch_shim
-
         return not is_batch_shim(path)
 
     def available_harnesses(self) -> list[Harness]:
@@ -108,13 +107,13 @@ class DeliveryDispatcher:
 
     def handle_lease_lost(self, delivery_id: str, lease_id: str) -> None:
         """Stop lease heartbeat immediately when server reports ``delivery.lease_lost``."""
-        active = self._active_leases.get(delivery_id)
-        if active is None or active.lease_id != lease_id:
+        active = self._active_leases.get((delivery_id, lease_id))
+        if active is None:
             return
         active.lost.set()
         if active.heartbeat_task is not None and not active.heartbeat_task.done():
             active.heartbeat_task.cancel()
-        logger.warning("Lease lost for delivery_id=%s", delivery_id)
+        logger.warning("Lease lost for delivery_id=%s lease_id=%s", delivery_id, lease_id)
 
     def submit_dispatch(self, frame: DeliveryDispatchFrame) -> asyncio.Task[None]:
         """Schedule dispatch handling in the background and track the task."""
@@ -157,7 +156,7 @@ class DeliveryDispatcher:
                 resolved_session_id=resolved_session_id,
                 expected_binding_revision=expected_binding_revision,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - user/transport callback boundary
             logger.warning("ACK send failed for delivery_id=%s: %s", delivery_id, type(exc).__name__)
         if not ok:
             await self._state.enqueue_pending_ack(
@@ -186,7 +185,7 @@ class DeliveryDispatcher:
                 uncertain=uncertain,
                 error=error,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - user/transport callback boundary
             logger.warning("NACK send failed for delivery_id=%s: %s", delivery_id, type(exc).__name__)
         if not ok:
             await self._state.enqueue_pending_nack(
@@ -212,7 +211,13 @@ class DeliveryDispatcher:
                     break
                 try:
                     alive = await self._send_heartbeat(active.delivery_id, active.lease_id)
-                except Exception:
+                except Exception:  # noqa: BLE001 - treat unexpected transient callback error as retryable
+                    logger.warning(
+                        "Unexpected error in heartbeat loop for delivery_id=%s lease_id=%s",
+                        active.delivery_id,
+                        active.lease_id,
+                        exc_info=True,
+                    )
                     alive = True
                 if not alive:
                     active.lost.set()
@@ -227,8 +232,9 @@ class DeliveryDispatcher:
 
         # Start lease heartbeat immediately upon receipt so frames waiting behind an active
         # turn on the same binding do not lose their lease while queued locally.
+        lease_key = (delivery_id, lease_id)
         active = _ActiveLease(delivery_id=delivery_id, lease_id=lease_id)
-        self._active_leases[delivery_id] = active
+        self._active_leases[lease_key] = active
         hb_task = asyncio.create_task(self._heartbeat_loop(active))
         active.heartbeat_task = hb_task
 
@@ -249,8 +255,8 @@ class DeliveryDispatcher:
             if not hb_task.done():
                 hb_task.cancel()
             await asyncio.gather(hb_task, return_exceptions=True)
-            if self._active_leases.get(delivery_id) is active:
-                self._active_leases.pop(delivery_id, None)
+            if self._active_leases.get(lease_key) is active:
+                self._active_leases.pop(lease_key, None)
 
     async def _dispatch_locked(self, frame: DeliveryDispatchFrame) -> None:
         delivery_id = frame.delivery_id

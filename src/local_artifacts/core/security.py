@@ -8,14 +8,15 @@ import json
 import re
 import secrets
 import time
+import unicodedata
 from typing import Any
 
-# C0 control chars except \t, \n, \r, plus DEL and bidi isolate/override chars
+# C0/C1 control chars (except \t, \n, \r), DEL, bidi/invisible marks, line separators, and Unicode Tag block
 _CONTROL_AND_BIDI_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]"
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u0085\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]"
 )
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_CLOSING_ARTIFACT_TAG_RE = re.compile(r"</\s*artifact_", re.IGNORECASE)
+_CLOSING_ARTIFACT_TAG_RE = re.compile(r"<\s*/\s*artifact_", re.IGNORECASE)
 _OPENING_ARTIFACT_TAG_RE = re.compile(r"<\s*artifact_", re.IGNORECASE)
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -97,10 +98,23 @@ def verify_csrf_token(
     return constant_time_equals(token, expected)
 
 
-def sign_session_cookie(secret: str, subject: str, *, issued_at_sec: int | None = None) -> str:
+def _derive_session_key(secret: str, extra_secret: str = "") -> bytes:
+    if not extra_secret:
+        return secret.encode("utf-8")
+    return hashlib.sha256(f"{secret}:session:{extra_secret}".encode("utf-8")).digest()
+
+
+def sign_session_cookie(
+    secret: str,
+    subject: str,
+    *,
+    issued_at_sec: int | None = None,
+    extra_secret: str = "",
+) -> str:
     ts = int(time.time()) if issued_at_sec is None else int(issued_at_sec)
     msg = f"browser:{subject}:{ts}"
-    sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    key = _derive_session_key(secret, extra_secret)
+    sig = hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{ts}.{sig}"
 
 
@@ -111,6 +125,7 @@ def verify_session_cookie(
     *,
     ttl_sec: int = 86_400 * 7,
     now_sec: int | None = None,
+    extra_secret: str = "",
 ) -> bool:
     if not secret or not cookie_val or "." not in cookie_val:
         return False
@@ -121,7 +136,7 @@ def verify_session_cookie(
     current = int(time.time()) if now_sec is None else int(now_sec)
     if ts > current + 60 or current - ts > ttl_sec:
         return False
-    expected = sign_session_cookie(secret, subject, issued_at_sec=ts)
+    expected = sign_session_cookie(secret, subject, issued_at_sec=ts, extra_secret=extra_secret)
     return constant_time_equals(cookie_val, expected)
 
 
@@ -138,8 +153,10 @@ def escape_script_json(value: Any) -> str:
 
 
 def strip_control_chars(text: str) -> str:
-    """Strip ANSI escape sequences, unsafe C0 controls, and bidi overrides."""
-    return _CONTROL_AND_BIDI_RE.sub("", _ANSI_ESCAPE_RE.sub("", text))
+    """NFKC-normalize and strip ANSI escapes, C0/C1 controls, bidi/invisible marks, and tag chars."""
+    normalized = unicodedata.normalize("NFKC", text)
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", _ANSI_ESCAPE_RE.sub("", normalized))
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) not in {"Cf", "Zl", "Zp"})
 
 
 def escape_prompt_xml(text: str) -> str:
@@ -148,6 +165,13 @@ def escape_prompt_xml(text: str) -> str:
     cleaned = _CLOSING_ARTIFACT_TAG_RE.sub(r"<\\/artifact_", cleaned)
     cleaned = _OPENING_ARTIFACT_TAG_RE.sub("<artifact\\_", cleaned)
     return cleaned
+
+
+def escape_prompt_json(value: Any) -> str:
+    """Serialize JSON safely for embedding inside an ``<artifact_event>`` block."""
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    cleaned = strip_control_chars(raw)
+    return cleaned.replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def rfc7396_merge_patch(target: Any, patch: Any) -> Any:

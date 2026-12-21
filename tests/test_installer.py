@@ -10,9 +10,11 @@ from pathlib import Path
 
 from local_artifacts.mcp_client.installer import (
     MANIFEST_FILENAME,
+    detect_installed_harnesses,
     install_harnesses,
     resolve_harness_home,
 )
+from local_artifacts.mcp_client.yaml_patcher import patch_hermes_yaml, yaml_quote
 
 
 def _homes(tmp_path: Path) -> dict[str, Path]:
@@ -27,7 +29,6 @@ def test_install_all_harnesses_preserves_existing_configs_and_creates_backups(tm
     homes = _homes(tmp_path)
     fake_exe = tmp_path / "venv" / "local-artifacts-mcp.exe"
 
-    # Pre-populate unrelated entries in all 3 harness configs
     ag_cfg = homes["antigravity"] / "mcp_config.json"
     ag_cfg.parent.mkdir(parents=True)
     ag_original = json.dumps({"mcpServers": {"other-tool": {"command": "other", "args": ["--x"]}}}, indent=2) + "\n"
@@ -40,8 +41,8 @@ def test_install_all_harnesses_preserves_existing_configs_and_creates_backups(tm
         "model: default\n"
         "mcp_servers:\n"
         "  existing-srv:\n"
-        "    command: \"/usr/bin/existing\"\n"
-        "    args: [\"--flag\"]\n"
+        '    command: "/usr/bin/existing"\n'
+        '    args: ["--flag"]\n'
         "logging:\n"
         "  level: info\n"
     )
@@ -49,7 +50,7 @@ def test_install_all_harnesses_preserves_existing_configs_and_creates_backups(tm
 
     codex_cfg = homes["codex"] / "config.toml"
     codex_cfg.parent.mkdir(parents=True)
-    codex_original = 'model = "o4-mini"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n'
+    codex_original = '# top comment\nmodel = "o4-mini"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n'
     codex_cfg.write_text(codex_original, encoding="utf-8")
 
     results = install_harnesses(
@@ -58,31 +59,27 @@ def test_install_all_harnesses_preserves_existing_configs_and_creates_backups(tm
         mcp_command=fake_exe,
     )
     assert all(r["ok"] and r["changed"] and not r["skipped"] for r in results.values())
+    assert "comments" in (results["codex"]["warning"] or "").lower()
 
-    # Backups match original contents byte-for-byte
     assert ag_cfg.with_name("mcp_config.json.bak").read_text(encoding="utf-8") == ag_original
     assert hermes_cfg.with_name("config.yaml.bak").read_text(encoding="utf-8") == hermes_original
     assert codex_cfg.with_name("config.toml.bak").read_text(encoding="utf-8") == codex_original
 
-    # Antigravity preserved sibling
     ag_data = json.loads(ag_cfg.read_text(encoding="utf-8"))
     assert ag_data["mcpServers"]["other-tool"] == {"command": "other", "args": ["--x"]}
     assert ag_data["mcpServers"]["local-artifacts"] == {"command": str(fake_exe), "args": []}
 
-    # Hermes preserved comment, unrelated keys, sibling MCP server, and quoted Windows path
     hermes_text = hermes_cfg.read_text(encoding="utf-8")
     assert "# Hermes user config" in hermes_text
     assert "existing-srv:" in hermes_text
     assert "logging:\n  level: info" in hermes_text
-    assert f"command: {json.dumps(str(fake_exe))}" in hermes_text
+    assert f"command: {yaml_quote(str(fake_exe))}" in hermes_text
 
-    # Codex preserved top-level key and sibling MCP table
     codex_data = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
     assert codex_data["model"] == "o4-mini"
     assert codex_data["mcp_servers"]["other"] == {"command": "other", "args": []}
     assert codex_data["mcp_servers"]["local-artifacts"] == {"command": str(fake_exe), "args": []}
 
-    # Skill files + manifest installed for all harnesses
     for name in ("antigravity", "hermes", "codex"):
         skill_dir = homes[name] / "skills" / "local-artifacts"
         assert (skill_dir / "SKILL.md").is_file()
@@ -90,7 +87,6 @@ def test_install_all_harnesses_preserves_existing_configs_and_creates_backups(tm
         manifest = json.loads((skill_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
         assert set(manifest["files"].keys()) == {"SKILL.md", "authoring-reference.md"}
 
-    # Idempotent second run: zero changes
     second = install_harnesses(
         ["antigravity", "hermes", "codex"],
         harness_homes=homes,
@@ -100,14 +96,12 @@ def test_install_all_harnesses_preserves_existing_configs_and_creates_backups(tm
 
 
 def test_hermes_yaml_empty_and_missing_sections(tmp_path: Path) -> None:
-    # Missing file
     h1 = tmp_path / "h1"
     install_harnesses(["hermes"], harness_homes={"hermes": h1}, mcp_command="/opt/venv/bin/local-artifacts-mcp")
     t1 = (h1 / "config.yaml").read_text(encoding="utf-8")
     assert "mcp_servers:" in t1
     assert "local-artifacts:" in t1
 
-    # Inline empty mapping
     h2 = tmp_path / "h2"
     h2.mkdir(parents=True)
     (h2 / "config.yaml").write_text("theme: dark\nmcp_servers: {}\n", encoding="utf-8")
@@ -116,6 +110,68 @@ def test_hermes_yaml_empty_and_missing_sections(tmp_path: Path) -> None:
     assert "theme: dark" in t2
     assert "mcp_servers: {}" not in t2
     assert "local-artifacts:" in t2
+
+
+def test_hermes_yaml_sole_entry_uninstall_quoted_key_and_preserve_subkeys() -> None:
+    # Sole entry uninstall emits `mcp_servers: {}` instead of bare `mcp_servers:`
+    sole = (
+        "model: default\n"
+        "mcp_servers:\n"
+        "  local-artifacts:\n"
+        '    command: "/old/bin/local-artifacts-mcp"\n'
+        "    args: []\n"
+        "\n"
+        "logging:\n"
+        "  level: info\n"
+    )
+    removed, changed = patch_hermes_yaml(sole, "", uninstall=True)
+    assert changed is True
+    assert "mcp_servers: {}\n" in removed
+    assert "local-artifacts" not in removed
+    assert "logging:\n  level: info\n" in removed
+
+    # Quoted `"mcp_servers":` key works on install, update, and uninstall
+    quoted = 'theme: dark\n"mcp_servers": {}\n'
+    installed, ch1 = patch_hermes_yaml(quoted, "/opt/bin/la-mcp", uninstall=False)
+    assert ch1 is True
+    assert '"mcp_servers":\n' in installed
+    assert "local-artifacts:" in installed
+
+    uninstalled, ch2 = patch_hermes_yaml(installed, "", uninstall=True)
+    assert ch2 is True
+    assert '"mcp_servers": {}\n' in uninstalled
+
+    # Unknown user subkeys (`env:`, `timeout:`) are preserved on command update
+    with_extras = (
+        "mcp_servers:\n"
+        "  local-artifacts:\n"
+        '    command: "/old/bin/local-artifacts-mcp"\n'
+        "    args: []\n"
+        "    timeout: 45\n"
+        "    env:\n"
+        '      LOCAL_ARTIFACTS_URL: "https://example.ts.net"\n'
+        "      CUSTOM_FLAG: '1'\n"
+    )
+    updated, ch3 = patch_hermes_yaml(with_extras, "/new/bin/local-artifacts-mcp", uninstall=False)
+    assert ch3 is True
+    assert 'command: "/new/bin/local-artifacts-mcp"' in updated
+    assert "timeout: 45" in updated
+    assert "env:\n" in updated
+    assert 'LOCAL_ARTIFACTS_URL: "https://example.ts.net"' in updated
+    assert "CUSTOM_FLAG: '1'" in updated
+
+    # Idempotent re-run
+    updated_again, ch4 = patch_hermes_yaml(updated, "/new/bin/local-artifacts-mcp", uninstall=False)
+    assert ch4 is False
+    assert updated_again == updated
+
+
+def test_yaml_quote_escapes_yaml11_line_breaks() -> None:
+    quoted = yaml_quote("a\u0085b\u2028c\u2029d")
+    assert "\\u0085" in quoted
+    assert "\\u2028" in quoted
+    assert "\\u2029" in quoted
+    assert quoted.isascii()
 
 
 def test_dry_run_does_not_touch_disk(tmp_path: Path) -> None:
@@ -140,32 +196,29 @@ def test_refuses_overwrite_of_user_modified_skill_without_force(tmp_path: Path) 
     custom_text = skill_md.read_text(encoding="utf-8") + "\n# User customization\n"
     skill_md.write_text(custom_text, encoding="utf-8")
 
-    # Without force -> refused and user edit preserved
     res = install_harnesses(["antigravity"], harness_homes=homes, mcp_command=exe)
     assert res["antigravity"]["skipped"] is True
     assert res["antigravity"]["ok"] is False
     assert "--force" in res["antigravity"]["warning"]
     assert skill_md.read_text(encoding="utf-8") == custom_text
 
-    # With force -> overwritten cleanly
     res_force = install_harnesses(["antigravity"], harness_homes=homes, mcp_command=exe, force=True)
     assert res_force["antigravity"]["ok"] is True
     assert res_force["antigravity"]["skipped"] is False
     assert "# User customization" not in skill_md.read_text(encoding="utf-8")
 
 
-def test_uninstall_removes_only_local_artifacts(tmp_path: Path) -> None:
+def test_uninstall_removes_only_local_artifacts_and_preserves_untracked_files(tmp_path: Path) -> None:
     homes = _homes(tmp_path)
     exe = "/opt/bin/local-artifacts-mcp"
 
-    # Seed siblings
     (homes["antigravity"]).mkdir(parents=True)
     (homes["antigravity"] / "mcp_config.json").write_text(
         json.dumps({"mcpServers": {"keep-me": {"command": "keep", "args": []}}}), encoding="utf-8"
     )
     (homes["hermes"]).mkdir(parents=True)
     (homes["hermes"] / "config.yaml").write_text(
-        "mcp_servers:\n  keep-me:\n    command: \"keep\"\n    args: []\n", encoding="utf-8"
+        'mcp_servers:\n  keep-me:\n    command: "keep"\n    args: []\n', encoding="utf-8"
     )
     (homes["codex"]).mkdir(parents=True)
     (homes["codex"] / "config.toml").write_text(
@@ -173,10 +226,14 @@ def test_uninstall_removes_only_local_artifacts(tmp_path: Path) -> None:
     )
 
     install_harnesses(["antigravity", "hermes", "codex"], harness_homes=homes, mcp_command=exe)
+
+    # Add an untracked user file inside Codex skill dir
+    untracked = homes["codex"] / "skills" / "local-artifacts" / "user-notes.md"
+    untracked.write_text("# My personal notes\n", encoding="utf-8")
+
     unres = install_harnesses(["antigravity", "hermes", "codex"], harness_homes=homes, uninstall=True)
     assert all(r["ok"] and r["changed"] for r in unres.values())
 
-    # Siblings preserved; local-artifacts removed; skill dirs deleted
     ag = json.loads((homes["antigravity"] / "mcp_config.json").read_text(encoding="utf-8"))
     assert "local-artifacts" not in ag["mcpServers"]
     assert "keep-me" in ag["mcpServers"]
@@ -189,8 +246,43 @@ def test_uninstall_removes_only_local_artifacts(tmp_path: Path) -> None:
     assert "local-artifacts" not in cx["mcp_servers"]
     assert "keep-me" in cx["mcp_servers"]
 
-    for name in ("antigravity", "hermes", "codex"):
-        assert not (homes[name] / "skills" / "local-artifacts").exists()
+    # Empty skill dirs removed; Codex dir kept with user-notes.md intact
+    assert not (homes["antigravity"] / "skills" / "local-artifacts").exists()
+    assert not (homes["hermes"] / "skills" / "local-artifacts").exists()
+    codex_skill_dir = homes["codex"] / "skills" / "local-artifacts"
+    assert codex_skill_dir.is_dir()
+    assert untracked.read_text(encoding="utf-8") == "# My personal notes\n"
+    assert not (codex_skill_dir / "SKILL.md").exists()
+    assert not (codex_skill_dir / MANIFEST_FILENAME).exists()
+    assert "user-notes.md" in (unres["codex"]["warning"] or "")
+
+
+def test_detect_installed_harnesses(tmp_path: Path) -> None:
+    homes = _homes(tmp_path)
+    homes["codex"].mkdir(parents=True)
+    detected = detect_installed_harnesses(overrides=homes)
+    assert detected == ["codex"]
+
+
+def test_codex_symlink_target_preserved(tmp_path: Path) -> None:
+    homes = _homes(tmp_path)
+    homes["codex"].mkdir(parents=True)
+    target = tmp_path / "dotfiles" / "codex.toml"
+    target.parent.mkdir(parents=True)
+    target.write_text('model = "o4-mini"\n', encoding="utf-8")
+    link_path = homes["codex"] / "config.toml"
+    try:
+        link_path.symlink_to(target)
+    except OSError:
+        # Windows without Developer Mode / symlink privilege
+        return
+
+    res = install_harnesses(["codex"], harness_homes=homes, mcp_command="/opt/bin/local-artifacts-mcp")
+    assert res["codex"]["ok"] is True
+    assert link_path.is_symlink()
+    assert "symlink" in (res["codex"]["warning"] or "").lower()
+    data = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert data["mcp_servers"]["local-artifacts"]["command"] == "/opt/bin/local-artifacts-mcp"
 
 
 def test_resolve_harness_home_env_overrides(tmp_path: Path) -> None:
@@ -224,6 +316,10 @@ def test_packaged_skills_are_portable_and_complete() -> None:
         assert lib in ref
     assert "100dvh" in ref
     assert "16px" in ref
+    assert "viewport-fit=cover" in ref
+    assert "--la-accent-text" in ref
+    assert "artifactVersion" in ref
+    assert "timestamp" in ref
 
     docs = [ref]
     for harness in ("antigravity", "hermes", "codex"):
@@ -232,6 +328,9 @@ def test_packaged_skills_are_portable_and_complete() -> None:
         assert "reply_to_artifact" in text
         assert "update_artifact" in text
         assert "ack_event_id" in text
+        if harness == "hermes":
+            assert "local-artifacts publish" in text
+            assert "${HERMES_SESSION_ID}" in text
         docs.append(text)
 
     combined = "\n".join(docs)
@@ -269,20 +368,17 @@ def test_uninstall_preserves_yaml_sibling_comment_and_guards_modified_skills(tmp
     custom_text = skill_md.read_text(encoding="utf-8") + "\n# User edit\n"
     skill_md.write_text(custom_text, encoding="utf-8")
 
-    # Without --force, uninstall refuses to delete the modified skill dir
     res = install_harnesses(["hermes"], harness_homes=homes, uninstall=True, force=False)
     assert res["hermes"]["skipped"] is True
     assert res["hermes"]["ok"] is False
     assert "--force" in res["hermes"]["warning"]
     assert skill_md.read_text(encoding="utf-8") == custom_text
 
-    # Sibling comment above keep-me was preserved verbatim
     hm_text = hermes_cfg.read_text(encoding="utf-8")
     assert "local-artifacts:" not in hm_text
     assert "  # Sibling server comment must stay\n" in hm_text
     assert "  keep-me:\n" in hm_text
 
-    # With --force, modified skill dir is removed
     res_force = install_harnesses(["hermes"], harness_homes=homes, uninstall=True, force=True)
     assert res_force["hermes"]["ok"] is True
     assert not (homes["hermes"] / "skills" / "local-artifacts").exists()

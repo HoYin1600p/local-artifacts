@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import deque
+import logging
+from collections import OrderedDict, deque
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -23,10 +24,13 @@ from local_artifacts.core.security import (
 if TYPE_CHECKING:
     from local_artifacts.server.db import ArtifactDatabase
 
+logger = logging.getLogger(__name__)
+
 BROWSER_SESSION_COOKIE_NAME = "la_session"
 BROWSER_SESSION_SUBJECT = "browser_user"
 CSRF_HEADER_NAME = "X-Artifact-CSRF"
 TAILSCALE_LOGIN_HEADER = "Tailscale-User-Login"
+DEFAULT_MAX_RATE_LIMIT_KEYS = 4096
 
 
 def extract_bearer_token(headers: object) -> str:
@@ -43,11 +47,36 @@ def extract_bearer_token(headers: object) -> str:
 
 
 def require_agent_auth(request: Request, config: ServerConfig) -> str:
-    """Validate Bearer token for agent REST endpoints."""
+    """Validate global Bearer token for agent REST endpoints."""
     token = extract_bearer_token(request.headers)
     if not config.agent_token or not constant_time_equals(token, config.agent_token):
         raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Valid agent bearer token required.")
     return "agent"
+
+
+async def resolve_agent_identity(
+    request: Request,
+    config: ServerConfig,
+    db: ArtifactDatabase,
+) -> tuple[str, str | None]:
+    """Authenticate an agent call, returning ``(actor, scoped_client_id_or_none)``.
+
+    Global ``config.agent_token`` returns ``("agent", None)`` with full single-user access.
+    Per-client tokens (from ``config.client_agent_tokens`` or ``bridge_clients.agent_token_hash``)
+    return ``(f"agent:{client_id}", client_id)`` scoped strictly to that client's artifacts.
+    """
+    token = extract_bearer_token(request.headers)
+    if not token:
+        raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Valid agent bearer token required.")
+    if config.agent_token and constant_time_equals(token, config.agent_token):
+        return "agent", None
+    for cid, client_tok in config.client_agent_tokens.items():
+        if client_tok and constant_time_equals(token, client_tok):
+            return f"agent:{cid}", cid
+    db_cid = await db.authenticate_client_agent_token(token)
+    if db_cid:
+        return f"agent:{db_cid}", db_cid
+    raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Valid agent bearer token required.")
 
 
 def require_admin_auth(request: Request, config: ServerConfig) -> str:
@@ -87,6 +116,27 @@ async def authenticate_bridge_websocket(websocket: WebSocket, db: ArtifactDataba
     return await db.authenticate_bridge_token(token)
 
 
+async def is_any_valid_bearer(
+    request: Request,
+    config: ServerConfig,
+    db: ArtifactDatabase,
+) -> bool:
+    """Return True if the request carries a valid agent, client-agent, admin, or bridge token."""
+    token = extract_bearer_token(request.headers)
+    if not token:
+        return False
+    if config.agent_token and constant_time_equals(token, config.agent_token):
+        return True
+    if config.admin_token and constant_time_equals(token, config.admin_token):
+        return True
+    for client_tok in config.client_agent_tokens.values():
+        if client_tok and constant_time_equals(token, client_tok):
+            return True
+    if await db.authenticate_bridge_token(token):
+        return True
+    return bool(await db.authenticate_client_agent_token(token))
+
+
 def authenticate_browser_request(
     request: Request,
     config: ServerConfig,
@@ -104,13 +154,17 @@ def authenticate_browser_request(
                 ErrorCode.UNAUTHORIZED,
                 f"Missing required {TAILSCALE_LOGIN_HEADER} header.",
             )
-        if config.allowed_tailscale_users:
-            allowed = {u.strip().lower() for u in config.allowed_tailscale_users if u.strip()}
-            if login not in allowed:
-                raise LocalArtifactsError(
-                    ErrorCode.FORBIDDEN_USER,
-                    f"User {login!r} is not permitted to access this server.",
-                )
+        allowed = {u.strip().lower() for u in config.allowed_tailscale_users if u.strip()}
+        if not allowed:
+            raise LocalArtifactsError(
+                ErrorCode.FORBIDDEN_USER,
+                "Tailscale user allowlist is empty; access denied.",
+            )
+        if "*" not in allowed and login not in allowed:
+            raise LocalArtifactsError(
+                ErrorCode.FORBIDDEN_USER,
+                f"User {login!r} is not permitted to access this server.",
+            )
         return f"ts:{login}"
 
     if config.auth_mode == AuthMode.BEARER_ONLY:
@@ -121,6 +175,7 @@ def authenticate_browser_request(
             BROWSER_SESSION_SUBJECT,
             ttl_sec=config.csrf_ttl_sec * 7,
             now_sec=now_sec,
+            extra_secret=config.browser_token,
         ):
             return f"bearer:{BROWSER_SESSION_SUBJECT}"
         # Only accept browser_token — never agent_token or bridge tokens.
@@ -142,6 +197,7 @@ def issue_browser_session_cookie(config: ServerConfig, clock: Clock | None = Non
         config.csrf_secret,
         BROWSER_SESSION_SUBJECT,
         issued_at_sec=clk.now_ms() // 1000,
+        extra_secret=config.browser_token,
     )
 
 
@@ -195,7 +251,7 @@ def verify_browser_csrf(
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe sliding-window rate limiter backed by an injectable Clock."""
+    """Thread-safe LRU-bounded sliding-window rate limiter backed by an injectable Clock."""
 
     def __init__(
         self,
@@ -203,11 +259,13 @@ class SlidingWindowRateLimiter:
         window_ms: int = 60_000,
         *,
         clock: Clock | None = None,
+        max_keys: int = DEFAULT_MAX_RATE_LIMIT_KEYS,
     ) -> None:
         self.max_events = max(1, int(max_events))
         self.window_ms = max(1, int(window_ms))
+        self.max_keys = max(1, int(max_keys))
         self.clock: Clock = clock or SystemClock()
-        self._buckets: dict[str, deque[int]] = {}
+        self._buckets: OrderedDict[str, deque[int]] = OrderedDict()
         self._lock = Lock()
 
     def allow(self, key: str) -> bool:
@@ -221,19 +279,22 @@ class SlidingWindowRateLimiter:
                 if not dq:
                     self._buckets.pop(key, None)
                     dq = None
+                else:
+                    self._buckets.move_to_end(key)
             if dq is None:
                 dq = deque()
                 self._buckets[key] = dq
             if len(dq) >= self.max_events:
                 return False
             dq.append(now_ms)
-            # Periodically prune completely expired buckets to bound memory.
-            if len(self._buckets) > 1024:
+            if len(self._buckets) > self.max_keys:
                 expired_keys = [
                     k for k, b in self._buckets.items() if not b or b[-1] <= cutoff
                 ]
                 for k in expired_keys:
                     self._buckets.pop(k, None)
+                while len(self._buckets) > self.max_keys:
+                    self._buckets.popitem(last=False)
             return True
 
     def check(self, key: str) -> None:

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="{{THEME}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -8,9 +8,9 @@
   <link rel="stylesheet" href="/static/host.css">
 </head>
 <body class="login-page">
-  <form id="login-form" class="login-card">
-    <h1 style="margin: 0; font-size: 20px;">Local Artifacts</h1>
-    <p style="margin: 0; color: var(--muted); font-size: 14px;">
+  <form id="login-form" class="login-card" data-next-url="{{NEXT_URL_ATTR}}">
+    <h1 class="login-title">Local Artifacts</h1>
+    <p class="login-subtitle">
       Enter your browser access token to start a session.
     </p>
     <input
@@ -19,63 +19,13 @@
       type="password"
       autocomplete="current-password"
       placeholder="Browser token"
+      aria-label="Browser access token"
       required
     >
-    <div id="login-error" class="badge badge-err" hidden>Invalid token</div>
-    <button type="submit" class="btn btn-primary" style="min-height: 44px;">Sign in</button>
+    <div id="login-error" class="badge badge-err" role="alert" aria-live="assertive" hidden>Invalid token</div>
+    <button type="submit" class="btn btn-primary login-submit">Sign in</button>
   </form>
 
-  <script>
-    (function () {
-      "use strict";
-      var form = document.getElementById("login-form");
-      var input = document.getElementById("browser-token");
-      var errEl = document.getElementById("login-error");
-      var nextUrl = {{NEXT_URL_JSON}};
-
-      function isSafeNext(raw) {
-        if (!raw || typeof raw !== "string") {
-          return false;
-        }
-        if (raw.charAt(0) !== "/" || raw.indexOf("//") === 0 || raw.indexOf("\\") !== -1) {
-          return false;
-        }
-        for (var i = 0; i < raw.length; i++) {
-          var code = raw.charCodeAt(i);
-          if (code < 0x20 || code === 0x7f) {
-            return false;
-          }
-        }
-        try {
-          var parsed = new URL(raw, window.location.origin);
-          return parsed.origin === window.location.origin;
-        } catch (_e) {
-          return false;
-        }
-      }
-
-      form.addEventListener("submit", async function (ev) {
-        ev.preventDefault();
-        errEl.hidden = true;
-        try {
-          var resp = await fetch("/api/v1/browser/auth/session", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: input.value }),
-          });
-          if (!resp.ok) {
-            errEl.textContent = "Sign-in failed (HTTP " + resp.status + ")";
-            errEl.hidden = false;
-            return;
-          }
-          window.location.href = isSafeNext(nextUrl) ? nextUrl : "/";
-        } catch (_err) {
-          errEl.textContent = "Network error";
-          errEl.hidden = false;
-        }
-      });
-    })();
-  </script>
+  <script src="/static/login.js"></script>
 </body>
 </html>

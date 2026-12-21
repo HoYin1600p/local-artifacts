@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=@SERVICE_USER@
-Group=@SERVICE_USER@
+Group=@SERVICE_GROUP@
 EnvironmentFile=@ENV_FILE@
 WorkingDirectory=@WORK_DIR@
 StateDirectory=local-artifacts
@@ -20,7 +20,7 @@ TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
+@PROTECT_HOME_DIRECTIVES@
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true

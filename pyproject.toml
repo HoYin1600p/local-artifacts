@@ -26,6 +26,11 @@ dependencies = [
     "tomli-w>=1.1.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/HoYin1600p/local-artifacts"
+Repository = "https://github.com/HoYin1600p/local-artifacts"
+Issues = "https://github.com/HoYin1600p/local-artifacts/issues"
+
 [project.optional-dependencies]
 server = [
     "fastapi>=0.115.0",
@@ -79,3 +84,14 @@ addopts = "-q"
 markers = [
     "integration: end-to-end tests spanning server, bridge, and fake harnesses",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "SIM", "PYI", "BLE", "S110", "PLC", "TRY004"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S110", "BLE001"]

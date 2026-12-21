@@ -10,6 +10,7 @@ from local_artifacts.bridge.adapters.base import (
     is_cwd_allowed,
     is_profile_allowed,
     is_project_allowed,
+    resolve_allowed_cwd,
     run_bounded_subprocess,
     sanitized_child_env,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "is_cwd_allowed",
     "is_profile_allowed",
     "is_project_allowed",
+    "resolve_allowed_cwd",
     "run_bounded_subprocess",
     "sanitized_child_env",
 ]

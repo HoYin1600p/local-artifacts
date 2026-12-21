@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{status}] platform={result.get('platform')} service={result.get('service_path')}")
         for action in result.get("actions", []):
             print(f"  - {action}")
+        for warning in result.get("warnings", []):
+            print(f"  ! Warning: {warning}", file=sys.stderr)
         if result.get("started"):
             print("  - Bridge service started.")
         if result.get("error"):

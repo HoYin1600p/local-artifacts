@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=@WORK_DIR@
 Environment=PYTHONUNBUFFERED=1
+Environment="PATH=@USER_PATH@"
 Environment="LOCAL_ARTIFACTS_CONFIG=@CONFIG_PATH@"
 ExecStart="@PYTHON_EXEC@" -m local_artifacts.bridge.main
 Restart=always

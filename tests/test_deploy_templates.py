@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+
 from local_artifacts import deploy_manager
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -27,9 +29,33 @@ def test_render_systemd_server_unit() -> None:
     assert "NoNewPrivileges=true" in rendered
     assert "PrivateTmp=true" in rendered
     assert "ProtectSystem=strict" in rendered
+    assert "ProtectHome=true" in rendered
+    assert "BindReadOnlyPaths=" not in rendered
     assert "User=local-artifacts" in rendered
+    assert "Group=local-artifacts" in rendered
     assert 'ExecStart="/opt/local-artifacts/.venv/bin/local-artifacts-server"' in rendered
     assert not re.search(r"@[A-Z_]+@", rendered)
+
+
+def test_render_systemd_server_unit_service_group_and_protect_home() -> None:
+    home_rendered = deploy_manager.render_systemd_server_unit(
+        service_user="alice-svc",
+        service_group="shared-apps",
+        venv_dir="/home/alice/.venv",
+    )
+    assert "User=alice-svc" in home_rendered
+    assert "Group=shared-apps" in home_rendered
+    assert "ProtectHome=tmpfs" in home_rendered
+    assert "BindReadOnlyPaths=/home/alice/.venv" in home_rendered
+    assert "ProtectHome=true" not in home_rendered
+    assert not re.search(r"@[A-Z_]+@", home_rendered)
+
+    traversal_rendered = deploy_manager.render_systemd_server_unit(
+        service_user="alice-svc",
+        venv_dir="/opt/../home/alice/.venv",
+    )
+    assert "ProtectHome=tmpfs" in traversal_rendered
+    assert "BindReadOnlyPaths=/opt/../home/alice/.venv" in traversal_rendered
 
 
 def test_render_systemd_bridge_unit() -> None:
@@ -37,11 +63,29 @@ def test_render_systemd_bridge_unit() -> None:
         python_exec="/opt/venv/bin/python",
         config_path="/etc/xdg/local-artifacts/config.toml",
         work_dir="/var/tmp/local-artifacts",
+        user_path="/custom/bin:/usr/bin",
     )
     assert 'ExecStart="/opt/venv/bin/python" -m local_artifacts.bridge.main' in rendered
+    assert 'Environment="PATH=/custom/bin:/usr/bin"' in rendered
     assert 'Environment="LOCAL_ARTIFACTS_CONFIG=/etc/xdg/local-artifacts/config.toml"' in rendered
     assert "Restart=always" in rendered
     assert not re.search(r"@[A-Z_]+@", rendered)
+
+
+def test_build_user_path_sanitizes_and_includes_tool_dirs() -> None:
+    fake_home = Path("/home/tester")
+    built = deploy_manager.build_user_path(
+        "/usr/bin:/bad\nentry:/usr/bin:  :/opt/homebrew/bin",
+        home=fake_home,
+    )
+    parts = built.split(":")
+    assert "\n" not in built
+    assert "entry" not in built
+    assert parts.count("/usr/bin") == 1
+    assert parts.count("/opt/homebrew/bin") == 1
+    for suffix in ("/.local/bin", "/.npm-global/bin", "/.cargo/bin"):
+        assert f"/home/tester{suffix}" in parts
+    assert "/usr/local/bin" in parts
 
 
 def test_render_systemd_escapes_quotes_backslashes_and_percent() -> None:
@@ -72,6 +116,7 @@ def test_render_launchd_bridge_plist_valid_xml_and_escaped() -> None:
         stdout_log="/tmp/logs/out.log",
         stderr_log="/tmp/logs/err.log",
         work_dir="/tmp/work",
+        user_path="/opt/homebrew/bin:/usr/bin",
     )
     assert not re.search(r"@[A-Z_]+@", rendered)
     root = ET.fromstring(rendered)
@@ -90,6 +135,9 @@ def test_render_launchd_bridge_plist_valid_xml_and_escaped() -> None:
     assert kv["Label"].text == "io.local-artifacts.bridge"
     prog_args = [el.text for el in kv["ProgramArguments"].findall("string")]
     assert prog_args == ["/opt/py&bin/python3", "-m", "local_artifacts.bridge.main"]
+    env_children = list(kv["EnvironmentVariables"])
+    env_kv = {env_children[i].text: env_children[i + 1].text for i in range(0, len(env_children), 2)}
+    assert env_kv["PATH"] == "/opt/homebrew/bin:/usr/bin"
 
 
 def test_template_rejects_newline_injection() -> None:
@@ -116,7 +164,9 @@ def test_windows_register_bridge_task_ps1_contract() -> None:
         "[switch]$Uninstall",
         "[switch]$Start",
         "[switch]$DryRun",
-        '--config',
+        "--config",
+        "Stop-ScheduledTask",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
     ):
         assert expected in text, f"Missing {expected!r} in register-bridge-task.ps1"
     assert "SetEnvironmentVariable" not in text
@@ -147,6 +197,7 @@ def test_docker_compose_loopback_only_publish() -> None:
     assert "0.0.0.0:8195:8195" not in active_text
     assert "artifacts_data:/data" in active_text
     assert "env_file:" in active_text
+    assert "10001" in compose
 
 
 def test_dockerfile_non_root_and_vendor_verify() -> None:
@@ -155,6 +206,8 @@ def test_dockerfile_non_root_and_vendor_verify() -> None:
     assert ".[server]" in dockerfile
     assert "bundle_vendor.py --verify" in dockerfile
     assert "python:3.12-slim" in dockerfile
+    assert "LOCAL_ARTIFACTS_BIND_PORT" in dockerfile
+    assert "127.0.0.1:{port}/api/v1/health" in dockerfile
 
 
 @pytest.mark.parametrize(
@@ -247,6 +300,81 @@ def test_install_windows_creates_state_dir_before_register(
     assert "-ConfigPath" in captured["cmd"]  # type: ignore[operator]
 
 
+def test_run_cmd_uses_utf8_with_replace(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def _fake_subprocess_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(deploy_manager.subprocess, "run", _fake_subprocess_run)
+    deploy_manager._run_cmd(["echo", "hi"])
+    assert seen["encoding"] == "utf-8"
+    assert seen["errors"] == "replace"
+
+
+def test_install_macos_polls_bootout_enables_and_hints_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(deploy_manager.sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCAL_ARTIFACTS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(deploy_manager.time, "sleep", lambda _s: None)
+
+    calls: list[list[str]] = []
+
+    def _fake_ok(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[:2] == ["launchctl", "print"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=113, stdout="", stderr="Could not find service")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(deploy_manager, "_run_cmd", _fake_ok)
+    res = deploy_manager.install_bridge(start=True, dry_run=False, client_config_path=tmp_path / "config.toml")
+    assert res["ok"] is True
+    assert res["started"] is True
+    verbs = [c[1] for c in calls if c[0] == "launchctl"]
+    assert verbs == ["bootout", "print", "bootstrap", "enable"]
+
+    def _fake_fail(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["launchctl", "bootstrap"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=5, stdout="", stderr="Input/output error")
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(deploy_manager, "_run_cmd", _fake_fail)
+    fail = deploy_manager.install_bridge(start=True, dry_run=False, client_config_path=tmp_path / "config.toml")
+    assert fail["ok"] is False
+    assert "SSH" in fail["error"] or "GUI" in fail["error"]
+
+
+def test_install_linux_restarts_and_warns_when_linger_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(deploy_manager.sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("LOCAL_ARTIFACTS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("USER", "tester")
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[0] == "loginctl":
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="Linger=no\n", stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(deploy_manager, "_run_cmd", _fake_run)
+    res = deploy_manager.install_bridge(start=True, dry_run=False, client_config_path=tmp_path / "config.toml")
+    assert res["ok"] is True
+    assert res["started"] is True
+    assert ["systemctl", "--user", "enable", deploy_manager.LINUX_UNIT_NAME] in calls
+    assert ["systemctl", "--user", "restart", deploy_manager.LINUX_UNIT_NAME] in calls
+    assert any("loginctl enable-linger tester" in w for w in res.get("warnings", []))
+
+
 def test_docs_and_installer_setup_command_and_reply_contract() -> None:
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     sh_text = (REPO_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
@@ -264,22 +392,53 @@ def test_docs_and_installer_setup_command_and_reply_contract() -> None:
     assert "msg.message" in readme
     assert 'msg.type === "reply"' not in readme
 
+    # README security & operations docs stay aligned with remediation contracts.
+    assert "LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS" in readme
+    assert "LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS" in readme
+    assert "single-tenant host" in readme
+    assert "GET /api/v1/bridge/events/{event_id}" in readme
+    assert "--env-file /etc/local-artifacts/server.env" in readme
+    assert "/opt/local-artifacts/.venv/bin/local-artifacts-server" in readme
+    assert "stateSchemaVersion" in readme
+    assert "libraries: [...]" in readme
+    assert "/proc" in readme
+
 
 def test_install_server_sh_safety_and_syntax() -> None:
     sh_path = REPO_ROOT / "scripts" / "install-server.sh"
-    text = sh_path.read_text(encoding="utf-8")
+    raw = sh_path.read_bytes()
+    assert b"\r\n" not in raw, "scripts/install-server.sh must use LF line endings"
+    unit_tmpl = REPO_ROOT / "src" / "local_artifacts" / "resources" / "deploy" / "systemd" / "local-artifacts-server.service.in"
+    assert b"\r\n" not in unit_tmpl.read_bytes(), "local-artifacts-server.service.in must use LF line endings"
+
+    text = raw.decode("utf-8")
     assert "set -euo pipefail" in text
     assert "--install-dir" in text
     assert "--user" in text
+    assert "--python" in text
     assert "--port" in text
     assert "--public-url" in text
+    assert "--allowed-tailscale-users" in text
     assert "--configure-tailscale" in text
     assert "--tailscale-https-port" in text
     assert "--client-id" in text
     assert "--dry-run" in text
     assert "--uninstall" in text
     assert "bundle_vendor.py" in text and "--verify" in text
-    assert "chmod 0600" in text
+    assert "chmod 0640" in text
+    assert 'chown "root:${SERVICE_GROUP}" "${ENV_FILE}"' in text
+    assert "SERVICE_GROUP=\"$(id -gn \"${SERVICE_USER}\")\"" in text
+    assert "umask 022" in text
+    assert 'chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${VENV_DIR}"' in text
+    assert "systemctl restart \"${UNIT_NAME}\"" in text
+    assert "@PROTECT_HOME_DIRECTIVES@" in text
+    assert "@SERVICE_GROUP@" in text
+    assert "ProtectHome=tmpfs" in text
+    assert "BindReadOnlyPaths=" in text
+    assert "import venv, ensurepip" in text
+    assert "check_existing_env_drift" in text
+    assert "|| echo '{}'" not in text
+    assert 'data.get("TCP")' in text
     assert "validate_public_url" in text
     assert 'if auth_mode == "bearer_only" else ""' in text
     assert "tailscale serve status --json" in text
@@ -298,6 +457,77 @@ def test_install_server_sh_safety_and_syntax() -> None:
     if bash_exe:
         proc = subprocess.run([bash_exe, "-n", str(sh_path)], check=False, capture_output=True, text=True)
         assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+
+
+def test_install_server_sh_tailscale_tcp_and_fail_closed_checks(tmp_path: Path) -> None:
+    sh_path = REPO_ROOT / "scripts" / "install-server.sh"
+    bash_exe = shutil.which("bash") or (
+        r"C:\Program Files\Git\bin\bash.exe" if Path(r"C:\Program Files\Git\bin\bash.exe").is_file() else None
+    )
+    if not bash_exe:
+        pytest.skip("bash not available")
+
+    def _to_bash_path(p: Path) -> str:
+        s = p.as_posix()
+        if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+            return f"/{s[0].lower()}{s[2:]}"
+        return s
+
+    def _run_with_stub(serve_stdout: str, serve_rc: int, extra_args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir(exist_ok=True)
+        stub = bin_dir / "tailscale"
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "status" && "$2" == "--json" ]]; then\n'
+            '  cat <<\'JSON\'\n'
+            '{"BackendState":"Running","Self":{"DNSName":"host.example.ts.net.","UserID":42},"User":{"42":{"LoginName":"alice@example.com"}}}\n'
+            "JSON\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [[ "$1" == "serve" && "$2" == "status" && "$3" == "--json" ]]; then\n'
+            f"  printf '%s\\n' {serve_stdout!r}\n"
+            f"  exit {serve_rc}\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        stub.chmod(0o755)
+        bin_posix = _to_bash_path(bin_dir)
+        py_posix = _to_bash_path(Path(sys.executable))
+        sh_posix = _to_bash_path(sh_path)
+        env = {
+            "PATH": f"{bin_posix}:/usr/bin:/bin",
+            "MSYS_NO_PATHCONV": "1",
+            "MSYS2_ARG_CONV_EXCL": "*",
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+        }
+        cmd = [bash_exe, sh_posix, "--dry-run", "--configure-tailscale", "--python", py_posix, *(extra_args or [])]
+        return subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
+
+    # Non-zero tailscale serve status must fail closed.
+    bad_rc = _run_with_stub("{}", 1)
+    assert bad_rc.returncode != 0
+    assert "Failed to inspect tailscale serve status" in bad_rc.stderr
+
+    # Invalid JSON must fail closed.
+    bad_json = _run_with_stub("not-json", 0)
+    assert bad_json.returncode != 0
+
+    # Raw TCP listener on port 443 without matching Web handler must be refused.
+    tcp_occ = _run_with_stub('{"TCP":{"443":{"TCPForward":"127.0.0.1:9000"}}}', 0)
+    assert tcp_occ.returncode != 0
+    assert "already occupied" in tcp_occ.stderr
+    assert "TCP:443" in tcp_occ.stderr
+
+    # Matching HTTPS Web handler on 443 succeeds and auto-detects login.
+    ok_res = _run_with_stub(
+        '{"TCP":{"443":{"HTTPS":true}},"Web":{"host.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8195"}}}}}',
+        0,
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert "alice@example.com" in ok_res.stdout
 
 
 def test_portability_lint_no_personal_leaks() -> None:

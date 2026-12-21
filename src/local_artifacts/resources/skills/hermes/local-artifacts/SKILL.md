@@ -11,18 +11,20 @@ Read [authoring-reference.md](authoring-reference.md) before authoring HTML so y
 
 ## Publishing from Hermes
 
-When calling the `publish_artifact` MCP tool from Hermes, pass the session binding explicitly using Hermes template substitution so user submissions wake this exact session:
+Prefer publishing from your shell with the unified CLI first (especially when Hermes does not template-expand `${HERMES_SESSION_ID}` inside MCP tool arguments), as the CLI reads `HERMES_SESSION_ID` and `HERMES_SESSION_PROFILE` directly from the environment:
+
+```bash
+local-artifacts publish --title "Plan Review" --html-file ./artifact.html --library chartjs --json
+```
+
+If your Hermes runtime expands environment variables inside MCP tool arguments, you can also call `publish_artifact` directly with explicit session binding:
 
 - `harness`: `"hermes"`
 - `session_id`: `"${HERMES_SESSION_ID}"`
 - `profile`: `"${HERMES_SESSION_PROFILE}"` (optional; defaults to `"default"`)
 - `await_input`: `true` (for interactive artifacts) or `false` with `harness="standalone"` for read-only artifacts.
 
-Alternatively, publish from your shell using the unified CLI (which automatically reads `HERMES_SESSION_ID` and `HERMES_SESSION_PROFILE`):
-
-```bash
-local-artifacts publish --title "Plan Review" --html-file ./artifact.html --library chartjs --json
-```
+If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${HERMES_SESSION_ID}` binding, fall back immediately to `local-artifacts publish` in your shell.
 
 ## Authoring Rules (Summary)
 

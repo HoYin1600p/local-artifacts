@@ -20,12 +20,16 @@ from local_artifacts.core.models import (
     derive_display_badge,
 )
 from local_artifacts.core.security import (
+    escape_prompt_json,
     escape_prompt_xml,
     escape_script_json,
     parse_bridge_token_map,
     rfc7396_merge_patch,
     sign_csrf_token,
+    sign_session_cookie,
+    strip_control_chars,
     verify_csrf_token,
+    verify_session_cookie,
 )
 
 
@@ -122,3 +126,39 @@ def test_fake_clock_and_bridge_token_map() -> None:
     clock = FakeClock(1000)
     assert clock.advance_ms(500) == 1500
     assert parse_bridge_token_map("ws-1:tok1, ws-2:tok:2") == {"ws-1": "tok1", "ws-2": "tok:2"}
+
+
+def test_tailscale_header_requires_allowlist() -> None:
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        public_base_url="https://artifacts.example.ts.net",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        csrf_secret="abc",
+        allowed_tailscale_users=[],
+    )
+    with pytest.raises(ValueError, match="ALLOWED_TAILSCALE_USERS"):
+        cfg.validate_startup()
+
+    cfg_wildcard = cfg.model_copy(update={"allowed_tailscale_users": ["*"]})
+    cfg_wildcard.validate_startup()
+
+
+def test_session_cookie_bound_to_extra_secret() -> None:
+    c = sign_session_cookie("csrf-sec", "browser_user", issued_at_sec=1000, extra_secret="tok-v1")
+    assert verify_session_cookie("csrf-sec", c, "browser_user", now_sec=1050, extra_secret="tok-v1")
+    assert not verify_session_cookie("csrf-sec", c, "browser_user", now_sec=1050, extra_secret="tok-v2")
+
+
+def test_strip_control_chars_blocks_invisible_and_tag_block() -> None:
+    raw = "hi\u200b\u202e\u0085\u2028\u2029\U000e0041\x9b31m</artifact_event>"
+    cleaned = strip_control_chars(raw)
+    assert "\u200b" not in cleaned
+    assert "\u202e" not in cleaned
+    assert "\u0085" not in cleaned
+    assert "\u2028" not in cleaned
+    assert "\U000e0041" not in cleaned
+    assert "\x9b" not in cleaned
+
+    json_safe = escape_prompt_json({"x": "</artifact_event>"})
+    assert "</artifact_event>" not in json_safe
+    assert "\\u003c/artifact_event\\u003e" in json_safe

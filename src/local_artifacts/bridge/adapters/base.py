@@ -3,13 +3,31 @@
 from __future__ import annotations
 
 import asyncio
-import os
+import contextlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from local_artifacts.bridge.discovery import BinaryDiscovery, is_batch_shim
+from local_artifacts.bridge.discovery import (
+    RESTRICTED_ENV_KEYS,
+    BinaryDiscovery,
+    is_batch_shim,
+    sanitized_child_env,
+)
+
+__all__ = [
+    "RESTRICTED_ENV_KEYS",
+    "BaseWakeAdapter",
+    "SubprocessResult",
+    "SubprocessRunner",
+    "is_cwd_allowed",
+    "is_profile_allowed",
+    "is_project_allowed",
+    "resolve_allowed_cwd",
+    "run_bounded_subprocess",
+    "sanitized_child_env",
+]
 from local_artifacts.core.config import BridgePolicy
 from local_artifacts.core.constants import (
     MAX_SUBPROCESS_OUTPUT_BYTES,
@@ -19,18 +37,6 @@ from local_artifacts.core.constants import (
 from local_artifacts.core.models import WakeResult
 from local_artifacts.core.protocol import DeliveryDispatchFrame
 from local_artifacts.core.security import validate_safe_identifier
-
-RESTRICTED_ENV_KEYS = frozenset(
-    {
-        "LOCAL_ARTIFACTS_BRIDGE_TOKEN",
-        "LOCAL_ARTIFACTS_AGENT_TOKEN",
-        "LOCAL_ARTIFACTS_ADMIN_TOKEN",
-        "LOCAL_ARTIFACTS_CSRF_SECRET",
-        "LOCAL_ARTIFACTS_TOKEN",
-        "LOCAL_ARTIFACTS_BROWSER_TOKEN",
-        "LOCAL_ARTIFACTS_BRIDGE_TOKENS",
-    }
-)
 
 _TERMINATE_GRACE_SEC = 2.0
 
@@ -47,32 +53,34 @@ class SubprocessResult:
     timed_out: bool = False
 
 
-def sanitized_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of the environment with bridge/server secret tokens stripped."""
-    source = os.environ if base_env is None else base_env
-    return {k: v for k, v in source.items() if k not in RESTRICTED_ENV_KEYS}
-
-
-def is_cwd_allowed(cwd: str, policy: BridgePolicy) -> bool:
-    """Verify ``cwd`` resolves inside one of ``policy.allowed_cwds``."""
+def resolve_allowed_cwd(cwd: str, policy: BridgePolicy) -> str | None:
+    """Validate and return canonical path for ``cwd`` if absolute and inside ``policy.allowed_cwds``."""
     raw = (cwd or "").strip()
     if not raw or not policy.allowed_cwds:
-        return False
+        return None
+    raw_path = Path(raw)
+    if not raw_path.is_absolute():
+        return None
     try:
-        target = Path(raw).resolve(strict=False)
+        target = raw_path.resolve(strict=False)
     except (OSError, ValueError):
-        return False
+        return None
     for allowed in policy.allowed_cwds:
         allowed_raw = (allowed or "").strip()
         if not allowed_raw:
             continue
         try:
-            root = Path(allowed_raw).resolve(strict=False)
+            root = Path(allowed_raw).expanduser().resolve(strict=False)
             if target.is_relative_to(root):
-                return True
+                return str(target)
         except (OSError, ValueError):
             continue
-    return False
+    return None
+
+
+def is_cwd_allowed(cwd: str, policy: BridgePolicy) -> bool:
+    """Verify ``cwd`` is absolute and resolves inside one of ``policy.allowed_cwds``."""
+    return resolve_allowed_cwd(cwd, policy) is not None
 
 
 def is_profile_allowed(profile: str, policy: BridgePolicy) -> bool:
@@ -131,10 +139,8 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
         except ProcessLookupError:
             return
-        try:
+        with contextlib.suppress(TimeoutError, OSError, ProcessLookupError):
             await asyncio.wait_for(proc.wait(), timeout=_TERMINATE_GRACE_SEC)
-        except Exception:
-            pass
 
 
 async def run_bounded_subprocess(

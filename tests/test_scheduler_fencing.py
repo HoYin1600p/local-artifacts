@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import (
@@ -27,6 +29,7 @@ from local_artifacts.server.app import create_app
 from local_artifacts.server.db import ArtifactDatabase
 from local_artifacts.server.pubsub import InMemoryEventBus
 from local_artifacts.server.routes_bridge import LiveBridgeRegistry
+from local_artifacts.server.scheduler import DeliveryScheduler
 
 
 @pytest.fixture
@@ -226,7 +229,7 @@ def test_ws_bridge_auth_generation_fencing_and_http_fallback(
             "scheduler_tick_sec": 0.05,
         }
     )
-    app = create_app(cfg, clock=fake_clock)
+    app = create_app(cfg, clock=fake_clock, extra_allowed_hosts=["testserver"])
     assert isinstance(app.state.bridges, LiveBridgeRegistry)
     assert isinstance(app.state.bridges, BridgeRegistry)
 
@@ -496,7 +499,7 @@ def test_bridge_scoped_reconciliation_and_client_id_headers(
             }
         }
     )
-    app = create_app(cfg, clock=fake_clock)
+    app = create_app(cfg, clock=fake_clock, extra_allowed_hosts=["testserver"])
     with TestClient(app) as client:
         art_resp = client.post(
             "/api/v1/artifacts",
@@ -563,3 +566,262 @@ def test_bridge_scoped_reconciliation_and_client_id_headers(
         )
         assert r_dlv.status_code == 200
         assert r_dlv.json()["delivery_id"] == ev.delivery_id
+
+
+async def test_pre_welcome_ready_gate_and_empty_harnesses_c2(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    """C2: Unready WS connection must NOT be visible to scheduler or receive dispatch before welcome."""
+    bus = InMemoryEventBus()
+    reg = LiveBridgeRegistry(event_bus=bus, clock=fake_clock)
+    sent_frames: list[dict] = []
+
+    class _FakeWS:
+        async def send_json(self, payload: dict) -> None:
+            sent_frames.append(payload)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
+    conn = await reg.register(
+        "workstation-1",
+        _FakeWS(),  # type: ignore[arg-type]
+        harnesses=[Harness.HERMES],
+        max_in_flight=4,
+    )
+    assert conn.ready is False
+    assert reg.connected_clients() == []
+    assert reg.is_client_online("workstation-1") is False
+    assert reg.max_in_flight("workstation-1") == 0
+
+    # Once welcome completes, mark_ready exposes connection and emits presence
+    q = bus.subscribe_queue()
+    try:
+        assert reg.mark_ready("workstation-1", conn.generation) is True
+        assert reg.connected_clients() == ["workstation-1"]
+        assert reg.is_client_online("workstation-1") is True
+        assert q.get_nowait().change_type == "bridge.presence"
+    finally:
+        bus.unsubscribe_queue(q)
+
+    # Unregistering with wrong generation is a no-op
+    assert reg.unregister("workstation-1", conn.generation + 1) is False
+    assert reg.is_client_online("workstation-1") is True
+    assert reg.unregister("workstation-1", conn.generation) is True
+    assert reg.is_client_online("workstation-1") is False
+
+    # Empty advertised harnesses == [] must claim nothing
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Empty Harness Test",
+            html="<p>eh</p>",
+            harness=Harness.HERMES,
+            session_id="sess-eh",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="eh-evt-0000001",
+        ),
+    )
+    assert (
+        await db.claim_next_deliveries(
+            {"workstation-1": 2},
+            client_harnesses={"workstation-1": set()},
+        )
+        == []
+    )
+
+
+async def test_archive_blocks_pending_wakes_and_retry_m11(db: ArtifactDatabase) -> None:
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Archive Block",
+            html="<p>ab</p>",
+            harness=Harness.HERMES,
+            session_id="sess-ab",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    ev = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="ab-evt-0000001",
+        ),
+    )
+    # Archive supersedes queued delivery and blocks manual retry
+    await db.archive_artifact(
+        art.artifact_id,
+        archived=True,
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    assert (await db.get_delivery(ev.delivery_id)).status == DeliveryStatus.SUPERSEDED
+    assert await db.claim_next_deliveries({"workstation-1": 4}) == []
+
+    with pytest.raises(LocalArtifactsError) as exc:
+        await db.retry_delivery(
+            art.artifact_id,
+            BrowserRetryDeliveryRequest(delivery_id=ev.delivery_id),
+        )
+    assert exc.value.code == ErrorCode.ARTIFACT_ARCHIVED
+
+
+def test_token_rotate_and_revoke_disconnect_ws_and_fail_leases_h4(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+    agent_headers: dict[str, str],
+    admin_headers: dict[str, str],
+) -> None:
+    cfg = server_config.model_copy(
+        update={
+            "bridge_tokens": {"workstation-1": "bridge-secret-1"},
+            "scheduler_tick_sec": 0.05,
+        }
+    )
+    app = create_app(cfg, clock=fake_clock, extra_allowed_hosts=["testserver"])
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            "/api/v1/bridge/ws",
+            headers={"Authorization": "Bearer bridge-secret-1"},
+        ) as ws,
+    ):
+        ws.send_json(
+            {
+                "type": "bridge.hello",
+                "protocol_version": PROTOCOL_VERSION,
+                "client_id": "workstation-1",
+                "harnesses": ["hermes"],
+                "max_in_flight": 4,
+            }
+        )
+        welcome = ws.receive_json()
+        assert welcome["type"] == "bridge.welcome"
+
+        art_resp = client.post(
+            "/api/v1/artifacts",
+            headers=agent_headers,
+            json={
+                "title": "Revoke Test",
+                "html": "<p>rv</p>",
+                "harness": "hermes",
+                "session_id": "sess-rv",
+                "origin_client_id": "workstation-1",
+            },
+        )
+        art_id = art_resp.json()["artifact_id"]
+        ev = client.portal.call(
+            app.state.db.submit_browser_event,
+            art_id,
+            BrowserEventCreateRequest(
+                state={"k": 1},
+                expected_revision=0,
+                artifact_version=1,
+                client_event_id="rv-evt-0000001",
+            ),
+        )
+        dispatch = ws.receive_json()
+        assert dispatch["type"] == "delivery.dispatch"
+
+        # Revoke disconnects live WS and marks active lease retry_scheduled
+        r_rev = client.post(
+            "/api/v1/admin/bridge-clients/workstation-1/revoke",
+            headers=admin_headers,
+        )
+        assert r_rev.status_code == 200
+        assert r_rev.json()["revoked"] is True
+        assert r_rev.json()["disconnected"] is True
+        assert r_rev.json()["failed_leases"] == 1
+
+        dlv = client.portal.call(app.state.db.get_delivery, ev.delivery_id)
+        assert dlv.status == DeliveryStatus.RETRY_SCHEDULED
+
+
+async def test_scheduler_tick_releases_unsent_without_burning_attempt_and_lazy_idle_sleep(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    """Direct DeliveryScheduler unit test: unsent release + event-driven lazy idle sleep (#38)."""
+    bus = InMemoryEventBus()
+    reg = LiveBridgeRegistry(event_bus=bus, clock=fake_clock)
+    scheduler = DeliveryScheduler(
+        db=db,
+        registry=reg,
+        event_bus=bus,
+        clock=fake_clock,
+        tick_interval_sec=1.0,
+        idle_sleep_sec=60.0,
+    )
+
+    # Idle -> ~60.0s wait
+    idle_wait = await scheduler._compute_wait_sec()
+    assert idle_wait == pytest.approx(60.0)
+
+    # Immediate wakeup on event_bus.notify_scheduler()
+    async def _trigger() -> None:
+        await asyncio.sleep(0.01)
+        bus.notify_scheduler()
+
+    t = asyncio.create_task(_trigger())
+    woke = await bus.wait_scheduler(5.0)
+    await t
+    assert woke is True
+
+    # Failing WS connection -> dispatch returns False -> claim released without burning attempt_count
+    class _FailingWS:
+        async def send_json(self, _payload: dict) -> None:
+            raise RuntimeError("socket gone")
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
+    conn = await reg.register(
+        "workstation-1",
+        _FailingWS(),  # type: ignore[arg-type]
+        harnesses=[Harness.HERMES],
+        max_in_flight=4,
+    )
+    reg.mark_ready("workstation-1", conn.generation)
+
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Unsent Release",
+            html="<p>ur</p>",
+            harness=Harness.HERMES,
+            session_id="sess-ur",
+            origin_client_id="workstation-1",
+            push_mode="debounced_live",
+            debounce_ms=5_000,
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    ev_live = await db.patch_draft_state(
+        art.artifact_id,
+        patch={"a": 1},
+        expected_revision=0,
+        artifact_version=1,
+        mutation_id="ur-deb-1",
+    )
+    # Scheduled 5s in the future -> _compute_wait_sec returns ~5.0s!
+    wait_due = await scheduler._compute_wait_sec()
+    assert wait_due == pytest.approx(5.0, abs=0.2)
+
+    # Advance past debounce deadline -> tick_once attempts send, fails, releases without burning attempt_count
+    fake_clock.advance_ms(6_000)
+    res = await scheduler.tick_once()
+    assert res["send_failed"] == 1
+    assert res["dispatched"] == 0
+    dlv = await db.get_delivery(ev_live["delivery_id"])
+    assert dlv.status == DeliveryStatus.QUEUED
+    assert dlv.attempt_count == 0
+    assert dlv.next_attempt_at_ms == fake_clock.now_ms()
+

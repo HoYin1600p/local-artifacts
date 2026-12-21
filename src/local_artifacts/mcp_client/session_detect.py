@@ -32,12 +32,24 @@ def detect_env_session(
     Intentionally never reads or stores harness auth/CSRF secrets.
     """
     environ = os.environ if env is None else env
-    cwd = environ.get("PWD") or ""
-    if not cwd:
-        try:
-            cwd = str(Path.cwd())
-        except OSError:
-            cwd = ""
+    cwd = ""
+    actual_cwd: Path | None = None
+    try:
+        actual_cwd = Path.cwd()
+        cwd = str(actual_cwd)
+    except OSError:
+        actual_cwd = None
+
+    env_pwd = (environ.get("PWD") or "").strip()
+    if env_pwd:
+        if actual_cwd is not None:
+            try:
+                if os.path.samefile(env_pwd, actual_cwd):
+                    cwd = env_pwd
+            except (OSError, ValueError):
+                pass
+        elif not cwd:
+            cwd = env_pwd
 
     ag_session = (environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
     if ag_session:

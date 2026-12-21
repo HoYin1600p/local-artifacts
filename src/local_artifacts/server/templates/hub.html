@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="{{THEME}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -11,29 +11,44 @@
   <header class="topbar">
     <div class="topbar-left">
       <h1 class="topbar-title">Local Artifacts</h1>
-      <span id="hub-conn" class="badge badge-info">Connecting</span>
+      <span id="hub-conn" class="badge badge-info" aria-live="polite">Connecting</span>
     </div>
     <div class="topbar-right">
       <span class="badge hide-sm">{{USER_LABEL}}</span>
-      <button id="theme-toggle" type="button" class="btn">Light</button>
+      <button id="theme-toggle" type="button" class="btn" aria-label="Toggle color theme">Light</button>
     </div>
   </header>
 
   <main class="hub-main">
     <div class="hub-toolbar">
-      <input id="hub-search" class="search-input" type="search" placeholder="Search artifacts..." autocomplete="off">
-      <select id="hub-filter" class="search-input" style="flex: 0 0 auto; width: auto;">
+      <input
+        id="hub-search"
+        class="search-input"
+        type="search"
+        placeholder="Search artifacts..."
+        aria-label="Search artifacts"
+        autocomplete="off"
+      >
+      <select id="hub-filter" class="search-input filter-select" aria-label="Filter artifacts by status">
         <option value="active">Active</option>
         <option value="archived">Archived</option>
         <option value="all">All</option>
       </select>
     </div>
+    <div id="hub-error" class="banner banner-err" role="alert" hidden>
+      <span id="hub-error-text" class="banner-text">Failed to load artifacts.</span>
+      <button id="btn-hub-retry" type="button" class="btn btn-primary">Retry</button>
+    </div>
     <section id="artifact-grid" class="artifact-grid" aria-live="polite"></section>
+    <div id="hub-load-more-wrap" class="hub-load-more-wrap" hidden>
+      <button id="btn-hub-load-more" type="button" class="btn">Load more</button>
+    </div>
   </main>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
-  <script src="/static/host.js"></script>
+  <script src="/static/host-common.js"></script>
+  <script src="/static/host-hub.js"></script>
 </body>
 </html>

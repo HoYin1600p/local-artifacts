@@ -14,6 +14,8 @@
     <dict>
         <key>PYTHONUNBUFFERED</key>
         <string>1</string>
+        <key>PATH</key>
+        <string>@USER_PATH@</string>
         <key>LOCAL_ARTIFACTS_CONFIG</key>
         <string>@CONFIG_PATH@</string>
     </dict>

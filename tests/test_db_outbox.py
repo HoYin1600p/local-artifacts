@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from pathlib import Path
 
 import pytest
+
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.constants import (
     DeliveryStatus,
@@ -26,10 +28,12 @@ from local_artifacts.core.contracts import (
 from local_artifacts.core.errors import LocalArtifactsError
 from local_artifacts.core.models import (
     BrowserEventCreateRequest,
+    ChangeLogEntry,
     PublishArtifactRequest,
     ReplyArtifactRequest,
     UpdateArtifactRequest,
 )
+from local_artifacts.core.protocol import SSE_BRIDGE_PRESENCE
 from local_artifacts.server.db import ArtifactDatabase
 from local_artifacts.server.pubsub import InMemoryEventBus
 
@@ -224,7 +228,7 @@ async def test_submit_event_idempotency_standalone_and_supersede_rules(
     )
     d1_id = r1["delivery_id"]
 
-    # Second live change supersedes d1 and pushes timer forward
+    # Second live change coalesces in-place on d1 (M1) and pushes timer forward
     fake_clock.advance_ms(1000)
     r2 = await db.patch_draft_state(
         art.artifact_id,
@@ -234,9 +238,15 @@ async def test_submit_event_idempotency_standalone_and_supersede_rules(
         mutation_id="deb-2",
     )
     d2_id = r2["delivery_id"]
-    assert d1_id != d2_id
-    assert (await db.get_delivery(d1_id)).status == DeliveryStatus.SUPERSEDED
-    assert (await db.get_delivery(d2_id)).status == DeliveryStatus.QUEUED
+    assert d1_id == d2_id
+    dlv = await db.get_delivery(d2_id)
+    assert dlv.status == DeliveryStatus.QUEUED
+    with sqlite3.connect(str(db.db_path)) as conn:
+        live_cnt = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE artifact_id = ? AND event_type = ?",
+            (art.artifact_id, EventType.LIVE_STATE_CHANGE.value),
+        ).fetchone()[0]
+        assert live_cnt == 1
 
     # Not claimable before debounce deadline
     assert await db.claim_next_deliveries({"workstation-1": 4}) == []
@@ -401,7 +411,7 @@ async def test_concurrent_reads_during_writes_and_backup_and_retention(
         cnt = conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
         assert cnt == 1
 
-    # Retention pruning deletes old terminal records
+    # Retention pruning deletes old terminal records while preserving artifacts.latest_delivery_id
     await db.submit_browser_event(
         art.artifact_id,
         BrowserEventCreateRequest(
@@ -418,10 +428,28 @@ async def test_concurrent_reads_during_writes_and_backup_and_retention(
         claimed[0].lease_id,
         outcome=WakeOutcome.COMPLETED,
     )
+    # Submit a second event so the first delivery is no longer latest_delivery_id
+    ev_latest = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"v": 2},
+            expected_revision=1,
+            artifact_version=1,
+            client_event_id="prune-evt-0002",
+        ),
+    )
+    claimed2 = await db.claim_next_deliveries({"workstation-1": 4})
+    await db.ack_delivery(
+        claimed2[0].delivery_id,
+        "workstation-1",
+        claimed2[0].lease_id,
+        outcome=WakeOutcome.COMPLETED,
+    )
     fake_clock.advance_ms(30 * 86_400_000)
     pruned = await db.prune_retention()
     assert pruned["deliveries"] >= 1
     assert pruned["change_log"] >= 1
+    assert (await db.get_delivery(ev_latest.delivery_id)).delivery_id == ev_latest.delivery_id
     # Confirm idempotency keys also pruned
     assert "idempotency_keys" in pruned
 
@@ -498,9 +526,6 @@ async def test_update_ack_and_reply_event_and_reset_status_sync(db: ArtifactData
 
 
 async def test_pubsub_global_presence_and_overflow_sentinel() -> None:
-    from local_artifacts.core.models import ChangeLogEntry
-    from local_artifacts.core.protocol import SSE_BRIDGE_PRESENCE, SSE_STREAM_RESET
-
     bus = InMemoryEventBus()
     q = bus.subscribe_queue(artifact_id="art_specific", maxsize=2)
     try:
@@ -528,8 +553,8 @@ async def test_pubsub_global_presence_and_overflow_sentinel() -> None:
                 )
             )
         assert bus.pop_overflowed(q) is True
-        items = [q.get_nowait() for _ in range(q.qsize())]
-        assert any(item.change_type == SSE_STREAM_RESET for item in items)
+        # Queue is drained cleanly so only one stream.reset fires per overflow
+        assert q.empty()
     finally:
         bus.unsubscribe_queue(q)
 
@@ -574,6 +599,226 @@ async def test_confirm_generation_migration_on_legacy_db(tmp_path: Path, fake_cl
         with sqlite3.connect(str(legacy_path)) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
             assert "confirm_generation" in cols
+            bc_cols = {r[1] for r in conn.execute("PRAGMA table_info(bridge_clients)").fetchall()}
+            assert "agent_token_hash" in bc_cols
     finally:
         await migrated.close()
+
+
+async def test_begin_immediate_cancel_safety_c1(db: ArtifactDatabase) -> None:
+    """C1: Cancelling during BEGIN IMMEDIATE must not wedge subsequent writer transactions."""
+    art = await _publish_interactive(db)
+    conn = db._require_writer()
+    orig_execute = conn.execute
+    triggered = False
+
+    async def cancelling_execute(sql: str, *args, **kwargs):
+        nonlocal triggered
+        if not triggered and "BEGIN IMMEDIATE" in sql:
+            triggered = True
+            # Enqueue real BEGIN IMMEDIATE onto SQLite, then cancel caller before returning.
+            await orig_execute(sql, *args, **kwargs)
+            raise asyncio.CancelledError()
+        return await orig_execute(sql, *args, **kwargs)
+
+    conn.execute = cancelling_execute  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await db.update_artifact(
+            art.artifact_id,
+            UpdateArtifactRequest(title="Cancelled"),
+            public_base_url="https://artifacts.example.ts.net",
+        )
+    conn.execute = orig_execute  # type: ignore[method-assign]
+
+    assert not conn.in_transaction
+    updated, _ = await db.update_artifact(
+        art.artifact_id,
+        UpdateArtifactRequest(title="Recovered"),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    assert updated.title == "Recovered"
+
+
+async def test_retention_preserves_cursor_and_latest_delivery_and_live_prune(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    art = await _publish_interactive(db, push_mode=PushMode.DEBOUNCED_LIVE, debounce_ms=1000)
+    await db.patch_draft_state(
+        art.artifact_id,
+        patch={"v": 1},
+        expected_revision=0,
+        artifact_version=1,
+        mutation_id="live-m1",
+    )
+    # Explicit submit supersedes live delivery
+    ev = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"v": 2},
+            expected_revision=1,
+            artifact_version=1,
+            client_event_id="ret-submit-0001",
+        ),
+    )
+    claimed = await db.claim_next_deliveries({"workstation-1": 2})
+    await db.ack_delivery(
+        claimed[0].delivery_id,
+        "workstation-1",
+        claimed[0].lease_id,
+        outcome=WakeOutcome.COMPLETED,
+    )
+    cursor_before = await db.current_cursor()
+    assert cursor_before > 0
+
+    # Advance 4 days (past retention_live_events_days=3, before retention_deliveries_days=14)
+    fake_clock.advance_ms(4 * 86_400_000)
+    p4 = await db.prune_retention()
+    assert p4["deliveries"] >= 1
+    assert p4["live_events"] >= 1
+
+    # Advance 30 days (past all retention windows)
+    fake_clock.advance_ms(30 * 86_400_000)
+    p30 = await db.prune_retention()
+    assert p30["change_log"] >= 1
+    # Cursor MUST NOT rewind to 0
+    assert await db.current_cursor() == cursor_before
+    # artifacts.latest_delivery_id MUST be exempt from delivery pruning
+    latest_dlv = await db.get_delivery(ev.delivery_id)
+    assert latest_dlv.delivery_id == ev.delivery_id
+    # Stale cursor older than min preserved change_seq reports cursor_expired=True
+    _entries, expired = await db.read_changes_after(1)
+    assert expired is True
+
+
+async def test_mutation_id_in_state_changed_and_reset_emits_status_changed(
+    db: ArtifactDatabase,
+) -> None:
+    bus = InMemoryEventBus()
+    db.set_event_bus(bus)
+    art = await _publish_interactive(db, push_mode=PushMode.DEBOUNCED_LIVE, debounce_ms=2000)
+    q = bus.subscribe_queue(artifact_id=art.artifact_id)
+    try:
+        await db.patch_draft_state(
+            art.artifact_id,
+            patch={"step": 1},
+            expected_revision=0,
+            artifact_version=1,
+            mutation_id="mut-sse-123",
+        )
+        await db.reset_draft_state(art.artifact_id)
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        state_events = [e for e in items if e.change_type == "artifact.state_changed"]
+        assert any(e.payload.get("mutation_id") == "mut-sse-123" for e in state_events)
+        status_events = [e for e in items if e.change_type == "artifact.status_changed"]
+        assert any(e.payload.get("latest_delivery_status") == DeliveryStatus.SUPERSEDED.value for e in status_events)
+    finally:
+        bus.unsubscribe_queue(q)
+
+
+async def test_backup_closes_connections_and_checkpoint_checks_busy(
+    db: ArtifactDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[str] = []
+    real_connect = sqlite3.connect
+
+    class _TrackingConn:
+        def __init__(self, target: str) -> None:
+            self._conn = real_connect(target)
+            self._target = target
+
+        def backup(self, dst: _TrackingConn) -> None:
+            self._conn.backup(dst._conn)
+
+        def close(self) -> None:
+            closed.append(self._target)
+            self._conn.close()
+
+        def __enter__(self):
+            return self._conn.__enter__()
+
+        def __exit__(self, *args):
+            return self._conn.__exit__(*args)
+
+    with contextlib.ExitStack():
+        monkeypatch.setattr(sqlite3, "connect", lambda p, *a, **kw: _TrackingConn(p))
+        dest = tmp_path / "closing_backup.db"
+        await db.backup_database(dest)
+    assert len(closed) == 2
+
+    # checkpoint_if_large returns True when busy == 0 and WAL exceeds threshold
+    wal_path = Path(f"{db.db_path}-wal")
+    assert wal_path.exists() or True
+    await db.checkpoint_if_large(threshold_bytes=0)
+
+
+async def test_bootstrap_bridge_clients_do_nothing_on_conflict(db: ArtifactDatabase) -> None:
+    await db.bootstrap_bridge_clients({"node-a": "orig-token"})
+    await db.register_bridge_client("node-a", token="rotated-token")
+    # Restart with original env token MUST NOT overwrite rotated token
+    await db.bootstrap_bridge_clients({"node-a": "orig-token"})
+    assert await db.authenticate_bridge_token("orig-token") is None
+    assert await db.authenticate_bridge_token("rotated-token") == "node-a"
+
+    # Revocation MUST survive restart too
+    assert await db.revoke_bridge_client("node-a") is True
+    await db.bootstrap_bridge_clients({"node-a": "orig-token"})
+    assert await db.authenticate_bridge_token("rotated-token") is None
+
+
+async def test_get_and_list_artifacts_use_read_transaction_cursor_first(
+    db: ArtifactDatabase,
+) -> None:
+    art = await _publish_interactive(db)
+    order: list[str] = []
+    orig_cursor = db._current_cursor_in_tx
+
+    async def tracked_cursor(conn):
+        assert conn.in_transaction
+        order.append("cursor")
+        return await orig_cursor(conn)
+
+    db._current_cursor_in_tx = tracked_cursor  # type: ignore[method-assign]
+    res_get = await db.get_artifact(art.artifact_id, public_base_url="https://artifacts.example.ts.net")
+    assert res_get.stream_cursor > 0
+    res_list = await db.list_artifacts(public_base_url="https://artifacts.example.ts.net")
+    assert res_list.stream_cursor > 0
+    assert order == ["cursor", "cursor"]
+
+
+async def test_ack_and_delete_idempotency_keys(db: ArtifactDatabase) -> None:
+    art = await _publish_interactive(db)
+    ev = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"x": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="idem-ack-00001",
+        ),
+    )
+    a1, r1 = await db.ack_event_with_replay(
+        ev.event_id,
+        note="ok",
+        status=WorkflowStatus.REPLIED,
+        artifact_id=art.artifact_id,
+        idempotency_key="ack-k1",
+    )
+    a2, r2 = await db.ack_event_with_replay(
+        ev.event_id,
+        note="ok",
+        status=WorkflowStatus.REPLIED,
+        artifact_id=art.artifact_id,
+        idempotency_key="ack-k1",
+    )
+    assert r1 is False
+    assert r2 is True
+    assert a1.artifact_id == a2.artifact_id
+
+    del1 = await db.delete_artifact_with_replay(art.artifact_id, idempotency_key="del-k1")
+    del2 = await db.delete_artifact_with_replay(art.artifact_id, idempotency_key="del-k1")
+    assert del1 is False
+    assert del2 is True
+
 

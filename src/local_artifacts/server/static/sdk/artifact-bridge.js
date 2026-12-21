@@ -3,7 +3,7 @@
   "use strict";
 
   var CHANNEL = "local-artifacts:v1";
-  var bootstrapEl = document.getElementById("la-bootstrap");
+  var bootstrapEl = document.querySelector('script#la-bootstrap[type="application/json"]');
   var bootstrap = {};
   if (bootstrapEl) {
     try {
@@ -25,6 +25,7 @@
   var meta = Object.freeze({
     artifactId: String(rawMeta.artifactId || ""),
     version: Number(rawMeta.version || 1),
+    title: String(rawMeta.title || ""),
     pushMode: String(rawMeta.pushMode || "explicit_submit"),
     debounceMs: Number(rawMeta.debounceMs || 2000),
     stateSchemaVersion: Number(rawMeta.stateSchemaVersion || 1),
@@ -111,6 +112,8 @@
   var readySent = false;
   var submitInFlight = false;
   var lastSubmitAtMs = 0;
+  var conflictAborted = false;
+  var conflictError = null;
   var reqCounter = 0;
   var pending = new Map();
   var saveChain = Promise.resolve();
@@ -124,15 +127,26 @@
     return "req_" + reqCounter + "_" + Date.now();
   }
 
+  function buildNullProtoMessage(fields) {
+    var obj = Object.create(null);
+    if (fields && typeof fields === "object") {
+      Object.keys(fields).forEach(function (k) {
+        obj[k] = fields[k];
+      });
+    }
+    return obj;
+  }
+
   function postToHost(type, payload) {
     if (disposed || !parentOrigin || !window.parent || window.parent === window) {
       return;
     }
-    var msg = Object.assign({}, payload || {}, {
-      channel: CHANNEL,
-      nonce: frameNonce,
-      type: type,
-    });
+    // Use a null-prototype object so author Object.prototype setters (e.g. "nonce")
+    // cannot intercept frameNonce before postMessage.
+    var msg = buildNullProtoMessage(payload);
+    msg.channel = CHANNEL;
+    msg.nonce = frameNonce;
+    msg.type = type;
     window.parent.postMessage(msg, parentOrigin);
   }
 
@@ -148,7 +162,9 @@
         reject(new Error("Bridge request timed out: " + type));
       }, limit);
       pending.set(reqId, { resolve: resolve, reject: reject, timer: timer });
-      postToHost(type, Object.assign({ reqId: reqId }, payload || {}));
+      var reqPayload = buildNullProtoMessage(payload);
+      reqPayload.reqId = reqId;
+      postToHost(type, reqPayload);
     });
   }
 
@@ -181,6 +197,12 @@
     if (theme === "light" || theme === "dark") {
       document.documentElement.setAttribute("data-theme", theme);
     }
+  }
+
+  function isConflictError(err) {
+    return Boolean(
+      err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT")
+    );
   }
 
   applyTheme(meta.theme);
@@ -236,6 +258,8 @@
       if (typeof data.stateRevision === "number") {
         stateRevision = data.stateRevision;
       }
+      conflictAborted = false;
+      conflictError = null;
       invokeHandlers(stateChangedHandlers, {
         state: currentState,
         stateRevision: stateRevision,
@@ -281,8 +305,11 @@
     false
   );
 
-  // Cleanly reject pending promises on frame teardown.
-  window.addEventListener("pagehide", function () {
+  // Cleanly reject pending promises on real teardown, preserving Safari bfcache.
+  window.addEventListener("pagehide", function (event) {
+    if (event && event.persisted) {
+      return;
+    }
     rejectAllPending("Frame unloaded");
   });
   window.addEventListener("beforeunload", function () {
@@ -303,7 +330,8 @@
     if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
       return patch;
     }
-    var next = target && typeof target === "object" && !Array.isArray(target) ? deepClone(target) : {};
+    var next =
+      target && typeof target === "object" && !Array.isArray(target) ? deepClone(target) : {};
     Object.keys(patch).forEach(function (key) {
       var val = patch[key];
       if (val === null) {
@@ -340,6 +368,11 @@
       var merge = options.merge !== false;
       var body = patchOrState && typeof patchOrState === "object" ? deepClone(patchOrState) : {};
       var run = saveChain.then(function () {
+        if (conflictAborted) {
+          return Promise.reject(
+            conflictError || new Error("State conflict detected; reload required before saving.")
+          );
+        }
         var prevState = deepClone(currentState);
         var sentRevision = stateRevision;
         if (merge) {
@@ -361,6 +394,10 @@
             if (stateRevision === sentRevision) {
               currentState = prevState;
             }
+            if (isConflictError(err)) {
+              conflictAborted = true;
+              conflictError = err;
+            }
             throw err;
           }
         );
@@ -376,22 +413,45 @@
       if (!allowConcurrent && (submitInFlight || now - lastSubmitAtMs < 350)) {
         return Promise.reject(new Error("Submission already in progress"));
       }
-      var nextState =
-        options.state && typeof options.state === "object" ? deepClone(options.state) : deepClone(currentState);
+      var explicitState =
+        options.state && typeof options.state === "object" ? deepClone(options.state) : null;
+      var submitPayload = payload && typeof payload === "object" ? deepClone(payload) : {};
+      var actionStr = String(action || "submit");
       submitInFlight = true;
       lastSubmitAtMs = now;
-      return requestHost(
-        "bridge.submit",
-        {
-          action: String(action || "submit"),
-          payload: payload && typeof payload === "object" ? deepClone(payload) : {},
-          state: nextState,
-          expectedRevision: stateRevision,
-        },
-        300000
-      ).finally(function () {
-        submitInFlight = false;
-      });
+
+      // Chain onto saveChain so all queued saves flush and stateRevision is fresh.
+      var run = saveChain
+        .then(function () {
+          if (conflictAborted) {
+            return Promise.reject(
+              conflictError ||
+                new Error("State conflict detected; reload required before submitting.")
+            );
+          }
+          var nextState = explicitState !== null ? explicitState : deepClone(currentState);
+          return requestHost(
+            "bridge.submit",
+            {
+              action: actionStr,
+              payload: submitPayload,
+              state: nextState,
+              expectedRevision: stateRevision,
+            },
+            300000
+          ).catch(function (err) {
+            if (isConflictError(err)) {
+              conflictAborted = true;
+              conflictError = err;
+            }
+            throw err;
+          });
+        })
+        .finally(function () {
+          submitInFlight = false;
+        });
+      saveChain = run.catch(function () {});
+      return run;
     },
 
     notify: function notify(message, level) {

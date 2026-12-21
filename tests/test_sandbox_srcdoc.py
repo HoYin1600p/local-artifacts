@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from html.parser import HTMLParser
@@ -16,6 +17,7 @@ from local_artifacts.server.sandbox import (
     load_vendor_manifest,
     parent_csp_header,
     sandbox_csp_meta_content,
+    strict_host_csp_header,
 )
 
 
@@ -33,6 +35,10 @@ class _HeadInspector(HTMLParser):
         self._in_script = False
         self._script_label = ""
         self._script_buf: list[str] = []
+        self.comments: list[str] = []
+
+    def handle_comment(self, data: str) -> None:
+        self.comments.append(data)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): v for k, v in attrs}
@@ -109,6 +115,12 @@ def test_csp_meta_is_very_first_head_child_and_exact() -> None:
         "form-action 'none';"
     )
     assert first_attrs["content"] == expected
+
+    # Second tag disables DNS prefetching immediately after CSP meta.
+    second_tag, second_attrs = inspector.head_tags[1]
+    assert second_tag == "meta"
+    assert second_attrs["http-equiv"] == "x-dns-prefetch-control"
+    assert second_attrs["content"] == "off"
 
 
 def test_strips_base_and_author_csp_and_handles_duplicate_head() -> None:
@@ -241,7 +253,7 @@ def test_vendor_relative_path_rewritten_with_crossorigin() -> None:
     assert vendor_scripts[0]["crossorigin"] == "anonymous"
 
 
-def test_parent_csp_header_allows_srcdoc_and_locks_ancestors() -> None:
+def test_parent_and_strict_host_csp_headers() -> None:
     origin = "https://artifacts.example.ts.net"
     csp = parent_csp_header(origin)
     assert "'unsafe-inline'" in csp
@@ -251,6 +263,122 @@ def test_parent_csp_header_allows_srcdoc_and_locks_ancestors() -> None:
     assert "form-action 'self'" in csp
     assert "object-src 'none'" in csp
     assert f"{origin}/vendor/" in csp
+
+    strict = strict_host_csp_header(origin)
+    assert "'unsafe-inline'" not in strict
+    assert "script-src 'self'" in strict
+    assert "style-src 'self'" in strict
+    assert "frame-src 'none'" in strict
+    assert "frame-ancestors 'none'" in strict
+
+
+def test_html5_desync_hardening_title_textarea_svg_and_comments() -> None:
+    origin = "https://artifacts.example.ts.net"
+    cases = [
+        '<head><title><style></title><base href="https://evil.example/"></style></head><p>ok</p>',
+        '<textarea><style></textarea><base href="https://evil.example/"></style>',
+        '<svg><style><div><base href="https://evil.example/"></style></svg>',
+        '<!-- bang --!><base href="https://evil.example/"><!-->',
+        '<!--><base href="https://evil.example/">-->',
+    ]
+    for author_html in cases:
+        srcdoc = assemble_srcdoc(
+            author_html,
+            public_origin=origin,
+            artifact_id="art_desync",
+            version=1,
+            frame_nonce="fn",
+            host_nonce="hn",
+        )
+        assert "<base" not in srcdoc.lower(), f"Leaked <base> for payload: {author_html!r}"
+        assert "--!>" not in srcdoc, f"Leaked bang comment terminator for payload: {author_html!r}"
+
+    # Comments inside <head> are dropped completely.
+    srcdoc_head_comment = assemble_srcdoc(
+        "<html><head><!-- secret head comment --><title>T</title></head><body><!-- ok --><p>Hi</p></body></html>",
+        public_origin=origin,
+        artifact_id="art_comment",
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+    )
+    assert "secret head comment" not in srcdoc_head_comment
+    assert "<!-- ok -->" in srcdoc_head_comment
+
+
+def test_strips_meta_refresh_duplicate_viewport_and_non_vendor_links() -> None:
+    origin = "https://artifacts.example.ts.net"
+    author_html = (
+        "<html><head>"
+        '<meta http-equiv="refresh" content="0;url=https://evil.example/">'
+        '<meta http-equiv="x-dns-prefetch-control" content="on">'
+        '<meta name="viewport" content="width=999">'
+        '<link rel="dns-prefetch" href="https://evil.example/">'
+        '<link rel="preconnect" href="https://evil.example/">'
+        '<link rel="preload" as="script" href="/vendor/chartjs.js">'
+        '<link rel="stylesheet" href="https://evil.example/style.css">'
+        "</head><body><p>Safe</p></body></html>"
+    )
+    srcdoc = assemble_srcdoc(
+        author_html,
+        public_origin=origin,
+        artifact_id="art_links",
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+    )
+    inspector = _HeadInspector()
+    inspector.feed(srcdoc)
+    assert not any(tag == "link" for tag, _ in inspector.all_tags)
+    refresh_metas = [
+        a for t, a in inspector.all_tags if t == "meta" and (a.get("http-equiv") or "").lower() == "refresh"
+    ]
+    assert not refresh_metas
+    dns_metas = [
+        a
+        for t, a in inspector.all_tags
+        if t == "meta" and (a.get("http-equiv") or "").lower() == "x-dns-prefetch-control"
+    ]
+    assert len(dns_metas) == 1
+    assert dns_metas[0]["content"] == "off"
+    viewport_metas = [
+        a for t, a in inspector.all_tags if t == "meta" and (a.get("name") or "").lower() == "viewport"
+    ]
+    assert len(viewport_metas) == 1
+    assert "viewport-fit=cover" in (viewport_metas[0]["content"] or "")
+
+
+def test_html_attrs_allowlisted_and_ids_stripped_on_html_and_body() -> None:
+    origin = "https://artifacts.example.ts.net"
+    author_html = (
+        '<html id="la-bootstrap" lang="en" dir="ltr" class="root" onclick="evil()" '
+        'style="color:red" data-ok="yes" data-bad!="no">'
+        '<body id="la-bootstrap" class="demo"><p>Hi</p></body></html>'
+    )
+    srcdoc = assemble_srcdoc(
+        author_html,
+        public_origin=origin,
+        artifact_id="art_attrs",
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+    )
+    inspector = _HeadInspector()
+    inspector.feed(srcdoc)
+    html_tag = next(attrs for tag, attrs in inspector.all_tags if tag == "html")
+    body_tag = next(attrs for tag, attrs in inspector.all_tags if tag == "body")
+
+    assert html_tag.get("lang") == "en"
+    assert html_tag.get("dir") == "ltr"
+    assert html_tag.get("class") == "root"
+    assert html_tag.get("data-ok") == "yes"
+    assert "id" not in html_tag
+    assert "onclick" not in html_tag
+    assert "style" not in html_tag
+    assert "data-bad!" not in html_tag
+
+    assert "id" not in body_tag
+    assert body_tag.get("class") == "demo"
 
 
 def test_vendor_bundler_verify_offline_passes() -> None:
@@ -282,12 +410,10 @@ def test_script_inside_title_and_noscript_not_deferred() -> None:
         frame_nonce="fn",
         host_nonce="hn",
     )
-    # The only deferred author script should be window.REAL=1 (after bootstrap + sdk)
     inspector = _HeadInspector()
     inspector.feed(srcdoc)
     assert inspector.script_order[0] == "bootstrap"
     assert inspector.script_order[1] == "sdk"
-    # Verify <noscript> still wraps its script tag before the deferred window.REAL script
     ns_pos = srcdoc.index("<noscript>")
     real_pos = srcdoc.index("window.REAL=1")
     assert ns_pos < real_pos
@@ -316,3 +442,32 @@ def test_vendor_manifest_legacy_paths_deduplicated() -> None:
         assert len(asset.legacy_paths) == len(set(asset.legacy_paths)), (
             f"Duplicate legacy_paths for {alias}: {asset.legacy_paths}"
         )
+
+
+def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
+    node = shutil.which("node")
+    static_dir = Path(__file__).resolve().parent.parent / "src" / "local_artifacts" / "server" / "static"
+    js_files = [
+        static_dir / "host-common.js",
+        static_dir / "host-hub.js",
+        static_dir / "host-viewer.js",
+        static_dir / "login.js",
+        static_dir / "sdk" / "artifact-bridge.js",
+    ]
+    assert not (static_dir / "host.js").exists(), "Legacy monolithic host.js should be removed"
+    for js_file in js_files:
+        assert js_file.is_file(), f"Missing expected static JS file: {js_file}"
+        if node:
+            proc = subprocess.run(
+                [node, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"node --check failed for {js_file}: {proc.stderr}"
+
+    sdk_text = (static_dir / "sdk" / "artifact-bridge.js").read_text(encoding="utf-8")
+    assert 'querySelector(\'script#la-bootstrap[type="application/json"]\')' in sdk_text
+    assert "Object.create(null)" in sdk_text
+    assert "event.persisted" in sdk_text
+    assert "title: String(rawMeta.title" in sdk_text

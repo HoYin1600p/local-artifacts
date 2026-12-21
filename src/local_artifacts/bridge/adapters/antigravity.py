@@ -8,8 +8,8 @@ from typing import Any
 
 from local_artifacts.bridge.adapters.base import (
     BaseWakeAdapter,
-    is_cwd_allowed,
     is_project_allowed,
+    resolve_allowed_cwd,
 )
 from local_artifacts.core.config import BridgePolicy
 from local_artifacts.core.constants import Harness, WakeOutcome
@@ -19,9 +19,9 @@ from local_artifacts.core.protocol import DeliveryDispatchFrame
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{4,128}$")
 
 
-def _extract_structured_conversation_id(stdout: str) -> str | None:
-    """Extract a newly created conversation ID only from structured JSON output lines."""
-    for raw_line in stdout.splitlines():
+def _extract_structured_conversation_id(stderr: str) -> str | None:
+    """Extract a newly created conversation ID only from structured CLI stderr JSON lines."""
+    for raw_line in stderr.splitlines():
         line = raw_line.strip()
         if not line.startswith("{") or not line.endswith("}"):
             continue
@@ -99,7 +99,7 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
 
         fallback = frame.target.fallback_target or {}
         on_closed = str(fallback.get("on_closed", "notify_only"))
-        if on_closed == "project_fallback":
+        if on_closed == "project_fallback" and policy.allow_project_fallback:
             project_id, proj_err = self._validate_arg(
                 str(fallback.get("project_id", "")).strip(),
                 field_name="project_id",
@@ -115,20 +115,23 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
                     harness_version=self._version_str,
                     message="Antigravity project_fallback rejected by local policy",
                 )
-            if fb_cwd and not is_cwd_allowed(fb_cwd, policy):
-                return WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=False,
-                    diagnostic_code="cwd_not_allowed",
-                    harness_version=self._version_str,
-                    message="Antigravity fallback cwd rejected by local policy",
-                )
+            resolved_fb_cwd: str | None = None
+            if fb_cwd or policy.allowed_cwds:
+                resolved_fb_cwd = resolve_allowed_cwd(fb_cwd, policy)
+                if resolved_fb_cwd is None:
+                    return WakeResult(
+                        outcome=WakeOutcome.REJECTED,
+                        retryable=False,
+                        diagnostic_code="cwd_not_allowed",
+                        harness_version=self._version_str,
+                        message="Antigravity fallback cwd rejected by local policy",
+                    )
 
             fb_argv = [binary, "--project", project_id, "-p", prompt_text]
             try:
                 fb_result = await self._exec(
                     fb_argv,
-                    cwd=fb_cwd or None,
+                    cwd=resolved_fb_cwd,
                     timeout_sec=timeout_sec,
                 )
             except FileNotFoundError:
@@ -151,7 +154,7 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
 
             if fb_result.returncode == 0:
                 new_cid = self._validate_resolved_session_id(
-                    _extract_structured_conversation_id(fb_result.stdout)
+                    _extract_structured_conversation_id(fb_result.stderr)
                 )
                 return WakeResult(
                     outcome=WakeOutcome.ACCEPTED,

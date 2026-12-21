@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 from local_artifacts.core.clock import Clock
@@ -13,6 +14,7 @@ from local_artifacts.server.routes_bridge import LiveBridgeRegistry
 logger = logging.getLogger(__name__)
 
 DEFAULT_PRUNE_INTERVAL_MS = 3_600_000  # 1 hour
+DEFAULT_IDLE_SLEEP_SEC = 60.0
 
 
 class DeliveryScheduler:
@@ -26,6 +28,7 @@ class DeliveryScheduler:
         event_bus: InMemoryEventBus,
         clock: Clock,
         tick_interval_sec: float = 1.0,
+        idle_sleep_sec: float = DEFAULT_IDLE_SLEEP_SEC,
         prune_interval_ms: int = DEFAULT_PRUNE_INTERVAL_MS,
         wal_checkpoint_threshold_bytes: int = WAL_CHECKPOINT_THRESHOLD_BYTES,
     ) -> None:
@@ -34,6 +37,7 @@ class DeliveryScheduler:
         self.event_bus = event_bus
         self.clock = clock
         self.tick_interval_sec = max(0.05, float(tick_interval_sec))
+        self.idle_sleep_sec = max(0.05, float(idle_sleep_sec))
         self.prune_interval_ms = int(prune_interval_ms)
         self.wal_checkpoint_threshold_bytes = int(wal_checkpoint_threshold_bytes)
 
@@ -71,11 +75,11 @@ class DeliveryScheduler:
                     dispatched_count += 1
                 else:
                     send_failed_count += 1
-                    await self.db.nack_delivery(
+                    # Release unsent WS claims without burning attempt_count or adding backoff.
+                    await self.db.release_unsent_delivery(
                         frame.delivery_id,
                         client_id,
                         frame.lease_id,
-                        retryable=True,
                         error="bridge_disconnected_during_dispatch",
                     )
 
@@ -94,6 +98,17 @@ class DeliveryScheduler:
             "pruned": pruned,
         }
 
+    async def _compute_wait_sec(self) -> float:
+        """Compute event-driven lazy idle sleep duration until the next DB timer or prune."""
+        if self.tick_interval_sec < 1.0:
+            return self.tick_interval_sec
+        now_ms = self.clock.now_ms()
+        next_due_ms = await self.db.next_scheduler_wakeup_ms()
+        next_prune_ms = self._last_prune_ms + self.prune_interval_ms
+        if next_due_ms is None:
+            return min(self.idle_sleep_sec, max(0.05, (next_prune_ms - now_ms) / 1000.0))
+        return max(0.05, min(self.idle_sleep_sec, (min(next_due_ms, next_prune_ms) - now_ms) / 1000.0))
+
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -104,7 +119,8 @@ class DeliveryScheduler:
                 logger.exception("Scheduler tick failed")
             if self._stop_event.is_set():
                 break
-            await self.event_bus.wait_scheduler(self.tick_interval_sec)
+            wait_sec = await self._compute_wait_sec()
+            await self.event_bus.wait_scheduler(wait_sec)
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -118,7 +134,5 @@ class DeliveryScheduler:
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await task
-            except asyncio.CancelledError:
-                pass

@@ -1,4 +1,4 @@
-"""FastAPI application factory, exception handlers, and lifespan management."""
+"""FastAPI application factory, streaming body limits, exception handlers, and lifespan."""
 
 from __future__ import annotations
 
@@ -8,14 +8,17 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from local_artifacts import __version__
 from local_artifacts.core.clock import Clock, SystemClock
 from local_artifacts.core.config import ServerConfig
-from local_artifacts.core.constants import SDK_VERSION, ErrorCode
+from local_artifacts.core.constants import AuthMode, ErrorCode
 from local_artifacts.core.contracts import BrowserDeps
 from local_artifacts.core.errors import LocalArtifactsError, error_envelope
 from local_artifacts.server.auth import SlidingWindowRateLimiter
@@ -30,6 +33,10 @@ from local_artifacts.server.scheduler import DeliveryScheduler
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024  # 3 MiB
+AUTH_SESSION_MAX_BODY_BYTES = 4 * 1024  # 4 KiB
+_AUTH_SESSION_PATH = "/api/v1/browser/auth/session"
+
 
 def _http_status_to_code(status_code: int) -> ErrorCode:
     if status_code == 400:
@@ -39,14 +46,112 @@ def _http_status_to_code(status_code: int) -> ErrorCode:
     if status_code == 403:
         return ErrorCode.FORBIDDEN_USER
     if status_code == 404:
-        return ErrorCode.ARTIFACT_NOT_FOUND
+        return ErrorCode.INVALID_REQUEST
     if status_code == 409:
         return ErrorCode.STATE_CONFLICT
     if status_code == 413:
         return ErrorCode.PAYLOAD_TOO_LARGE
+    if status_code == 422:
+        return ErrorCode.INVALID_REQUEST
     if status_code == 429:
         return ErrorCode.RATE_LIMITED
     return ErrorCode.INTERNAL_ERROR
+
+
+def _normalize_allowed_host(host: str) -> set[str]:
+    """Return lowercase host patterns including bracketed form for IPv6 literals."""
+    cleaned = (host or "").strip().lower()
+    if not cleaned:
+        return set()
+    bare = cleaned.strip("[]")
+    if ":" in bare:
+        return {bare, f"[{bare}]"}
+    return {cleaned}
+
+
+class BodySizeLimitMiddleware:
+    """Pure ASGI streaming body-size limiter (rejects oversized/chunked bodies before buffering)."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        default_max_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        path_limits: dict[str, int] | None = None,
+    ) -> None:
+        self.app = app
+        self.default_max_bytes = int(default_max_bytes)
+        self.path_limits = dict(path_limits or {_AUTH_SESSION_PATH: AUTH_SESSION_MAX_BODY_BYTES})
+
+    def _limit_for_path(self, path: str) -> int:
+        return self.path_limits.get(path, self.default_max_bytes)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = self._limit_for_path(scope.get("path", ""))
+        headers = scope.get("headers") or []
+        for k, v in headers:
+            if k.lower() == b"content-length":
+                try:
+                    content_length = int(v.decode("latin-1").strip())
+                except ValueError:
+                    break
+                if content_length > limit:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content=error_envelope(
+                            ErrorCode.PAYLOAD_TOO_LARGE,
+                            f"Request body exceeds maximum allowed size of {limit} bytes.",
+                        ),
+                    )
+                    await resp(scope, receive, send)
+                    return
+                break
+
+        total_bytes = 0
+        exceeded = False
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal total_bytes, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                total_bytes += len(chunk)
+                if total_bytes > limit:
+                    exceeded = True
+                    raise LocalArtifactsError(
+                        ErrorCode.PAYLOAD_TOO_LARGE,
+                        f"Request body exceeds maximum allowed size of {limit} bytes.",
+                    )
+            return message
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal response_started
+            if exceeded:
+                # Suppress downstream 400/500 responses caused by aborting the oversized stream.
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, send_wrapper)
+        except LocalArtifactsError as exc:
+            if not exceeded or exc.code != ErrorCode.PAYLOAD_TOO_LARGE:
+                raise
+        if exceeded and not response_started:
+            resp = JSONResponse(
+                status_code=413,
+                content=error_envelope(
+                    ErrorCode.PAYLOAD_TOO_LARGE,
+                    f"Request body exceeds maximum allowed size of {limit} bytes.",
+                ),
+            )
+            await resp(scope, receive, send)
 
 
 def create_app(
@@ -54,10 +159,20 @@ def create_app(
     *,
     clock: Clock | None = None,
     browser_router_factory: Callable[[BrowserDeps], APIRouter] | None = None,
+    extra_allowed_hosts: list[str] | None = None,
 ) -> FastAPI:
     """Construct the local-artifacts FastAPI application."""
     cfg = config
     clk: Clock = clock or SystemClock()
+
+    if cfg.auth_mode == AuthMode.TAILSCALE_HEADER and any(
+        u.strip() == "*" for u in cfg.allowed_tailscale_users
+    ):
+        logger.warning(
+            "LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS contains wildcard '*'; "
+            "every user on the tailnet can access this server."
+        )
+
     pubsub = InMemoryEventBus()
     registry = LiveBridgeRegistry(event_bus=pubsub, clock=clk)
     db = ArtifactDatabase(
@@ -87,7 +202,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await db.open()
-        await db.bootstrap_bridge_clients(cfg.bridge_tokens)
+        await db.bootstrap_bridge_clients(
+            cfg.bridge_tokens,
+            agent_tokens=cfg.client_agent_tokens,
+        )
         scheduler.start()
         try:
             yield
@@ -98,18 +216,26 @@ def create_app(
 
     app = FastAPI(
         title="local-artifacts",
-        version=SDK_VERSION,
+        version=__version__,
         lifespan=lifespan,
     )
 
-    allowed_hosts: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
-    public_host = (urlparse(cfg.public_base_url).hostname or "").strip().lower()
-    if public_host:
-        allowed_hosts.add(public_host)
+    allowed_hosts: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]"}
+    public_host = urlparse(cfg.public_base_url).hostname or ""
+    allowed_hosts.update(_normalize_allowed_host(public_host))
     bind_host = (cfg.bind_host or "").strip().lower().strip("[]")
     if bind_host and bind_host not in {"0.0.0.0", "::"}:
-        allowed_hosts.add(bind_host)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))
+        allowed_hosts.update(_normalize_allowed_host(bind_host))
+    if extra_allowed_hosts:
+        for h in extra_allowed_hosts:
+            allowed_hosts.update(_normalize_allowed_host(h))
+
+    app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=sorted(allowed_hosts),
+        www_redirect=False,
+    )
 
     # Expose internals on app.state for tests and diagnostics.
     app.state.config = cfg
@@ -126,12 +252,32 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Strip non-JSON-serializable Pydantic ctx objects (e.g. ValueError instances) before encoding.
+        raw_errors = [
+            {k: v for k, v in err.items() if k != "ctx"} if isinstance(err, dict) else err
+            for err in exc.errors()
+        ]
+        safe_errors = jsonable_encoder(raw_errors)
+        is_unsupported_lib = any(
+            "unsupported library" in str(err.get("msg", "")).lower()
+            for err in safe_errors
+            if isinstance(err, dict)
+        )
+        if is_unsupported_lib:
+            return JSONResponse(
+                status_code=422,
+                content=error_envelope(
+                    ErrorCode.UNSUPPORTED_LIBRARY,
+                    "Unsupported library requested.",
+                    {"errors": safe_errors},
+                ),
+            )
         return JSONResponse(
             status_code=400,
             content=error_envelope(
                 ErrorCode.INVALID_REQUEST,
                 "Request validation failed.",
-                {"errors": exc.errors()},
+                {"errors": safe_errors},
             ),
         )
 
@@ -177,7 +323,7 @@ def create_app(
         app.include_router(browser_router_factory(deps))
     else:
         try:
-            from local_artifacts.server.routes_browser import create_browser_router
+            from local_artifacts.server.routes_browser import create_browser_router  # noqa: PLC0415
         except ModuleNotFoundError as exc:
             if exc.name == "local_artifacts.server.routes_browser":
                 logger.info("Browser router module not installed yet; running API+Bridge only.")

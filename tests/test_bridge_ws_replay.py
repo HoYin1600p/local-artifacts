@@ -5,20 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import websockets
-from conftest import FakeWakeAdapter
+from conftest import FakeWakeAdapter, wait_until
 
-from local_artifacts.bridge.dispatcher import DeliveryDispatcher
+from local_artifacts.bridge.dispatcher import DeliveryDispatcher, _ActiveLease
+from local_artifacts.bridge.http_fallback import query_event_ack_status
 from local_artifacts.bridge.main import (
+    SecretRedactingFilter,
     SingleInstanceLock,
     configure_bridge_logging,
     start_health_server,
 )
+from local_artifacts.bridge.main import main as bridge_main
 from local_artifacts.bridge.state_store import BridgeStateStore
 from local_artifacts.bridge.ws_client import (
     BridgeDaemonClient,
@@ -352,15 +356,18 @@ async def test_dispatcher_fifo_per_binding_and_lease_heartbeat_stops_on_loss(tmp
         t2 = dispatcher.submit_dispatch(_make_dispatch("del_a2", binding_id="bind_same", lease_id="l2"))
 
         # Wait for at least one heartbeat for BOTH active and queued deliveries, then lose del_a1's lease
-        await asyncio.sleep(0.08)
+        await wait_until(
+            lambda: hb_events.count("del_a1:l1") >= 1 and hb_events.count("del_a2:l2") >= 1,
+            description="initial heartbeats for both active and queued deliveries",
+        )
         a1_before_loss = hb_events.count("del_a1:l1")
         a2_before_loss = hb_events.count("del_a2:l2")
-        assert a1_before_loss >= 1
-        assert a2_before_loss >= 1  # queued frame heartbeats while waiting on binding lock
         dispatcher.handle_lease_lost("del_a1", "l1")
-        await asyncio.sleep(0.08)
+        await wait_until(
+            lambda: hb_events.count("del_a2:l2") > a2_before_loss,
+            description="del_a2 continues heartbeating after del_a1 lease loss",
+        )
         assert hb_events.count("del_a1:l1") == a1_before_loss  # del_a1 stopped immediately on lease_lost
-        assert hb_events.count("del_a2:l2") > a2_before_loss  # del_a2 kept heartbeating while queued
 
         release_first.set()
         await asyncio.gather(t1, t2)
@@ -490,7 +497,10 @@ async def test_ws_client_auth_pending_ack_flush_and_http_fallback(tmp_path: Path
         try:
             await asyncio.wait_for(dispatch_event.wait(), timeout=3.0)
             await asyncio.wait_for(ack_flushed_event.wait(), timeout=3.0)
-            await asyncio.sleep(0.15)
+            await wait_until(
+                _no_pending_acks(store),
+                description="pending ACKs flushed and removed from SQLite",
+            )
 
             assert received_headers["authorization"] == "Bearer test-bridge-tok"
             assert received_headers["x-bridge-client-id"] == "workstation-1"
@@ -504,6 +514,8 @@ async def test_ws_client_auth_pending_ack_flush_and_http_fallback(tmp_path: Path
             assert set(snap.keys()) == {
                 "ok",
                 "connected",
+                "last_server_contact_ms",
+                "last_lease_heartbeat_ms",
                 "last_successful_heartbeat_ms",
                 "active_leases",
                 "pending_local_acks",
@@ -640,52 +652,45 @@ async def test_loopback_health_server_strict_keys() -> None:
         await server.wait_closed()
 
 
-async def test_state_store_reconcile_via_http(tmp_path: Path) -> None:
-    store = BridgeStateStore(tmp_path / "bridge_state.db")
-    await store.open()
-    try:
-        def _handler(request: httpx.Request) -> httpx.Response:
-            assert request.headers["Authorization"] == "Bearer agent-tok"
-            assert request.url.path == "/api/v1/events/evt_99"
-            return httpx.Response(200, json={"event_id": "evt_99", "acked_by_agent_at_ms": 12345})
+async def test_state_store_reconcile_via_http() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer agent-tok"
+        assert request.url.path == "/api/v1/events/evt_99"
+        return httpx.Response(200, json={"event_id": "evt_99", "acked_by_agent_at_ms": 12345})
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
-            acked, data, err = await store.query_event_ack_status(
-                server_url="https://artifacts.example.test",
-                event_id="evt_99",
-                agent_token="agent-tok",
-                http_client=http_client,
-            )
-        assert acked is True
-        assert err == ""
-        assert data is not None and data["event_id"] == "evt_99"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        acked, data, err = await query_event_ack_status(
+            server_url="https://artifacts.example.test",
+            event_id="evt_99",
+            agent_token="agent-tok",
+            http_client=http_client,
+        )
+    assert acked is True
+    assert err == ""
+    assert data is not None and data["event_id"] == "evt_99"
 
-        # When bridge_token is configured, MUST call bridge-scoped endpoint (never agent endpoint!)
-        def _bridge_handler(request: httpx.Request) -> httpx.Response:
-            assert request.headers["Authorization"] == "Bearer bridge-tok"
-            assert request.headers["X-Bridge-Client-Id"] == "ws-1"
-            assert request.url.path == "/api/v1/bridge/events/evt_100"
-            return httpx.Response(200, json={"event_id": "evt_100", "acked_by_agent_at_ms": 54321})
+    # When bridge_token is configured, MUST call bridge-scoped endpoint (never agent endpoint!)
+    def _bridge_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer bridge-tok"
+        assert request.headers["X-Bridge-Client-Id"] == "ws-1"
+        assert request.url.path == "/api/v1/bridge/events/evt_100"
+        return httpx.Response(200, json={"event_id": "evt_100", "acked_by_agent_at_ms": 54321})
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_bridge_handler)) as http_client:
-            acked2, data2, err2 = await store.query_event_ack_status(
-                server_url="https://artifacts.example.test",
-                event_id="evt_100",
-                agent_token="should-not-be-used",
-                bridge_token="bridge-tok",
-                client_id="ws-1",
-                http_client=http_client,
-            )
-        assert acked2 is True
-        assert err2 == ""
-        assert data2 is not None and data2["event_id"] == "evt_100"
-    finally:
-        await store.close()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bridge_handler)) as http_client:
+        acked2, data2, err2 = await query_event_ack_status(
+            server_url="https://artifacts.example.test",
+            event_id="evt_100",
+            agent_token="should-not-be-used",
+            bridge_token="bridge-tok",
+            client_id="ws-1",
+            http_client=http_client,
+        )
+    assert acked2 is True
+    assert err2 == ""
+    assert data2 is not None and data2["event_id"] == "evt_100"
 
 
 async def test_confirm_generation_migration_and_single_retry_gate(tmp_path: Path) -> None:
-    import sqlite3
-
     db_path = tmp_path / "legacy_bridge.db"
     # Create legacy table without last_confirm_generation column
     raw_conn = sqlite3.connect(str(db_path))
@@ -834,3 +839,457 @@ async def test_dispatcher_excludes_batch_shim_only_harness(tmp_path: Path) -> No
         assert disp.adapter_availability() == {"codex": False, "hermes": True}
     finally:
         await store.close()
+
+
+def _no_pending_acks(store: BridgeStateStore) -> Any:
+    async def _check() -> bool:
+        return (await store.count_pending_acks()) == 0
+
+    return _check
+
+
+# --- Regression tests for Deep Audit fixes (C1, H6, H11, M10, M12, H15, H18) ---
+
+
+async def test_c1_cancel_during_begin_immediate_does_not_wedge_store(tmp_path: Path) -> None:
+    store = BridgeStateStore(tmp_path / "bridge_cancel.db")
+    await store.open()
+    try:
+        frame = _make_dispatch("del_c1", lease_id="l1")
+        started = asyncio.Event()
+
+        async def _slow_write(conn: Any) -> None:
+            started.set()
+            await asyncio.sleep(5.0)
+
+        task = asyncio.create_task(store._run_write(_slow_write))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Subsequent write MUST succeed cleanly (writer not wedged with in_transaction=True)
+        entry = await store.record_received(frame)
+        assert entry.delivery_id == "del_c1"
+
+        # Also simulate a lingering open transaction on entry
+        assert store._conn is not None
+        await store._conn.execute("BEGIN IMMEDIATE")
+        assert store._conn.in_transaction is True
+        await store.enqueue_pending_ack("del_c1", "l1")
+        assert await store.count_pending_acks() == 1
+    finally:
+        await store.close()
+
+
+async def test_h6_transient_heartbeat_keeps_loop_alive_and_lease_lost_stops(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = BridgeStateStore(tmp_path / "bridge_hb.db")
+    await store.open()
+    try:
+        statuses = [500, 0, 409]
+        idx = [0]
+
+        def _http_handler(_: httpx.Request) -> httpx.Response:
+            code = statuses[min(idx[0], len(statuses) - 1)]
+            idx[0] += 1
+            if code == 0:
+                raise httpx.ConnectError("transient disconnect")
+            return httpx.Response(code, json={"error": "status"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_http_handler)) as http_client:
+            cfg = ClientConfig(
+                server_url="http://127.0.0.1:9999",
+                bridge_token="tok",
+                client_id="ws-1",
+                state_dir=tmp_path,
+            )
+            client = BridgeDaemonClient(
+                cfg,
+                state_store=store,
+                adapters={},
+                http_client=http_client,
+            )
+            # 500 -> transient (keep alive)
+            assert await client.send_heartbeat("del_h6", "lease_h6") is True
+            # network error -> transient (keep alive)
+            assert await client.send_heartbeat("del_h6", "lease_h6") is True
+            # 409 -> definitive lease loss (stop)
+            assert await client.send_heartbeat("del_h6", "lease_h6") is False
+
+        # Dispatcher _heartbeat_loop logs unexpected exceptions and stays alive
+        calls = [0]
+        done_ev = asyncio.Event()
+
+        async def _flaky_hb(_: str, __: str) -> bool:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("boom_hb_callback")
+            done_ev.set()
+            return False
+
+        async def _noop(*_: Any, **__: Any) -> bool:
+            return True
+
+        async def _rec(_: str) -> tuple[bool, dict[str, Any] | None, str]:
+            return False, None, ""
+
+        disp = DeliveryDispatcher(
+            state_store=store,
+            adapters={},
+            policy=BridgePolicy(),
+            send_ack=_noop,
+            send_nack=_noop,
+            send_heartbeat=_flaky_hb,
+            reconcile_event=_rec,
+            heartbeat_interval_sec=0.01,
+        )
+        active = _ActiveLease(delivery_id="d_log", lease_id="l_log")
+        with caplog.at_level(logging.WARNING, logger="local_artifacts.bridge.dispatcher"):
+            await disp._heartbeat_loop(active)
+        assert done_ev.is_set()
+        assert calls[0] == 2
+        assert any("Unexpected error in heartbeat loop" in r.message for r in caplog.records)
+    finally:
+        await store.close()
+
+
+async def test_h11_pending_acks_lease_scoped_delete_and_4xx_eviction(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = BridgeStateStore(tmp_path / "bridge_h11.db")
+    await store.open()
+    try:
+        # Lease-scoped delete MUST NOT delete a newer lease's ACK
+        await store.enqueue_pending_ack("del_race", "lease_new", outcome=WakeOutcome.ACCEPTED)
+        assert await store.remove_pending_ack("del_race", "lease_old") is False
+        assert await store.count_pending_acks() == 1
+        assert await store.remove_pending_ack("del_race", "lease_new") is True
+        assert await store.count_pending_acks() == 0
+
+        # Permanent 400/422 evicts with error log; transient 503 retries up to cap then evicts
+        await store.enqueue_pending_ack("del_400", "lease_400")
+        await store.enqueue_pending_ack("del_503", "lease_503")
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if "del_400" in request.url.path:
+                return httpx.Response(422, json={"error": "bad payload"})
+            return httpx.Response(503, json={"error": "unavailable"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            cfg = ClientConfig(
+                server_url="http://127.0.0.1:9999",
+                bridge_token="tok",
+                client_id="ws-1",
+                state_dir=tmp_path,
+            )
+            client = BridgeDaemonClient(
+                cfg,
+                state_store=store,
+                adapters={},
+                http_client=http_client,
+                max_pending_ack_attempts=2,
+            )
+            with caplog.at_level(logging.ERROR, logger="local_artifacts.bridge.ws_client"):
+                await client.flush_pending_acks()
+                pending = await store.list_pending_acks()
+                assert [p.delivery_id for p in pending] == ["del_503"]
+                assert pending[0].attempts == 1
+                assert any("permanent 4xx" in r.message for r in caplog.records)
+
+                # Second transient failure hits max_pending_ack_attempts=2 -> evicted
+                await client.flush_pending_acks()
+                assert await store.count_pending_acks() == 0
+                assert any("after 2 attempts" in r.message for r in caplog.records)
+
+        # Concurrent flush_pending_acks calls are serialized and cannot double-send
+        await store.enqueue_pending_ack("del_ser", "lease_ser")
+        send_count = [0]
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_handler(_: httpx.Request) -> httpx.Response:
+            send_count[0] += 1
+            entered.set()
+            await release.wait()
+            return httpx.Response(200, json={"ok": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_slow_handler)) as http_client:
+            cfg = ClientConfig(
+                server_url="http://127.0.0.1:9999",
+                bridge_token="tok",
+                client_id="ws-1",
+                state_dir=tmp_path,
+            )
+            client = BridgeDaemonClient(cfg, state_store=store, adapters={}, http_client=http_client)
+            t1 = asyncio.create_task(client.flush_pending_acks())
+            await entered.wait()
+            t2 = asyncio.create_task(client.flush_pending_acks())
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(t1, t2)
+            assert send_count[0] == 1
+    finally:
+        await store.close()
+
+
+async def test_m10_ledger_prune_reconcile_and_active_lease_keying(tmp_path: Path) -> None:
+    clock = FakeClock(1_760_000_000_000)
+    store = BridgeStateStore(tmp_path / "bridge_m10.db", clock=clock)
+    await store.open()
+    try:
+        # Insert old terminal row (15 days ago) + recent terminal row + unknown rows
+        f_old = _make_dispatch("del_old", event_id="evt_old")
+        await store.record_received(f_old)
+        await store.mark_accepted("del_old")
+        clock.advance_ms(15 * 86_400_000)
+
+        f_recent = _make_dispatch("del_recent", event_id="evt_recent")
+        await store.record_received(f_recent)
+        await store.mark_completed("del_recent")
+
+        for did, eid in (("del_u_acked", "evt_acked"), ("del_u_deliv", "evt_deliv"), ("del_u_404", "evt_404")):
+            await store.record_received(_make_dispatch(did, event_id=eid))
+            await store.mark_unknown(did, error="timeout")
+
+        def _rec_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("evt_acked"):
+                return httpx.Response(200, json={"event_id": "evt_acked", "acked_by_agent_at_ms": 123})
+            if path.endswith("evt_deliv"):
+                return httpx.Response(
+                    200,
+                    json={"event_id": "evt_deliv", "delivery_status": "delivered", "acked_by_agent_at_ms": None},
+                )
+            return httpx.Response(404, json={"error": "not_found"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rec_handler)) as http_client:
+            cfg = ClientConfig(
+                server_url="http://127.0.0.1:9999",
+                bridge_token="tok",
+                client_id="ws-1",
+                state_dir=tmp_path,
+            )
+            client = BridgeDaemonClient(
+                cfg,
+                state_store=store,
+                adapters={},
+                clock=clock,
+                http_client=http_client,
+            )
+            pruned, resolved = await client.run_ledger_maintenance()
+            assert pruned == 1
+            assert resolved == 3
+            assert await store.get_delivery("del_old") is None
+            assert await store.get_delivery("del_recent") is not None
+            assert (await store.get_delivery("del_u_acked")).state == LedgerState.COMPLETED  # type: ignore[union-attr]
+            assert (await store.get_delivery("del_u_deliv")).state == LedgerState.COMPLETED  # type: ignore[union-attr]
+            assert (await store.get_delivery("del_u_404")).state == LedgerState.FAILED  # type: ignore[union-attr]
+            assert await store.count_uncertain() == 0
+
+        # Active leases keyed by (delivery_id, lease_id) never overwrite concurrent attempts
+        entered1 = asyncio.Event()
+        entered2 = asyncio.Event()
+        release = asyncio.Event()
+        adapter = FakeWakeAdapter(Harness.HERMES)
+
+        async def _hook(frame: DeliveryDispatchFrame, *_: Any) -> WakeResult:
+            if frame.lease_id == "l1":
+                entered1.set()
+            else:
+                entered2.set()
+            await release.wait()
+            return WakeResult(outcome=WakeOutcome.ACCEPTED, accepted=True)
+
+        adapter.set_hook(_hook)
+
+        async def _noop(*_: Any, **__: Any) -> bool:
+            return True
+
+        async def _rec(_: str) -> tuple[bool, dict[str, Any] | None, str]:
+            return False, None, ""
+
+        disp = DeliveryDispatcher(
+            state_store=store,
+            adapters={Harness.HERMES: adapter},
+            policy=BridgePolicy(),
+            send_ack=_noop,
+            send_nack=_noop,
+            send_heartbeat=_noop,
+            reconcile_event=_rec,
+        )
+        t1 = disp.submit_dispatch(_make_dispatch("del_same", binding_id="b1", lease_id="l1", confirm_generation=0))
+        await asyncio.wait_for(entered1.wait(), timeout=5.0)
+        # Higher confirm_generation bypasses replay-dedup so both leases execute concurrently
+        t2 = disp.submit_dispatch(_make_dispatch("del_same", binding_id="b2", lease_id="l2", confirm_generation=1))
+        await asyncio.wait_for(entered2.wait(), timeout=5.0)
+        assert disp.active_lease_count == 2
+        assert ("del_same", "l1") in disp._active_leases
+        assert ("del_same", "l2") in disp._active_leases
+        # Losing l1 must NOT affect l2
+        disp.handle_lease_lost("del_same", "l1")
+        assert disp._active_leases[("del_same", "l1")].lost.is_set() is True
+        assert disp._active_leases[("del_same", "l2")].lost.is_set() is False
+        release.set()
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5.0)
+        assert disp.active_lease_count == 0
+    finally:
+        await store.close()
+
+
+async def test_m12_ws_ping_updates_server_contact_and_lineage_conflict_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = FakeClock(1_760_000_000_000)
+    pong_seen = asyncio.Event()
+
+    async def _ws_handler(ws: Any) -> None:
+        raw_hello = await ws.recv()
+        hello = json.loads(raw_hello)
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "bridge.welcome",
+                    "protocol_version": 1,
+                    "client_id": "workstation-1",
+                    "connection_generation": 1,
+                    "server_time_ms": clock.now_ms(),
+                    "lease_ttl_ms": 90_000,
+                    "req_id": hello["req_id"],
+                }
+            )
+        )
+        # Emit an ack_ok with lineage_conflict=True to verify warning log
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "delivery.ack_ok",
+                    "delivery_id": "del_lc",
+                    "lease_id": "l_lc",
+                    "lineage_conflict": True,
+                    "req_id": "req_unused",
+                }
+            )
+        )
+        async for _ in ws:
+            pass
+
+    async with websockets.serve(_ws_handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        cfg = ClientConfig(
+            server_url=f"http://127.0.0.1:{port}",
+            bridge_token="tok",
+            client_id="workstation-1",
+            state_dir=tmp_path / "state",
+        )
+        store = BridgeStateStore(cfg.bridge_db_path, clock=clock)
+        await store.open()
+        client = BridgeDaemonClient(
+            cfg,
+            state_store=store,
+            adapters={},
+            clock=clock,
+            ws_ping_interval_sec=0.05,
+        )
+        client._last_connection_error_code = "stale_error"
+        with caplog.at_level(logging.WARNING, logger="local_artifacts.bridge.ws_client"):
+            task = asyncio.create_task(client.run())
+            try:
+                await wait_until(lambda: client.connected, description="ws connected")
+                assert client.last_connection_error_code == ""
+                initial_contact = client.last_server_contact_ms
+                assert initial_contact is not None
+                assert client.last_lease_heartbeat_ms is None
+                clock.advance_ms(5_000)
+                await wait_until(
+                    lambda: (client.last_server_contact_ms or 0) > initial_contact,
+                    description="ws pong advances last_server_contact_ms",
+                )
+                pong_seen.set()
+                snap = await client.health_snapshot()
+                assert snap["last_server_contact_ms"] == client.last_server_contact_ms
+                assert snap["last_lease_heartbeat_ms"] is None
+                assert snap["last_successful_heartbeat_ms"] == snap["last_server_contact_ms"]
+                assert any("lineage_conflict=True" in r.message for r in caplog.records)
+            finally:
+                client.request_stop()
+                await asyncio.wait_for(task, timeout=3.0)
+                await store.close()
+    assert pong_seen.is_set()
+    # Sleep/resume max_mono_delta override works
+    assert detect_sleep_resume_jump(0.0, 100.0, 25.0, 125.0, max_mono_delta=20.0) is True
+    assert detect_sleep_resume_jump(0.0, 100.0, 25.0, 125.0, max_mono_delta=120.0) is False
+
+
+async def test_h18_secret_filter_error_safety_and_health_server_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SecretRedactingFilter must redact even when record.getMessage() raises TypeError
+    filt = SecretRedactingFilter(secrets=("top-secret-value-123",))
+    bad_record = logging.LogRecord(
+        name="local_artifacts.bridge.test",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="token=%s extra=%d Bearer rawbearertok top-secret-value-123",
+        args=("only_one_arg",),
+        exc_info=None,
+    )
+    assert filt.filter(bad_record) is True
+    assert "rawbearertok" not in str(bad_record.msg)
+    assert "top-secret-value-123" not in str(bad_record.msg)
+    assert bad_record.args == ()
+
+    # /health rejects non-loopback Host header and returns HTTP 500 on snapshot failure
+    should_fail = [False]
+
+    async def _snap() -> dict[str, Any]:
+        if should_fail[0]:
+            raise RuntimeError("db exploded")
+        return {"ok": True, "connected": True}
+
+    server = await start_health_server(0, _snap)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with httpx.AsyncClient() as client:
+            ok_resp = await client.get(f"http://127.0.0.1:{port}/health")
+            assert ok_resp.status_code == 200
+
+            evil_resp = await client.get(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Host": "evil.example.com"},
+            )
+            assert evil_resp.status_code == 400
+
+            lh_resp = await client.get(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Host": f"localhost:{port}"},
+            )
+            assert lh_resp.status_code == 200
+
+            should_fail[0] = True
+            err_resp = await client.get(f"http://127.0.0.1:{port}/health")
+            assert err_resp.status_code == 500
+            assert err_resp.json()["error"] == "internal_error"
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def test_h15_pythonw_stderr_none_logs_startup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # H15: main() handles sys.stderr=None (pythonw.exe) and logs startup failure cleanly
+    monkeypatch.setenv("LOCAL_ARTIFACTS_STATE_DIR", str(tmp_path / "pw_state"))
+    monkeypatch.setattr("sys.stderr", None)
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text("client_id = ''\nbridge_token = ''\n", encoding="utf-8")
+    rc = bridge_main(["--config", str(bad_cfg)])
+    assert rc == 1
+    log_file = tmp_path / "pw_state" / "logs" / "bridge.log"
+    assert log_file.is_file()
+    log_text = log_file.read_text(encoding="utf-8").lower()
+    assert "unhandled error" in log_text
+    assert "client_id is required" in log_text
+

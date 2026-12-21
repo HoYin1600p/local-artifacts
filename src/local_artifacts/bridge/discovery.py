@@ -14,15 +14,51 @@ from pathlib import Path
 from local_artifacts.core.config import HarnessBinaryOverrides
 from local_artifacts.core.constants import Harness
 
+RESTRICTED_ENV_KEYS = frozenset(
+    {
+        "LOCAL_ARTIFACTS_BRIDGE_TOKEN",
+        "LOCAL_ARTIFACTS_AGENT_TOKEN",
+        "LOCAL_ARTIFACTS_ADMIN_TOKEN",
+        "LOCAL_ARTIFACTS_CSRF_SECRET",
+        "LOCAL_ARTIFACTS_TOKEN",
+        "LOCAL_ARTIFACTS_BROWSER_TOKEN",
+        "LOCAL_ARTIFACTS_BRIDGE_TOKENS",
+    }
+)
+
 _CODEX_APPX_CACHE_TTL_SEC = 300.0
-_BATCH_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+_WINDOWS_NATIVE_EXE_SUFFIXES = frozenset({".exe", ".com"})
+_BATCH_SHIM_SUFFIXES = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".wsh", ".msc"})
 
 
-def is_batch_shim(path: str | Path | None) -> bool:
-    """Return True if ``path`` points to a Windows ``.cmd`` or ``.bat`` wrapper."""
+def sanitized_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of the environment with bridge/server secret tokens stripped."""
+    source = os.environ if base_env is None else base_env
+    return {k: v for k, v in source.items() if k not in RESTRICTED_ENV_KEYS}
+
+
+def _looks_like_windows_path(raw: str) -> bool:
+    return ("\\" in raw) or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+
+
+def is_batch_shim(path: str | Path | None, *, platform: str | None = None) -> bool:
+    """Return True if ``path`` is a batch/script shim or non-native executable on Windows.
+
+    On Windows targets, uses a strict native allowlist (``{".exe", ".com"}``) and rejects
+    trailing dots/spaces (e.g. ``codex.cmd.``).
+    """
     if not path:
         return False
-    return Path(str(path)).suffix.lower() in _BATCH_SHIM_SUFFIXES
+    raw = str(path)
+    name = Path(raw).name
+    if not name or name.endswith((".", " ")):
+        return True
+    suffix = Path(raw).suffix.lower()
+    if suffix in _BATCH_SHIM_SUFFIXES:
+        return True
+    if platform == "win32" or (platform is None and _looks_like_windows_path(raw)):
+        return suffix not in _WINDOWS_NATIVE_EXE_SUFFIXES
+    return False
 
 
 def _is_usable_file(path: Path, *, platform: str) -> bool:
@@ -43,10 +79,20 @@ def _expand_path(raw: str, *, env: Mapping[str, str], home: Path) -> Path:
     return Path(expanded)
 
 
+def _resolve_windows_powershell_path(env: Mapping[str, str] | None = None) -> str | None:
+    source = os.environ if env is None else env
+    system_root = source.get("SystemRoot") or source.get("SYSTEMROOT") or r"C:\Windows"
+    candidate = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(candidate) if candidate.is_file() else None
+
+
 def _default_codex_appx_probe() -> str | None:
     """Query the installed OpenAI.Codex Appx package path via PowerShell (never list WindowsApps)."""
+    powershell = _resolve_windows_powershell_path()
+    if powershell is None:
+        return None
     cmd = [
-        "powershell.exe",
+        powershell,
         "-NoProfile",
         "-NonInteractive",
         "-Command",
@@ -63,6 +109,7 @@ def _default_codex_appx_probe() -> str | None:
             text=True,
             timeout=10.0,
             check=False,
+            env=sanitized_child_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -190,12 +237,12 @@ class BinaryDiscovery:
                 return str(override_path)
             return None
 
-        # 2. PATH lookup via shutil.which (on Windows, keep searching if only a .cmd/.bat shim matched)
+        # 2. PATH lookup via shutil.which (on Windows, keep searching if only a shim matched)
         shim_fallback: str | None = None
         for name in self._command_names(harness):
             found = self._which(name)
             if found:
-                if self._platform == "win32" and is_batch_shim(found):
+                if self._platform == "win32" and is_batch_shim(found, platform=self._platform):
                     # Prefer a sibling native .exe if present alongside the shim
                     sibling_exe = Path(found).with_suffix(".exe")
                     if _is_usable_file(sibling_exe, platform=self._platform):

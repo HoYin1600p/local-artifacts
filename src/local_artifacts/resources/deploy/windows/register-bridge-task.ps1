@@ -20,6 +20,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 function Resolve-BridgePython {
     param([string]$Requested)
@@ -131,8 +132,19 @@ if (-not $DryRun) {
 }
 
 if ($Start) {
-    $actions.Add("Start-ScheduledTask -TaskName $TaskName")
+    $actions.Add("Restart Scheduled Task '$TaskName' (stop if running, then start)")
     if (-not $DryRun) {
+        $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($existingTask -and $existingTask.State -eq "Running") {
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 15; $i++) {
+                $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                if (-not $existingTask -or $existingTask.State -ne "Running") {
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+        }
         Start-ScheduledTask -TaskName $TaskName
         $started = $true
     }

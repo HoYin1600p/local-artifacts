@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from local_artifacts.bridge.adapters.base import BaseWakeAdapter, is_cwd_allowed
+from local_artifacts.bridge.adapters.base import BaseWakeAdapter, resolve_allowed_cwd
 from local_artifacts.core.config import BridgePolicy
 from local_artifacts.core.constants import Harness, WakeOutcome
 from local_artifacts.core.models import WakeResult
@@ -114,7 +114,8 @@ class CodexWakeAdapter(BaseWakeAdapter):
         on_closed = str(fallback.get("on_closed", "notify_only"))
         if on_closed == "exec_fallback" and policy.allow_unattended_exec:
             fb_cwd = str(fallback.get("cwd", "")).strip()
-            if not is_cwd_allowed(fb_cwd, policy):
+            resolved_fb_cwd = resolve_allowed_cwd(fb_cwd, policy)
+            if resolved_fb_cwd is None:
                 return WakeResult(
                     outcome=WakeOutcome.REJECTED,
                     retryable=False,
@@ -123,11 +124,11 @@ class CodexWakeAdapter(BaseWakeAdapter):
                     message="Codex exec_fallback cwd rejected by local policy",
                 )
 
-            fb_argv = [binary, "exec", "--cd", fb_cwd, prompt_text]
+            fb_argv = [binary, "exec", "--cd", resolved_fb_cwd, "--", prompt_text]
             try:
                 fb_result = await self._exec(
                     fb_argv,
-                    cwd=fb_cwd,
+                    cwd=resolved_fb_cwd,
                     timeout_sec=timeout_sec,
                 )
             except FileNotFoundError:

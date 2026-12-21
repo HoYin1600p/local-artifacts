@@ -2,8 +2,9 @@
 """Download and verify pinned third-party browser libraries for offline serving.
 
 Usage:
-    python scripts/bundle_vendor.py            # Download pinned versions and write manifest
-    python scripts/bundle_vendor.py --verify   # Strictly offline SHA-256 verification
+    python scripts/bundle_vendor.py                    # Download pinned libs, manifest, and notices
+    python scripts/bundle_vendor.py --refresh-notices  # Fetch exact upstream license texts only
+    python scripts/bundle_vendor.py --verify           # Strictly offline SHA-256 verification
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ class VendorSpec:
     base_name: str
     source_url: str
     license_id: str
+    license_url: str
     homepage: str
     global_symbol: str
 
@@ -45,6 +47,7 @@ PINNED_LIBRARIES: tuple[VendorSpec, ...] = (
         base_name="chart.umd",
         source_url="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js",
         license_id="MIT",
+        license_url="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/LICENSE.md",
         homepage="https://www.chartjs.org/",
         global_symbol="Chart",
     ),
@@ -55,6 +58,7 @@ PINNED_LIBRARIES: tuple[VendorSpec, ...] = (
         base_name="marked.umd",
         source_url="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js",
         license_id="MIT",
+        license_url="https://cdn.jsdelivr.net/npm/marked@15.0.7/LICENSE.md",
         homepage="https://marked.js.org/",
         global_symbol="marked",
     ),
@@ -65,6 +69,7 @@ PINNED_LIBRARIES: tuple[VendorSpec, ...] = (
         base_name="mermaid",
         source_url="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js",
         license_id="MIT",
+        license_url="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/LICENSE",
         homepage="https://mermaid.js.org/",
         global_symbol="mermaid",
     ),
@@ -75,10 +80,13 @@ PINNED_LIBRARIES: tuple[VendorSpec, ...] = (
         base_name="lucide.umd",
         source_url="https://cdn.jsdelivr.net/npm/lucide@0.475.0/dist/umd/lucide.min.js",
         license_id="ISC",
+        license_url="https://cdn.jsdelivr.net/npm/lucide@0.475.0/LICENSE",
         homepage="https://lucide.dev/",
         global_symbol="lucide",
     ),
 )
+
+_SPEC_BY_ALIAS = {spec.alias: spec for spec in PINNED_LIBRARIES}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -93,7 +101,19 @@ def _download_bytes(url: str, timeout: float = 30.0) -> bytes:
         return resp.read()
 
 
-def _write_notices(entries: dict[str, dict[str, Any]]) -> None:
+def _fetch_license_texts(aliases: list[str]) -> dict[str, str]:
+    texts: dict[str, str] = {}
+    for alias in aliases:
+        spec = _SPEC_BY_ALIAS[alias]
+        raw = _download_bytes(spec.license_url)
+        normalized = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not normalized:
+            raise RuntimeError(f"Empty license file fetched for {alias} from {spec.license_url}")
+        texts[alias] = normalized
+    return texts
+
+
+def _write_notices(entries: dict[str, dict[str, Any]], license_texts: dict[str, str]) -> None:
     lines = [
         "# Third-Party Vendor Notices",
         "",
@@ -111,25 +131,50 @@ def _write_notices(entries: dict[str, dict[str, Any]]) -> None:
             f"{item['license']} | `{item['filename']}` | `{item['global_symbol']}` | "
             f"<{item['source_url']}> |"
         )
-    lines.extend(
-        [
-            "",
-            "## License Notes",
-            "",
-            (
-                "- **MIT License** (Chart.js, Marked, Mermaid): Permission is hereby granted, free of charge, "
-                "to any person obtaining a copy of this software and associated documentation files to deal in "
-                "the Software without restriction, subject to inclusion of the copyright and permission notice."
-            ),
-            (
-                "- **ISC License** (Lucide): Permission to use, copy, modify, and/or distribute this software "
-                "for any purpose with or without fee is hereby granted, provided that the copyright notice and "
-                "permission notice appear in all copies."
-            ),
-            "",
-        ]
+    lines.extend(["", "## Full Verbatim License Texts", ""])
+    for alias in sorted(entries):
+        item = entries[alias]
+        spec = _SPEC_BY_ALIAS[alias]
+        lines.extend(
+            [
+                f"### {item['display_name']} {item['version']} ({item['license']})",
+                "",
+                f"Homepage: <{spec.homepage}>  ",
+                f"License source: <{spec.license_url}>",
+                "",
+                "```text",
+                license_texts[alias],
+                "```",
+                "",
+            ]
+        )
+    NOTICES_PATH.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
+def refresh_notices() -> int:
+    if not MANIFEST_PATH.is_file():
+        print(f"ERROR: Missing manifest at {MANIFEST_PATH}", file=sys.stderr)
+        return 1
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    libraries = manifest.get("libraries")
+    if not isinstance(libraries, dict) or not libraries:
+        print("ERROR: Manifest has no libraries entries.", file=sys.stderr)
+        return 1
+    aliases = sorted(libraries.keys())
+    try:
+        license_texts = _fetch_license_texts(aliases)
+    except (HTTPError, URLError, OSError, RuntimeError, KeyError) as exc:
+        print(f"ERROR: Failed to fetch upstream license texts: {exc}", file=sys.stderr)
+        return 1
+    _write_notices(libraries, license_texts)
+    # Normalize manifest line endings to LF as well.
+    MANIFEST_PATH.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
-    NOTICES_PATH.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Updated {NOTICES_PATH} with verbatim upstream license texts for {len(aliases)} libraries.")
+    return 0
 
 
 def bundle() -> int:
@@ -137,11 +182,13 @@ def bundle() -> int:
     existing_js = set(VENDOR_DIR.glob("*.js"))
     keep_js: set[Path] = set()
     libraries: dict[str, dict[str, Any]] = {}
+    license_texts: dict[str, str] = {}
 
     for spec in PINNED_LIBRARIES:
         print(f"Downloading {spec.display_name} {spec.version} from {spec.source_url} ...")
         try:
             content = _download_bytes(spec.source_url)
+            lic_raw = _download_bytes(spec.license_url)
         except (HTTPError, URLError, OSError, RuntimeError) as exc:
             print(f"ERROR: Failed to download {spec.alias}: {exc}", file=sys.stderr)
             return 1
@@ -152,6 +199,12 @@ def bundle() -> int:
                 file=sys.stderr,
             )
             return 1
+
+        lic_text = lic_raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not lic_text:
+            print(f"ERROR: Empty license text for {spec.alias}.", file=sys.stderr)
+            return 1
+        license_texts[spec.alias] = lic_text
 
         digest = _sha256_bytes(content)
         hash8 = digest[:8]
@@ -168,6 +221,7 @@ def bundle() -> int:
             "sha256": digest,
             "size_bytes": len(content),
             "license": spec.license_id,
+            "license_url": spec.license_url,
             "homepage": spec.homepage,
             "source_url": spec.source_url,
             "global_symbol": spec.global_symbol,
@@ -193,8 +247,12 @@ def bundle() -> int:
         "manifest_version": MANIFEST_VERSION,
         "libraries": libraries,
     }
-    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    _write_notices(libraries)
+    MANIFEST_PATH.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _write_notices(libraries, license_texts)
     print(f"Wrote {MANIFEST_PATH} and {NOTICES_PATH}")
     return 0
 
@@ -249,6 +307,14 @@ def verify() -> int:
 
     if not NOTICES_PATH.is_file():
         errors.append(f"Missing {NOTICES_PATH}")
+    else:
+        notices_text = NOTICES_PATH.read_text(encoding="utf-8")
+        for spec in PINNED_LIBRARIES:
+            heading = f"### {spec.display_name} {spec.version} ({spec.license_id})"
+            if heading not in notices_text:
+                errors.append(f"THIRD_PARTY_NOTICES.md missing verbatim section {heading!r}")
+        if "## Full Verbatim License Texts" not in notices_text:
+            errors.append("THIRD_PARTY_NOTICES.md missing '## Full Verbatim License Texts' section")
 
     if errors:
         for err in errors:
@@ -266,9 +332,16 @@ def main() -> int:
         action="store_true",
         help="Offline mode: verify all files match SHA-256 digests in vendor-manifest.json.",
     )
+    parser.add_argument(
+        "--refresh-notices",
+        action="store_true",
+        help="Fetch exact upstream license texts and regenerate THIRD_PARTY_NOTICES.md.",
+    )
     args = parser.parse_args()
     if args.verify:
         return verify()
+    if args.refresh_notices:
+        return refresh_notices()
     return bundle()
 
 

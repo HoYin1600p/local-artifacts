@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from local_artifacts.bridge.discovery import BinaryDiscovery, is_batch_shim
-from local_artifacts.bridge.dispatcher import DeliveryDispatcher
 from local_artifacts.bridge.prompt_builder import build_wake_prompt
-from local_artifacts.bridge.state_store import (
-    BridgeStateStore,
-    LedgerEntry,
-    PendingAckEntry,
-)
-from local_artifacts.bridge.ws_client import BridgeDaemonClient
 
 __all__ = [
     "BinaryDiscovery",
     "BridgeDaemonClient",
+    "BridgeHttpFallback",
     "BridgeStateStore",
     "DeliveryDispatcher",
     "LedgerEntry",
@@ -22,3 +18,23 @@ __all__ = [
     "build_wake_prompt",
     "is_batch_shim",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"BridgeStateStore", "LedgerEntry", "PendingAckEntry"}:
+        from local_artifacts.bridge import state_store  # noqa: PLC0415
+
+        return getattr(state_store, name)
+    if name == "BridgeDaemonClient":
+        from local_artifacts.bridge.ws_client import BridgeDaemonClient  # noqa: PLC0415
+
+        return BridgeDaemonClient
+    if name == "DeliveryDispatcher":
+        from local_artifacts.bridge.dispatcher import DeliveryDispatcher  # noqa: PLC0415
+
+        return DeliveryDispatcher
+    if name == "BridgeHttpFallback":
+        from local_artifacts.bridge.http_fallback import BridgeHttpFallback  # noqa: PLC0415
+
+        return BridgeHttpFallback
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

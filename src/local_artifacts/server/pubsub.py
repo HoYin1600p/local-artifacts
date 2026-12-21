@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 
 from local_artifacts.core.models import ChangeLogEntry
@@ -43,9 +44,14 @@ class InMemoryEventBus:
         self._overflowed.discard(q)
 
     def pop_overflowed(self, q: asyncio.Queue[ChangeLogEntry]) -> bool:
-        """Return True (and clear flag) if this subscriber queue overflowed."""
+        """Return True (and clear flag + drain queue) if this subscriber queue overflowed."""
         if q in self._overflowed:
             self._overflowed.discard(q)
+            while True:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             return True
         return False
 
@@ -77,10 +83,8 @@ class InMemoryEventBus:
                     payload={"reason": "subscriber_overflow"},
                     created_at_ms=entry.created_at_ms,
                 )
-                try:
+                with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(sentinel)
-                except asyncio.QueueFull:
-                    pass
 
     def notify_scheduler(self) -> None:
         try:

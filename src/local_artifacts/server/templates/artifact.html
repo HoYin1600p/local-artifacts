@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="{{THEME}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -17,9 +17,24 @@
         <span id="artifact-status" class="badge">loading</span>
       </div>
       <div class="topbar-right">
-        <button id="theme-toggle" type="button" class="btn">Light</button>
+        <button id="theme-toggle" type="button" class="btn" aria-label="Toggle color theme">Light</button>
         <button id="btn-archive" type="button" class="btn hide-sm">Archive</button>
         <button id="btn-delete" type="button" class="btn btn-danger hide-sm">Delete</button>
+        <div class="mobile-menu-wrap show-sm">
+          <button
+            id="btn-more-menu"
+            type="button"
+            class="btn btn-icon"
+            aria-label="More artifact actions"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="mobile-menu"
+          >&#8942;</button>
+          <div id="mobile-menu" class="mobile-menu" role="menu" hidden>
+            <button id="btn-archive-mobile" type="button" class="btn" role="menuitem">Archive</button>
+            <button id="btn-delete-mobile" type="button" class="btn btn-danger" role="menuitem">Delete</button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -35,31 +50,37 @@
       </label>
     </div>
 
-    <div id="confirm-banner" class="banner banner-warn" hidden>
-      <span id="confirm-text">Confirm send to agent?</span>
+    <div id="confirm-banner" class="banner banner-warn" role="alertdialog" aria-live="assertive" hidden>
+      <span id="confirm-text" class="banner-text">Confirm send to agent?</span>
       <div class="topbar-right">
         <button id="btn-confirm-send" type="button" class="btn btn-primary">Confirm send</button>
         <button id="btn-confirm-cancel" type="button" class="btn">Cancel</button>
       </div>
     </div>
 
-    <div id="update-banner" class="banner banner-info" hidden>
-      <span id="update-text">Update available — Reload</span>
+    <div id="update-banner" class="banner banner-info" role="status" aria-live="polite" hidden>
+      <span id="update-text" class="banner-text">Update available — Reload</span>
       <button id="btn-reload-update" type="button" class="btn btn-primary">Reload</button>
     </div>
 
-    <div id="conflict-banner" class="banner banner-err" hidden>
-      <span>State conflict detected (updated elsewhere).</span>
+    <div id="conflict-banner" class="banner banner-err" role="alert" aria-live="assertive" hidden>
+      <span class="banner-text">State conflict detected (updated elsewhere).</span>
       <button id="btn-conflict-reload" type="button" class="btn btn-primary">Reload latest</button>
     </div>
 
-    <div id="retry-banner" class="banner banner-warn" hidden>
-      <span>Last delivery did not complete cleanly.</span>
+    <div id="render-error-banner" class="banner banner-err" role="alert" aria-live="assertive" hidden>
+      <span id="render-error-text" class="banner-text">Failed to load artifact.</span>
+      <button id="btn-render-retry" type="button" class="btn btn-primary">Retry</button>
+    </div>
+
+    <div id="retry-banner" class="banner banner-warn" role="alert" aria-live="polite" hidden>
+      <span class="banner-text">Last delivery did not complete cleanly.</span>
       <button id="btn-retry-delivery" type="button" class="btn btn-primary">Retry delivery</button>
     </div>
 
-    <div id="reply-banner" class="banner banner-ok" hidden>
-      <span id="reply-text"></span>
+    <div id="reply-banner" class="banner banner-ok" role="status" aria-live="polite" hidden>
+      <span id="reply-text" class="banner-text"></span>
+      <button id="btn-dismiss-reply" type="button" class="btn btn-dismiss" aria-label="Dismiss reply">&times;</button>
     </div>
 
     <main class="frame-wrap">
@@ -72,7 +93,7 @@
     </main>
 
     <footer class="bottom-bar">
-      <span id="viewer-conn" class="badge badge-info">Connecting</span>
+      <span id="viewer-conn" class="badge badge-info" aria-live="polite">Connecting</span>
       <span>Sandboxed opaque origin</span>
     </footer>
   </div>
@@ -80,6 +101,7 @@
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
-  <script src="/static/host.js"></script>
+  <script src="/static/host-common.js"></script>
+  <script src="/static/host-viewer.js"></script>
 </body>
 </html>

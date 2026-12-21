@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
@@ -83,9 +84,14 @@ def _model_to_dict(payload: Any) -> dict[str, Any]:
     raise TypeError(f"Expected Pydantic model or dict, got {type(payload).__name__}")
 
 
-def _build_headers(agent_token: str, idempotency_key: str | None = None) -> dict[str, str]:
+def _build_headers(
+    agent_token: str,
+    idempotency_key: str | None = None,
+    *,
+    include_auth: bool = True,
+) -> dict[str, str]:
     headers: dict[str, str] = {"Accept": "application/json"}
-    if agent_token:
+    if include_auth and agent_token:
         headers["Authorization"] = f"Bearer {agent_token}"
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
@@ -108,7 +114,213 @@ def _filter_params(raw: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in raw.items() if v is not None and v != ""}
 
 
-class ArtifactClient:
+@dataclass(frozen=True)
+class _RequestSpec:
+    method: str
+    path: str
+    json_body: dict[str, Any] | None = None
+    params: dict[str, Any] | None = None
+    idempotency_key: str | None = None
+    include_auth: bool = True
+
+
+class _BaseArtifactClient:
+    """Shared request-spec builders and response handling for sync/async clients."""
+
+    def __init__(
+        self,
+        base_url: str,
+        agent_token: str = "",
+        *,
+        max_retries: int = 3,
+        retry_backoff_sec: float = 0.25,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.agent_token = agent_token
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+
+    def _prepare_request(
+        self, spec: _RequestSpec
+    ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
+        upper_method = spec.method.upper()
+        is_mutating = upper_method in MUTATING_METHODS
+        idem_key = spec.idempotency_key
+        if is_mutating and not idem_key:
+            idem_key = generate_id("idem", 12)
+        headers = _build_headers(
+            self.agent_token,
+            idem_key if is_mutating else None,
+            include_auth=spec.include_auth,
+        )
+        params = _filter_params(spec.params) if spec.params else None
+        return upper_method, spec.path, headers, spec.json_body, params
+
+    def _handle_response(self, response: httpx.Response, path: str) -> Any:
+        if response.status_code >= 400:
+            raise _parse_error_response(response)
+        if response.status_code == 204 or not response.content:
+            return {"ok": True}
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise LocalArtifactsError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Invalid JSON response from {self.base_url}{path}",
+                status_code=response.status_code,
+            ) from exc
+
+    @staticmethod
+    def _validate_event_ownership(artifact_id: str, event_id: str, event_data: Any) -> Any:
+        if isinstance(event_data, dict) and event_data.get("artifact_id") and event_data["artifact_id"] != artifact_id:
+            raise LocalArtifactsError(
+                ErrorCode.EVENT_NOT_FOUND,
+                f"Event {event_id!r} does not belong to artifact {artifact_id!r}.",
+                status_code=404,
+            )
+        return event_data
+
+    @staticmethod
+    def _spec_health(*, authenticated: bool = False) -> _RequestSpec:
+        return _RequestSpec("GET", "/api/v1/health", include_auth=authenticated)
+
+    @staticmethod
+    def _spec_publish(
+        req: PublishArtifactRequest | dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        model = req if isinstance(req, PublishArtifactRequest) else PublishArtifactRequest(**req)
+        return _RequestSpec(
+            "POST",
+            "/api/v1/artifacts",
+            json_body=_model_to_dict(model),
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_update(
+        artifact_id: str,
+        req: UpdateArtifactRequest | dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        model = req if isinstance(req, UpdateArtifactRequest) else UpdateArtifactRequest(**req)
+        return _RequestSpec(
+            "PATCH",
+            _artifact_path(artifact_id),
+            json_body=_model_to_dict(model),
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_reply(
+        artifact_id: str,
+        req: ReplyArtifactRequest | dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        model = req if isinstance(req, ReplyArtifactRequest) else ReplyArtifactRequest(**req)
+        return _RequestSpec(
+            "POST",
+            _artifact_path(artifact_id, "/reply"),
+            json_body=_model_to_dict(model),
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_get_artifact(
+        artifact_id: str,
+        *,
+        include_html: bool = False,
+        version: int | None = None,
+        include_events: bool = True,
+        events_limit: int = 20,
+    ) -> _RequestSpec:
+        params: dict[str, Any] = {
+            "include_html": str(bool(include_html)).lower(),
+            "include_events": str(bool(include_events)).lower(),
+            "events_limit": int(events_limit),
+        }
+        if version is not None:
+            params["version"] = int(version)
+        return _RequestSpec("GET", _artifact_path(artifact_id), params=params)
+
+    @staticmethod
+    def _spec_list_artifacts(
+        *,
+        lifecycle_status: str | None = None,
+        workflow_status: str | None = None,
+        harness: str | None = None,
+        session_id: str | None = None,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> _RequestSpec:
+        return _RequestSpec(
+            "GET",
+            "/api/v1/artifacts",
+            params={
+                "lifecycle_status": lifecycle_status,
+                "workflow_status": workflow_status,
+                "harness": harness,
+                "session_id": session_id,
+                "limit": int(limit),
+                "cursor": cursor,
+            },
+        )
+
+    @staticmethod
+    def _spec_get_event(event_id: str) -> _RequestSpec:
+        return _RequestSpec("GET", _event_path(event_id))
+
+    @staticmethod
+    def _spec_ack_event(
+        event_id: str,
+        *,
+        note: str = "",
+        status: str = "replied",
+        artifact_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        model = AckEventRequest(note=note, status=status)  # type: ignore[arg-type]
+        params = {"artifact_id": artifact_id} if artifact_id else None
+        return _RequestSpec(
+            "POST",
+            _event_path(event_id, "/ack"),
+            json_body=_model_to_dict(model),
+            params=params,
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_close_artifact(
+        artifact_id: str,
+        *,
+        reason: str = "",
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        model = CloseArtifactRequest(reason=reason)
+        return _RequestSpec(
+            "POST",
+            _artifact_path(artifact_id, "/close"),
+            json_body=_model_to_dict(model),
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_delete_artifact(
+        artifact_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        return _RequestSpec(
+            "DELETE",
+            _artifact_path(artifact_id),
+            idempotency_key=idempotency_key,
+        )
+
+
+class ArtifactClient(_BaseArtifactClient):
     """Async REST client for ``local-artifacts`` server agent endpoints."""
 
     def __init__(
@@ -121,10 +333,12 @@ class ArtifactClient:
         retry_backoff_sec: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.agent_token = agent_token
-        self.max_retries = max(0, int(max_retries))
-        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        super().__init__(
+            base_url,
+            agent_token,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+        )
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout_sec,
@@ -140,7 +354,7 @@ class ArtifactClient:
         max_retries: int = 3,
         retry_backoff_sec: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
-    ) -> ArtifactClient:
+    ) -> Self:
         cfg = config or ClientConfig.load()
         return cls(
             cfg.server_url,
@@ -151,7 +365,7 @@ class ArtifactClient:
             transport=transport,
         )
 
-    async def __aenter__(self) -> ArtifactClient:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_: object) -> None:
@@ -160,21 +374,8 @@ class ArtifactClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        json_body: dict[str, Any] | None = None,
-        params: dict[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> Any:
-        upper_method = method.upper()
-        idem_key = idempotency_key
-        if upper_method in MUTATING_METHODS and not idem_key:
-            idem_key = generate_id("idem", 12)
-        headers = _build_headers(self.agent_token, idem_key if upper_method in MUTATING_METHODS else None)
-
+    async def _send(self, spec: _RequestSpec) -> Any:
+        upper_method, path, headers, json_body, params = self._prepare_request(spec)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
@@ -183,7 +384,7 @@ class ArtifactClient:
                     path,
                     headers=headers,
                     json=json_body,
-                    params=_filter_params(params) if params else None,
+                    params=params,
                 )
             except httpx.TransportError as exc:
                 last_exc = exc
@@ -200,19 +401,7 @@ class ArtifactClient:
                 await asyncio.sleep(_backoff_seconds(self.retry_backoff_sec, attempt))
                 continue
 
-            if response.status_code >= 400:
-                raise _parse_error_response(response)
-
-            if response.status_code == 204 or not response.content:
-                return {"ok": True}
-            try:
-                return response.json()
-            except ValueError as exc:
-                raise LocalArtifactsError(
-                    ErrorCode.INTERNAL_ERROR,
-                    f"Invalid JSON response from {self.base_url}{path}",
-                    status_code=response.status_code,
-                ) from exc
+            return self._handle_response(response, path)
 
         raise LocalArtifactsError(
             ErrorCode.INTERNAL_ERROR,
@@ -220,8 +409,8 @@ class ArtifactClient:
             status_code=503,
         )
 
-    async def health(self) -> dict[str, Any]:
-        return await self._request("GET", "/api/v1/health")
+    async def health(self, *, authenticated: bool = False) -> dict[str, Any]:
+        return await self._send(self._spec_health(authenticated=authenticated))
 
     async def publish(
         self,
@@ -229,13 +418,7 @@ class ArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = req if isinstance(req, PublishArtifactRequest) else PublishArtifactRequest(**req)
-        return await self._request(
-            "POST",
-            "/api/v1/artifacts",
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
-        )
+        return await self._send(self._spec_publish(req, idempotency_key=idempotency_key))
 
     async def update(
         self,
@@ -244,13 +427,7 @@ class ArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = req if isinstance(req, UpdateArtifactRequest) else UpdateArtifactRequest(**req)
-        return await self._request(
-            "PATCH",
-            _artifact_path(artifact_id),
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
-        )
+        return await self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
 
     async def reply(
         self,
@@ -259,13 +436,7 @@ class ArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = req if isinstance(req, ReplyArtifactRequest) else ReplyArtifactRequest(**req)
-        return await self._request(
-            "POST",
-            _artifact_path(artifact_id, "/reply"),
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
-        )
+        return await self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
 
     async def get_artifact(
         self,
@@ -277,22 +448,17 @@ class ArtifactClient:
         events_limit: int = 20,
         event_id: str | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {
-            "include_html": str(bool(include_html)).lower(),
-            "include_events": str(bool(include_events)).lower(),
-            "events_limit": int(events_limit),
-        }
-        if version is not None:
-            params["version"] = int(version)
-        data = await self._request("GET", _artifact_path(artifact_id), params=params)
+        data = await self._send(
+            self._spec_get_artifact(
+                artifact_id,
+                include_html=include_html,
+                version=version,
+                include_events=include_events,
+                events_limit=events_limit,
+            )
+        )
         if event_id:
-            ev = await self.get_event(event_id)
-            if isinstance(ev, dict) and ev.get("artifact_id") and ev["artifact_id"] != artifact_id:
-                raise LocalArtifactsError(
-                    ErrorCode.EVENT_NOT_FOUND,
-                    f"Event {event_id!r} does not belong to artifact {artifact_id!r}.",
-                    status_code=404,
-                )
+            ev = self._validate_event_ownership(artifact_id, event_id, await self.get_event(event_id))
             if isinstance(data, dict):
                 data["requested_event"] = ev
         return data
@@ -307,21 +473,19 @@ class ArtifactClient:
         limit: int = 20,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        return await self._request(
-            "GET",
-            "/api/v1/artifacts",
-            params={
-                "lifecycle_status": lifecycle_status,
-                "workflow_status": workflow_status,
-                "harness": harness,
-                "session_id": session_id,
-                "limit": int(limit),
-                "cursor": cursor,
-            },
+        return await self._send(
+            self._spec_list_artifacts(
+                lifecycle_status=lifecycle_status,
+                workflow_status=workflow_status,
+                harness=harness,
+                session_id=session_id,
+                limit=limit,
+                cursor=cursor,
+            )
         )
 
     async def get_event(self, event_id: str) -> dict[str, Any]:
-        return await self._request("GET", _event_path(event_id))
+        return await self._send(self._spec_get_event(event_id))
 
     async def ack_event(
         self,
@@ -332,14 +496,14 @@ class ArtifactClient:
         artifact_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = AckEventRequest(note=note, status=status)  # type: ignore[arg-type]
-        params = {"artifact_id": artifact_id} if artifact_id else None
-        return await self._request(
-            "POST",
-            _event_path(event_id, "/ack"),
-            json_body=_model_to_dict(model),
-            params=params,
-            idempotency_key=idempotency_key,
+        return await self._send(
+            self._spec_ack_event(
+                event_id,
+                note=note,
+                status=status,
+                artifact_id=artifact_id,
+                idempotency_key=idempotency_key,
+            )
         )
 
     async def close_artifact(
@@ -349,12 +513,8 @@ class ArtifactClient:
         reason: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = CloseArtifactRequest(reason=reason)
-        return await self._request(
-            "POST",
-            _artifact_path(artifact_id, "/close"),
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
+        return await self._send(
+            self._spec_close_artifact(artifact_id, reason=reason, idempotency_key=idempotency_key)
         )
 
     async def delete_artifact(
@@ -363,14 +523,12 @@ class ArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return await self._request(
-            "DELETE",
-            _artifact_path(artifact_id),
-            idempotency_key=idempotency_key,
+        return await self._send(
+            self._spec_delete_artifact(artifact_id, idempotency_key=idempotency_key)
         )
 
 
-class SyncArtifactClient:
+class SyncArtifactClient(_BaseArtifactClient):
     """Synchronous REST client mirroring :class:`ArtifactClient`."""
 
     def __init__(
@@ -383,10 +541,12 @@ class SyncArtifactClient:
         retry_backoff_sec: float = 0.25,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.agent_token = agent_token
-        self.max_retries = max(0, int(max_retries))
-        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        super().__init__(
+            base_url,
+            agent_token,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+        )
         self._client = httpx.Client(
             base_url=self.base_url,
             timeout=timeout_sec,
@@ -402,7 +562,7 @@ class SyncArtifactClient:
         max_retries: int = 3,
         retry_backoff_sec: float = 0.25,
         transport: httpx.BaseTransport | None = None,
-    ) -> SyncArtifactClient:
+    ) -> Self:
         cfg = config or ClientConfig.load()
         return cls(
             cfg.server_url,
@@ -413,7 +573,7 @@ class SyncArtifactClient:
             transport=transport,
         )
 
-    def __enter__(self) -> SyncArtifactClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -422,21 +582,8 @@ class SyncArtifactClient:
     def close(self) -> None:
         self._client.close()
 
-    def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        json_body: dict[str, Any] | None = None,
-        params: dict[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> Any:
-        upper_method = method.upper()
-        idem_key = idempotency_key
-        if upper_method in MUTATING_METHODS and not idem_key:
-            idem_key = generate_id("idem", 12)
-        headers = _build_headers(self.agent_token, idem_key if upper_method in MUTATING_METHODS else None)
-
+    def _send(self, spec: _RequestSpec) -> Any:
+        upper_method, path, headers, json_body, params = self._prepare_request(spec)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
@@ -445,7 +592,7 @@ class SyncArtifactClient:
                     path,
                     headers=headers,
                     json=json_body,
-                    params=_filter_params(params) if params else None,
+                    params=params,
                 )
             except httpx.TransportError as exc:
                 last_exc = exc
@@ -462,19 +609,7 @@ class SyncArtifactClient:
                 time.sleep(_backoff_seconds(self.retry_backoff_sec, attempt))
                 continue
 
-            if response.status_code >= 400:
-                raise _parse_error_response(response)
-
-            if response.status_code == 204 or not response.content:
-                return {"ok": True}
-            try:
-                return response.json()
-            except ValueError as exc:
-                raise LocalArtifactsError(
-                    ErrorCode.INTERNAL_ERROR,
-                    f"Invalid JSON response from {self.base_url}{path}",
-                    status_code=response.status_code,
-                ) from exc
+            return self._handle_response(response, path)
 
         raise LocalArtifactsError(
             ErrorCode.INTERNAL_ERROR,
@@ -482,8 +617,8 @@ class SyncArtifactClient:
             status_code=503,
         )
 
-    def health(self) -> dict[str, Any]:
-        return self._request("GET", "/api/v1/health")
+    def health(self, *, authenticated: bool = False) -> dict[str, Any]:
+        return self._send(self._spec_health(authenticated=authenticated))
 
     def publish(
         self,
@@ -491,13 +626,7 @@ class SyncArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = req if isinstance(req, PublishArtifactRequest) else PublishArtifactRequest(**req)
-        return self._request(
-            "POST",
-            "/api/v1/artifacts",
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
-        )
+        return self._send(self._spec_publish(req, idempotency_key=idempotency_key))
 
     def update(
         self,
@@ -506,13 +635,7 @@ class SyncArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = req if isinstance(req, UpdateArtifactRequest) else UpdateArtifactRequest(**req)
-        return self._request(
-            "PATCH",
-            _artifact_path(artifact_id),
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
-        )
+        return self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
 
     def reply(
         self,
@@ -521,13 +644,7 @@ class SyncArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = req if isinstance(req, ReplyArtifactRequest) else ReplyArtifactRequest(**req)
-        return self._request(
-            "POST",
-            _artifact_path(artifact_id, "/reply"),
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
-        )
+        return self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
 
     def get_artifact(
         self,
@@ -539,22 +656,17 @@ class SyncArtifactClient:
         events_limit: int = 20,
         event_id: str | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {
-            "include_html": str(bool(include_html)).lower(),
-            "include_events": str(bool(include_events)).lower(),
-            "events_limit": int(events_limit),
-        }
-        if version is not None:
-            params["version"] = int(version)
-        data = self._request("GET", _artifact_path(artifact_id), params=params)
+        data = self._send(
+            self._spec_get_artifact(
+                artifact_id,
+                include_html=include_html,
+                version=version,
+                include_events=include_events,
+                events_limit=events_limit,
+            )
+        )
         if event_id:
-            ev = self.get_event(event_id)
-            if isinstance(ev, dict) and ev.get("artifact_id") and ev["artifact_id"] != artifact_id:
-                raise LocalArtifactsError(
-                    ErrorCode.EVENT_NOT_FOUND,
-                    f"Event {event_id!r} does not belong to artifact {artifact_id!r}.",
-                    status_code=404,
-                )
+            ev = self._validate_event_ownership(artifact_id, event_id, self.get_event(event_id))
             if isinstance(data, dict):
                 data["requested_event"] = ev
         return data
@@ -569,21 +681,19 @@ class SyncArtifactClient:
         limit: int = 20,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            "/api/v1/artifacts",
-            params={
-                "lifecycle_status": lifecycle_status,
-                "workflow_status": workflow_status,
-                "harness": harness,
-                "session_id": session_id,
-                "limit": int(limit),
-                "cursor": cursor,
-            },
+        return self._send(
+            self._spec_list_artifacts(
+                lifecycle_status=lifecycle_status,
+                workflow_status=workflow_status,
+                harness=harness,
+                session_id=session_id,
+                limit=limit,
+                cursor=cursor,
+            )
         )
 
     def get_event(self, event_id: str) -> dict[str, Any]:
-        return self._request("GET", _event_path(event_id))
+        return self._send(self._spec_get_event(event_id))
 
     def ack_event(
         self,
@@ -594,14 +704,14 @@ class SyncArtifactClient:
         artifact_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = AckEventRequest(note=note, status=status)  # type: ignore[arg-type]
-        params = {"artifact_id": artifact_id} if artifact_id else None
-        return self._request(
-            "POST",
-            _event_path(event_id, "/ack"),
-            json_body=_model_to_dict(model),
-            params=params,
-            idempotency_key=idempotency_key,
+        return self._send(
+            self._spec_ack_event(
+                event_id,
+                note=note,
+                status=status,
+                artifact_id=artifact_id,
+                idempotency_key=idempotency_key,
+            )
         )
 
     def close_artifact(
@@ -611,12 +721,8 @@ class SyncArtifactClient:
         reason: str = "",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        model = CloseArtifactRequest(reason=reason)
-        return self._request(
-            "POST",
-            _artifact_path(artifact_id, "/close"),
-            json_body=_model_to_dict(model),
-            idempotency_key=idempotency_key,
+        return self._send(
+            self._spec_close_artifact(artifact_id, reason=reason, idempotency_key=idempotency_key)
         )
 
     def delete_artifact(
@@ -625,8 +731,6 @@ class SyncArtifactClient:
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
-            "DELETE",
-            _artifact_path(artifact_id),
-            idempotency_key=idempotency_key,
+        return self._send(
+            self._spec_delete_artifact(artifact_id, idempotency_key=idempotency_key)
         )

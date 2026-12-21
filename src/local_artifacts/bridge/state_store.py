@@ -9,14 +9,20 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
-import httpx
 from pydantic import BaseModel
 
 from local_artifacts.core.clock import Clock, SystemClock
-from local_artifacts.core.constants import LedgerState, WakeOutcome
+from local_artifacts.core.constants import DEFAULT_RETENTION_DELIVERIES_DAYS, LedgerState, WakeOutcome
 from local_artifacts.core.protocol import DeliveryDispatchFrame
 
 logger = logging.getLogger(__name__)
+
+_MS_PER_DAY = 86_400_000
+_TERMINAL_LEDGER_STATES = (
+    LedgerState.ACCEPTED.value,
+    LedgerState.COMPLETED.value,
+    LedgerState.FAILED.value,
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -108,7 +114,11 @@ def _row_to_ledger(row: aiosqlite.Row) -> LedgerEntry:
         binding_id=row["binding_id"],
         lease_id=row["lease_id"],
         attempt=row["attempt"],
-        last_confirm_generation=int(row["last_confirm_generation"]) if "last_confirm_generation" in row.keys() else 0,
+        last_confirm_generation=(
+            int(row["last_confirm_generation"])
+            if "last_confirm_generation" in row.keys()  # noqa: SIM118
+            else 0
+        ),
         state=LedgerState(row["state"]),
         outcome=WakeOutcome(outcome_val) if outcome_val else None,
         resolved_session_id=row["resolved_session_id"],
@@ -134,6 +144,28 @@ def _row_to_pending(row: aiosqlite.Row) -> PendingAckEntry:
         created_at_ms=row["created_at_ms"],
         attempts=row["attempts"],
     )
+
+
+async def _rollback_cancel_safe(conn: aiosqlite.Connection) -> None:
+    """Await ROLLBACK in a cancellation-proof loop before releasing ``_write_lock``."""
+    task = asyncio.create_task(conn.execute("ROLLBACK"))
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except sqlite3.OperationalError:
+            return
+        except sqlite3.Error:
+            logger.exception("Unexpected SQLite error during ROLLBACK")
+            return
+    # Drain any terminal exception without letting CancelledError propagate
+    try:
+        task.result()
+    except sqlite3.OperationalError:
+        return
+    except sqlite3.Error:
+        logger.exception("Unexpected SQLite error during ROLLBACK")
 
 
 class BridgeStateStore:
@@ -187,15 +219,15 @@ class BridgeStateStore:
     async def _run_write(self, fn: Any) -> Any:
         async with self._write_lock:
             conn = self._require_conn()
-            await conn.execute("BEGIN IMMEDIATE")
+            if conn.in_transaction:
+                logger.warning("BridgeStateStore found lingering transaction on entry; rolling back")
+                await _rollback_cancel_safe(conn)
             try:
+                await conn.execute("BEGIN IMMEDIATE")
                 result = await fn(conn)
                 await conn.execute("COMMIT")
             except BaseException:
-                try:
-                    await asyncio.shield(conn.execute("ROLLBACK"))
-                except Exception:
-                    pass
+                await _rollback_cancel_safe(conn)
                 raise
             return result
 
@@ -443,7 +475,9 @@ class BridgeStateStore:
                     expected_binding_revision = excluded.expected_binding_revision,
                     retryable = 0,
                     uncertain = 0,
-                    error = ''
+                    error = '',
+                    created_at_ms = excluded.created_at_ms,
+                    attempts = 0
                 """,
                 (
                     delivery_id,
@@ -483,7 +517,9 @@ class BridgeStateStore:
                     expected_binding_revision = NULL,
                     retryable = excluded.retryable,
                     uncertain = excluded.uncertain,
-                    error = excluded.error
+                    error = excluded.error,
+                    created_at_ms = excluded.created_at_ms,
+                    attempts = 0
                 """,
                 (
                     delivery_id,
@@ -504,20 +540,64 @@ class BridgeStateStore:
                 rows = await cur.fetchall()
         return [_row_to_pending(r) for r in rows]
 
-    async def remove_pending_ack(self, delivery_id: str) -> None:
-        async def _op(conn: aiosqlite.Connection) -> None:
-            await conn.execute("DELETE FROM pending_acks WHERE delivery_id = ?", (delivery_id,))
+    async def remove_pending_ack(self, delivery_id: str, lease_id: str) -> bool:
+        """Delete a pending ACK/NACK ONLY if both ``delivery_id`` and ``lease_id`` match."""
 
-        await self._run_write(_op)
-
-    async def bump_pending_ack_attempt(self, delivery_id: str) -> None:
-        async def _op(conn: aiosqlite.Connection) -> None:
-            await conn.execute(
-                "UPDATE pending_acks SET attempts = attempts + 1 WHERE delivery_id = ?",
-                (delivery_id,),
+        async def _op(conn: aiosqlite.Connection) -> bool:
+            cur = await conn.execute(
+                "DELETE FROM pending_acks WHERE delivery_id = ? AND lease_id = ?",
+                (delivery_id, lease_id),
             )
+            return (cur.rowcount or 0) > 0
 
-        await self._run_write(_op)
+        return bool(await self._run_write(_op))
+
+    async def bump_pending_ack_attempt(self, delivery_id: str, lease_id: str) -> int:
+        """Increment retry attempts for the matching ``(delivery_id, lease_id)`` row."""
+
+        async def _op(conn: aiosqlite.Connection) -> int:
+            await conn.execute(
+                "UPDATE pending_acks SET attempts = attempts + 1 WHERE delivery_id = ? AND lease_id = ?",
+                (delivery_id, lease_id),
+            )
+            async with conn.execute(
+                "SELECT attempts FROM pending_acks WHERE delivery_id = ? AND lease_id = ?",
+                (delivery_id, lease_id),
+            ) as cur:
+                row = await cur.fetchone()
+            return int(row[0]) if row is not None else 0
+
+        return int(await self._run_write(_op))
+
+    async def prune_ledger(
+        self,
+        *,
+        retention_days: int = DEFAULT_RETENTION_DELIVERIES_DAYS,
+    ) -> int:
+        """Delete terminal ledger entries (accepted/completed/failed) older than retention window."""
+        cutoff_ms = self._clock.now_ms() - (max(1, retention_days) * _MS_PER_DAY)
+
+        async def _op(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
+                """
+                DELETE FROM deliveries_ledger
+                WHERE state IN (?, ?, ?) AND updated_at_ms < ?
+                """,
+                (*_TERMINAL_LEDGER_STATES, cutoff_ms),
+            )
+            return int(cur.rowcount or 0)
+
+        return int(await self._run_write(_op))
+
+    async def list_unknown_entries(self, *, limit: int = 50) -> list[LedgerEntry]:
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT * FROM deliveries_ledger WHERE state = ? ORDER BY updated_at_ms ASC LIMIT ?",
+                (LedgerState.UNKNOWN.value, max(1, limit)),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [_row_to_ledger(r) for r in rows]
 
     async def list_uncertain(self) -> list[LedgerEntry]:
         async with self._write_lock:
@@ -545,53 +625,3 @@ class BridgeStateStore:
             ) as cur:
                 row = await cur.fetchone()
         return int(row[0]) if row else 0
-
-    async def query_event_ack_status(
-        self,
-        *,
-        server_url: str,
-        event_id: str,
-        agent_token: str = "",
-        bridge_token: str = "",
-        client_id: str = "",
-        http_client: httpx.AsyncClient | None = None,
-        timeout_sec: float = 10.0,
-    ) -> tuple[bool, dict[str, Any] | None, str]:
-        """Reconcile an event using the bridge-scoped endpoint (fallback to agent endpoint only).
-
-        Uses ``GET /api/v1/bridge/events/{event_id}`` with ``bridge_token`` when available so
-        bridges never need ``agent_token``. Falls back to ``GET /api/v1/events/{event_id}`` only
-        when ``agent_token`` is explicitly configured without a ``bridge_token``.
-
-        Returns ``(acked_by_agent, event_payload, error_message)``.
-        """
-        if not server_url:
-            return False, None, "reconciliation_server_url_missing"
-
-        if bridge_token:
-            url = f"{server_url.rstrip('/')}/api/v1/bridge/events/{event_id}"
-            headers = {"Authorization": f"Bearer {bridge_token}"}
-            if client_id:
-                headers["X-Bridge-Client-Id"] = client_id
-        elif agent_token:
-            url = f"{server_url.rstrip('/')}/api/v1/events/{event_id}"
-            headers = {"Authorization": f"Bearer {agent_token}"}
-        else:
-            return False, None, "reconciliation_token_missing"
-
-        owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=timeout_sec)
-        try:
-            resp = await client.get(url, headers=headers, timeout=timeout_sec)
-            if resp.status_code != 200:
-                return False, None, f"reconcile_http_{resp.status_code}"
-            data = resp.json()
-            if not isinstance(data, dict):
-                return False, None, "reconcile_invalid_payload"
-            acked_at = data.get("acked_by_agent_at_ms")
-            return acked_at is not None, data, ""
-        except Exception as exc:
-            return False, None, f"reconcile_error:{type(exc).__name__}"
-        finally:
-            if owns_client:
-                await client.aclose()

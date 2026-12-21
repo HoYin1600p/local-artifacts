@@ -13,12 +13,17 @@ from local_artifacts.bridge.adapters.base import (
     RESTRICTED_ENV_KEYS,
     SubprocessResult,
     is_cwd_allowed,
+    resolve_allowed_cwd,
     run_bounded_subprocess,
     sanitized_child_env,
 )
 from local_artifacts.bridge.adapters.codex import CodexWakeAdapter
 from local_artifacts.bridge.adapters.hermes import HermesWakeAdapter
-from local_artifacts.bridge.discovery import BinaryDiscovery, is_batch_shim
+from local_artifacts.bridge.discovery import (
+    BinaryDiscovery,
+    _resolve_windows_powershell_path,
+    is_batch_shim,
+)
 from local_artifacts.bridge.prompt_builder import build_wake_prompt
 from local_artifacts.core.config import BridgePolicy, HarnessBinaryOverrides
 from local_artifacts.core.constants import (
@@ -143,7 +148,13 @@ def test_prompt_builder_truncates_large_and_multibyte_payloads() -> None:
 def test_discovery_precedence_appx_cache_and_batch_shim(tmp_path: Path) -> None:
     assert is_batch_shim("C:/bin/codex.cmd") is True
     assert is_batch_shim("C:/bin/codex.BAT") is True
+    assert is_batch_shim("C:/bin/codex.cmd.") is True
+    assert is_batch_shim("C:/bin/codex.exe.") is True
+    assert is_batch_shim("C:/bin/codex.ps1") is True
     assert is_batch_shim("C:/bin/codex.exe") is False
+    assert is_batch_shim("C:/bin/codex.com") is False
+    assert is_batch_shim("C:/bin/codex") is True
+    assert is_batch_shim("/usr/local/bin/codex", platform="win32") is True
     assert is_batch_shim("/usr/local/bin/codex") is False
 
     # 1. Explicit override wins over PATH
@@ -261,6 +272,24 @@ def test_sanitized_env_and_cwd_policy(tmp_path: Path) -> None:
     assert is_cwd_allowed(str(child), policy) is True
     assert is_cwd_allowed(str(outside), policy) is False
     assert is_cwd_allowed(str(allowed / ".." / "outside"), policy) is False
+    # Relative and tilde cwds MUST be rejected even when allowlist exists
+    assert is_cwd_allowed("relative/sub", policy) is False
+    assert is_cwd_allowed("~/sub", policy) is False
+    assert is_cwd_allowed("", policy) is False
+    assert resolve_allowed_cwd(str(allowed / "sub" / "."), policy) == str(child.resolve())
+
+    # Allowlist entries expand ~ cleanly
+    home_dir = Path.home()
+    tilde_policy = BridgePolicy(allowed_cwds=["~"])
+    assert is_cwd_allowed(str(home_dir), tilde_policy) is True
+
+    # Windows PowerShell resolution returns full System32 path (never bare powershell.exe)
+    fake_win = tmp_path / "win"
+    ps_exe = fake_win / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_exe.parent.mkdir(parents=True)
+    ps_exe.write_text("", encoding="utf-8")
+    assert _resolve_windows_powershell_path({"SystemRoot": str(fake_win)}) == str(ps_exe)
+    assert _resolve_windows_powershell_path({"SystemRoot": str(tmp_path / "missing")}) is None
 
 
 async def test_run_bounded_subprocess_no_deadlock_and_timeout() -> None:
@@ -311,15 +340,15 @@ async def test_antigravity_adapter_invocation_shim_and_fallback(tmp_path: Path) 
     assert shim_res.retryable is False
     assert shim_res.diagnostic_code == "batch_shim_unsafe"
 
-    # Primary failure -> project_fallback allowed + structured conversation_id extracted
+    # Primary failure -> project_fallback allowed + structured conversation_id extracted from stderr only
     async def _runner(argv: list[str], *, cwd: str | None = None, timeout_sec: float = 10) -> SubprocessResult:
         calls.append((argv, cwd))
         if "--conversation" in argv:
             return SubprocessResult(returncode=1, stdout="", stderr="conversation not found")
         return SubprocessResult(
             returncode=0,
-            stdout='noise text conversation_id: fake\n{"conversation_id": "conv_new_99"}\n',
-            stderr="",
+            stdout='noise text {"conversation_id": "spoofed_stdout"}\n',
+            stderr='{"conversation_id": "conv_new_99"}\n',
         )
 
     adapter = AntigravityWakeAdapter(
@@ -330,7 +359,23 @@ async def test_antigravity_adapter_invocation_shim_and_fallback(tmp_path: Path) 
         Harness.ANTIGRAVITY,
         fallback_target={"on_closed": "project_fallback", "project_id": "proj-1", "cwd": str(tmp_path)},
     )
-    policy = BridgePolicy(allowed_projects=["proj-1"], allowed_cwds=[str(tmp_path)])
+    # Default allow_project_fallback=False MUST reject fallback
+    default_res = await adapter.wake(
+        frame,
+        "prompt body",
+        BridgePolicy(allowed_projects=["proj-1"], allowed_cwds=[str(tmp_path)]),
+        timeout_sec=15,
+    )
+    assert default_res.outcome == WakeOutcome.REJECTED
+    assert default_res.diagnostic_code == "exit_nonzero"
+    assert len(calls) == 1
+    calls.clear()
+
+    policy = BridgePolicy(
+        allow_project_fallback=True,
+        allowed_projects=["proj-1"],
+        allowed_cwds=[str(tmp_path)],
+    )
     res = await adapter.wake(frame, "prompt body", policy, timeout_sec=15)
 
     assert res.outcome == WakeOutcome.ACCEPTED
@@ -338,12 +383,26 @@ async def test_antigravity_adapter_invocation_shim_and_fallback(tmp_path: Path) 
     assert res.resolved_session_id == "conv_new_99"
     assert calls[0][0] == ["C:/bin/agy.exe", "--conversation", "sess_1234", "-p", "prompt body"]
     assert calls[1][0] == ["C:/bin/agy.exe", "--project", "proj-1", "-p", "prompt body"]
+    assert calls[1][1] == str(tmp_path.resolve())
+
+    # Empty fb_cwd rejected when allowed_cwds is non-empty
+    no_cwd_frame = _make_frame(
+        Harness.ANTIGRAVITY,
+        fallback_target={"on_closed": "project_fallback", "project_id": "proj-1"},
+    )
+    no_cwd_res = await adapter.wake(no_cwd_frame, "prompt body", policy, timeout_sec=15)
+    assert no_cwd_res.outcome == WakeOutcome.REJECTED
+    assert no_cwd_res.diagnostic_code == "cwd_not_allowed"
 
     # Disallowed project blocked
     denied = await adapter.wake(
         frame,
         "prompt body",
-        BridgePolicy(allowed_projects=["other-proj"], allowed_cwds=[str(tmp_path)]),
+        BridgePolicy(
+            allow_project_fallback=True,
+            allowed_projects=["other-proj"],
+            allowed_cwds=[str(tmp_path)],
+        ),
         timeout_sec=15,
     )
     assert denied.outcome == WakeOutcome.REJECTED
@@ -371,14 +430,20 @@ async def test_hermes_adapter_query_file_markers_and_stderr_lineage() -> None:
         if mode[0] == "input_required":
             return SubprocessResult(
                 returncode=0,
-                stdout="session_id: spoofed_stdout_id\nInput required; detached without cancelling\n",
-                stderr="session_id: real_stderr_tip_1\n",
+                stdout="session_id: spoofed_stdout_id\n",
+                stderr="session_id: real_stderr_tip_1\nInput required; detached without cancelling\n",
             )
         if mode[0] == "paused":
             return SubprocessResult(
                 returncode=1,
-                stdout="Session is paused behind a turn right now",
-                stderr="",
+                stdout="",
+                stderr="Session is paused behind a turn right now",
+            )
+        if mode[0] == "spoofed_stdout_marker":
+            return SubprocessResult(
+                returncode=1,
+                stdout="Input required; detached without cancelling\nSession is paused behind a turn\n",
+                stderr="normal failure",
             )
         if mode[0] == "fallback":
             if "--resume" in argv:
@@ -415,6 +480,13 @@ async def test_hermes_adapter_query_file_markers_and_stderr_lineage() -> None:
     assert res2.outcome == WakeOutcome.REJECTED
     assert res2.retryable is True
     assert res2.diagnostic_code == "paused_behind_turn"
+
+    # 2b. Markers appearing ONLY on model stdout MUST NOT trigger INPUT_REQUIRED or PAUSED_TURN
+    mode[0] = "spoofed_stdout_marker"
+    res2b = await adapter.wake(_make_frame(Harness.HERMES), "p2b", policy, timeout_sec=30)
+    assert res2b.outcome == WakeOutcome.REJECTED
+    assert res2b.retryable is False
+    assert res2b.diagnostic_code == "exit_nonzero"
 
     # 3. new_session_fallback preserves profile and respects policy
     mode[0] = "fallback"
@@ -501,13 +573,20 @@ async def test_codex_adapter_resume_warning_never_auto_execs(tmp_path: Path) -> 
     assert res_ok.outcome == WakeOutcome.ACCEPTED
     assert res_ok.accepted is True
 
-    # Nonzero exit + allow_unattended_exec=True + allowed cwd -> exec_fallback
+    # Nonzero exit + allow_unattended_exec=True + allowed cwd -> exec_fallback with "--" separator
     mode[0] = "nonzero_then_exec"
     calls.clear()
     res_fb = await adapter.wake(frame, "fallback prompt", policy, timeout_sec=20)
     assert res_fb.outcome == WakeOutcome.ACCEPTED
     assert len(calls) == 2
-    assert calls[1] == ["C:/bin/codex.exe", "exec", "--cd", str(tmp_path), "fallback prompt"]
+    assert calls[1] == [
+        "C:/bin/codex.exe",
+        "exec",
+        "--cd",
+        str(tmp_path.resolve()),
+        "--",
+        "fallback prompt",
+    ]
 
     # Nonzero exit + allow_unattended_exec=False -> REJECTED without exec
     calls.clear()

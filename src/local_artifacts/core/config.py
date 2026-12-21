@@ -24,6 +24,7 @@ from local_artifacts.core.constants import (
     DEFAULT_RETENTION_LIVE_EVENTS_DAYS,
     DEFAULT_SERVER_BIND_HOST,
     DEFAULT_SERVER_BIND_PORT,
+    DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC,
     DEFAULT_WAKE_RATE_LIMIT_PER_MIN,
     AuthMode,
 )
@@ -114,6 +115,8 @@ class ServerConfig(BaseModel):
     browser_token: str = ""
     csrf_secret: str = ""
     bridge_tokens: dict[str, str] = Field(default_factory=dict)
+    client_agent_tokens: dict[str, str] = Field(default_factory=dict)
+    forwarded_allow_ips: str = ""
     lease_ttl_ms: int = DEFAULT_LEASE_TTL_MS
     lease_max_duration_ms: int = DEFAULT_LEASE_MAX_DURATION_MS
     max_delivery_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS
@@ -123,7 +126,7 @@ class ServerConfig(BaseModel):
     retention_changelog_days: int = DEFAULT_RETENTION_CHANGELOG_DAYS
     retention_live_events_days: int = DEFAULT_RETENTION_LIVE_EVENTS_DAYS
     scheduler_tick_sec: float = 1.0
-    sse_heartbeat_interval_sec: float = 15.0
+    sse_heartbeat_interval_sec: float = DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC
 
     @property
     def public_origin(self) -> str:
@@ -145,15 +148,21 @@ class ServerConfig(BaseModel):
                     f"AUTH_MODE=none is allowed only for localhost/loopback bind_host and PUBLIC_BASE_URL, "
                     f"got bind_host={self.bind_host!r}, public_host={host!r}"
                 )
+        if self.auth_mode == AuthMode.TAILSCALE_HEADER and not self.allowed_tailscale_users:
+            raise ValueError(
+                "AUTH_MODE=tailscale_header requires LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS "
+                "(comma-separated logins, or explicit '*' to allow every user on the tailnet)."
+            )
         if self.auth_mode == AuthMode.BEARER_ONLY and not self.browser_token:
             raise ValueError("AUTH_MODE=bearer_only requires LOCAL_ARTIFACTS_BROWSER_TOKEN")
-        if self.auth_mode in {AuthMode.TAILSCALE_HEADER, AuthMode.BEARER_ONLY}:
-            if not self.csrf_secret:
-                raise ValueError("LOCAL_ARTIFACTS_CSRF_SECRET is required")
+        if self.auth_mode in {AuthMode.TAILSCALE_HEADER, AuthMode.BEARER_ONLY} and not self.csrf_secret:
+            raise ValueError("LOCAL_ARTIFACTS_CSRF_SECRET is required")
 
     @classmethod
     def from_env(cls, overrides: dict[str, Any] | None = None) -> ServerConfig:
         auth_raw = os.environ.get("LOCAL_ARTIFACTS_AUTH_MODE", AuthMode.TAILSCALE_HEADER.value).strip().lower()
+        tick_raw = os.environ.get("LOCAL_ARTIFACTS_SCHEDULER_TICK_SEC", "").strip()
+        hb_raw = os.environ.get("LOCAL_ARTIFACTS_SSE_HEARTBEAT_INTERVAL_SEC", "").strip()
         data: dict[str, Any] = {
             "bind_host": os.environ.get("LOCAL_ARTIFACTS_BIND_HOST", DEFAULT_SERVER_BIND_HOST).strip(),
             "bind_port": _env_int("LOCAL_ARTIFACTS_BIND_PORT", DEFAULT_SERVER_BIND_PORT),
@@ -171,6 +180,10 @@ class ServerConfig(BaseModel):
             "browser_token": os.environ.get("LOCAL_ARTIFACTS_BROWSER_TOKEN", ""),
             "csrf_secret": os.environ.get("LOCAL_ARTIFACTS_CSRF_SECRET", ""),
             "bridge_tokens": parse_bridge_token_map(os.environ.get("LOCAL_ARTIFACTS_BRIDGE_TOKENS", "")),
+            "client_agent_tokens": parse_bridge_token_map(
+                os.environ.get("LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS", "")
+            ),
+            "forwarded_allow_ips": os.environ.get("LOCAL_ARTIFACTS_FORWARDED_ALLOW_IPS", "").strip(),
             "lease_ttl_ms": _env_int("LOCAL_ARTIFACTS_LEASE_TTL_MS", DEFAULT_LEASE_TTL_MS),
             "lease_max_duration_ms": _env_int(
                 "LOCAL_ARTIFACTS_LEASE_MAX_DURATION_MS", DEFAULT_LEASE_MAX_DURATION_MS
@@ -178,6 +191,7 @@ class ServerConfig(BaseModel):
             "max_delivery_attempts": _env_int(
                 "LOCAL_ARTIFACTS_MAX_DELIVERY_ATTEMPTS", DEFAULT_MAX_DELIVERY_ATTEMPTS
             ),
+            "csrf_ttl_sec": _env_int("LOCAL_ARTIFACTS_CSRF_TTL_SEC", DEFAULT_CSRF_TTL_SEC),
             "wake_rate_limit_per_min": _env_int(
                 "LOCAL_ARTIFACTS_WAKE_RATE_LIMIT_PER_MIN", DEFAULT_WAKE_RATE_LIMIT_PER_MIN
             ),
@@ -190,6 +204,8 @@ class ServerConfig(BaseModel):
             "retention_live_events_days": _env_int(
                 "LOCAL_ARTIFACTS_RETENTION_LIVE_EVENTS_DAYS", DEFAULT_RETENTION_LIVE_EVENTS_DAYS
             ),
+            "scheduler_tick_sec": float(tick_raw) if tick_raw else 1.0,
+            "sse_heartbeat_interval_sec": float(hb_raw) if hb_raw else DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC,
         }
         if overrides:
             data.update(overrides)
@@ -202,6 +218,7 @@ class BridgePolicy(BaseModel):
     allowed_cwds: list[str] = Field(default_factory=list)
     allowed_profiles: list[str] = Field(default_factory=lambda: ["default"])
     allowed_projects: list[str] = Field(default_factory=list)
+    allow_project_fallback: bool = False
     allow_new_session_fallback: bool = False
     allow_unattended_exec: bool = False
     auto_retry_uncertain: bool = False

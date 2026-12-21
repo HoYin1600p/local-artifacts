@@ -10,11 +10,13 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import (
     AuthMode,
     DeliveryStatus,
+    ErrorCode,
     EventType,
     Harness,
     LifecycleStatus,
@@ -32,8 +34,11 @@ from local_artifacts.core.models import (
     BrowserRetryDeliveryRequest,
     ChangeLogEntry,
     DeliveryRecord,
+    FallbackTarget,
 )
-from local_artifacts.core.security import sign_csrf_token
+from local_artifacts.core.security import rfc7396_merge_patch, sign_csrf_token
+from local_artifacts.server.auth import SlidingWindowRateLimiter
+from local_artifacts.server.pubsub import InMemoryEventBus
 from local_artifacts.server.routes_browser import create_browser_router
 from local_artifacts.server.sandbox import load_vendor_manifest
 
@@ -70,7 +75,7 @@ class FakeBridgeRegistry:
 
 
 class FakeChangeLog:
-    def __init__(self, pubsub: FakePubSub) -> None:
+    def __init__(self, pubsub: Any) -> None:
         self.pubsub = pubsub
         self.entries: list[ChangeLogEntry] = []
         self.expired = False
@@ -86,7 +91,8 @@ class FakeChangeLog:
         artifact_id: str | None = None,
         limit: int = 200,
     ) -> tuple[list[ChangeLogEntry], bool]:
-        self.pubsub.events.append("read_changes_after")
+        if hasattr(self.pubsub, "events"):
+            self.pubsub.events.append("read_changes_after")
         if self.on_read_hook is not None:
             self.on_read_hook()
         if self.expired:
@@ -100,6 +106,8 @@ class FakeChangeLog:
 
 
 class FakeArtifactRepo:
+    """Test double aligned with ``server/db.py`` state/version/mutation contracts."""
+
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
         self.summary = ArtifactSummary(
@@ -123,7 +131,35 @@ class FakeArtifactRepo:
         self.html = "<h1>Hello __LA_FRAME_NONCE__</h1><script>window.OK=1;</script>"
         self.draft_state: dict[str, Any] = {"name": "Alice"}
         self.state_revision = 0
+        self.last_mutation_id: str | None = None
         self.deleted_ids: list[str] = []
+        self.include_events_calls: list[bool] = []
+        self.latest_delivery: DeliveryRecord | None = DeliveryRecord(
+            delivery_id="del_secret_check",
+            event_id="evt_0",
+            seq=1,
+            artifact_id="art_demo",
+            binding_id="bind_1",
+            target_client_id="workstation-1",
+            harness=Harness.HERMES,
+            session_id="sess_1",
+            fallback_target=FallbackTarget(
+                project_id="proj_1",
+                cwd="/srv/private-workstation/secret-repo",
+                on_closed="exec_fallback",
+            ),
+            status=DeliveryStatus.DELIVERED,
+            next_attempt_at_ms=clock.now_ms(),
+            created_at_ms=clock.now_ms(),
+            updated_at_ms=clock.now_ms(),
+        )
+
+    def _require(self, artifact_id: str) -> None:
+        if artifact_id != self.summary.artifact_id:
+            raise LocalArtifactsError(
+                ErrorCode.ARTIFACT_NOT_FOUND,
+                f"Artifact {artifact_id!r} not found.",
+            )
 
     async def list_artifacts(self, **kwargs: Any) -> ArtifactListResponse:
         return ArtifactListResponse(items=[self.summary], stream_cursor=0)
@@ -138,6 +174,8 @@ class FakeArtifactRepo:
         include_events: bool = True,
         events_limit: int = 20,
     ) -> ArtifactFullResponse:
+        self._require(artifact_id)
+        self.include_events_calls.append(include_events)
         return ArtifactFullResponse(
             artifact=self.summary,
             html=self.html if include_html else None,
@@ -146,8 +184,48 @@ class FakeArtifactRepo:
             draft_state=dict(self.draft_state),
             last_submitted_state={},
             state_revision=self.state_revision,
-            versions=[1],
+            latest_delivery=self.latest_delivery,
+            versions=[self.summary.version],
         )
+
+    def _save_common(
+        self,
+        artifact_id: str,
+        *,
+        expected_revision: int,
+        artifact_version: int,
+        mutation_id: str,
+        compute_new_state: Any,
+    ) -> dict[str, Any]:
+        self._require(artifact_id)
+        if self.last_mutation_id and self.last_mutation_id == mutation_id:
+            return {
+                "ok": True,
+                "state": dict(self.draft_state),
+                "state_revision": self.state_revision,
+                "artifact_version": self.summary.version,
+                "deduplicated": True,
+            }
+        if artifact_version != self.summary.version:
+            raise LocalArtifactsError(
+                ErrorCode.VERSION_CONFLICT,
+                f"Artifact version mismatch: expected {self.summary.version}, got {artifact_version}.",
+            )
+        if expected_revision != self.state_revision:
+            raise LocalArtifactsError(
+                ErrorCode.STATE_CONFLICT,
+                f"State revision conflict: expected {self.state_revision}, got {expected_revision}.",
+            )
+        self.draft_state = compute_new_state(dict(self.draft_state))
+        self.state_revision += 1
+        self.last_mutation_id = mutation_id
+        return {
+            "ok": True,
+            "state": dict(self.draft_state),
+            "state_revision": self.state_revision,
+            "artifact_version": self.summary.version,
+            "deduplicated": False,
+        }
 
     async def replace_draft_state(
         self,
@@ -159,9 +237,13 @@ class FakeArtifactRepo:
         mutation_id: str,
         actor: str = "",
     ) -> dict[str, Any]:
-        self.draft_state = dict(state)
-        self.state_revision += 1
-        return {"state_revision": self.state_revision, "draft_state": dict(self.draft_state)}
+        return self._save_common(
+            artifact_id,
+            expected_revision=expected_revision,
+            artifact_version=artifact_version,
+            mutation_id=mutation_id,
+            compute_new_state=lambda _cur: dict(state),
+        )
 
     async def patch_draft_state(
         self,
@@ -173,14 +255,24 @@ class FakeArtifactRepo:
         mutation_id: str,
         actor: str = "",
     ) -> dict[str, Any]:
-        self.draft_state.update(patch)
-        self.state_revision += 1
-        return {"state_revision": self.state_revision, "draft_state": dict(self.draft_state)}
+        return self._save_common(
+            artifact_id,
+            expected_revision=expected_revision,
+            artifact_version=artifact_version,
+            mutation_id=mutation_id,
+            compute_new_state=lambda cur: rfc7396_merge_patch(cur, patch),
+        )
 
     async def reset_draft_state(self, artifact_id: str, *, hard: bool = False, actor: str = "") -> dict[str, Any]:
+        self._require(artifact_id)
         self.draft_state = {}
         self.state_revision += 1
-        return {"state_revision": self.state_revision, "draft_state": {}}
+        return {
+            "ok": True,
+            "state": {},
+            "state_revision": self.state_revision,
+            "artifact_version": self.summary.version,
+        }
 
     async def submit_browser_event(
         self,
@@ -189,6 +281,7 @@ class FakeArtifactRepo:
         *,
         actor: str = "",
     ) -> BrowserEventResponse:
+        self._require(artifact_id)
         self.state_revision += 1
         return BrowserEventResponse(
             event_id="evt_1",
@@ -205,6 +298,7 @@ class FakeArtifactRepo:
         *,
         actor: str = "",
     ) -> DeliveryRecord:
+        self._require(artifact_id)
         now = self.clock.now_ms()
         return DeliveryRecord(
             delivery_id=req.delivery_id,
@@ -231,27 +325,37 @@ class FakeArtifactRepo:
         reason: str = "",
         idempotency_key: str | None = None,
     ) -> tuple[ArtifactSummary, bool]:
+        self._require(artifact_id)
         self.summary = self.summary.model_copy(
             update={"lifecycle_status": LifecycleStatus.ARCHIVED if archived else LifecycleStatus.ACTIVE}
         )
         return self.summary, False
 
     async def delete_artifact(self, artifact_id: str, *, actor: str = "") -> None:
+        self._require(artifact_id)
         self.deleted_ids.append(artifact_id)
 
 
-def _make_app(config: ServerConfig, clock: FakeClock) -> tuple[FastAPI, FakeArtifactRepo, FakeChangeLog, FakePubSub, FakeBridgeRegistry]:
-    pubsub = FakePubSub()
-    changelog = FakeChangeLog(pubsub)
+def _make_app(
+    config: ServerConfig,
+    clock: FakeClock,
+    *,
+    pubsub: Any = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
+) -> tuple[FastAPI, FakeArtifactRepo, FakeChangeLog, Any, FakeBridgeRegistry]:
+    bus = pubsub if pubsub is not None else FakePubSub()
+    changelog = FakeChangeLog(bus)
     bridges = FakeBridgeRegistry(online={"workstation-1"})
     repo = FakeArtifactRepo(clock)
+    limiter = rate_limiter or SlidingWindowRateLimiter(config.wake_rate_limit_per_min, clock=clock)
     deps = BrowserDeps(
         config=config,
         clock=clock,
         repo=repo,  # type: ignore[arg-type]
         changelog=changelog,
         bridges=bridges,
-        pubsub=pubsub,
+        pubsub=bus,
+        rate_limiter=limiter,
     )
     app = FastAPI()
 
@@ -260,10 +364,10 @@ def _make_app(config: ServerConfig, clock: FakeClock) -> tuple[FastAPI, FakeArti
         return JSONResponse(exc.to_envelope(), status_code=exc.status_code)
 
     app.include_router(create_browser_router(deps))
-    return app, repo, changelog, pubsub, bridges
+    return app, repo, changelog, bus, bridges
 
 
-async def test_vendor_route_allowlist_and_headers(server_config: ServerConfig, fake_clock: FakeClock) -> None:
+async def test_vendor_route_allowlist_head_and_favicon(server_config: ServerConfig, fake_clock: FakeClock) -> None:
     app, *_ = _make_app(server_config, fake_clock)
     manifest = load_vendor_manifest()
     chart_name = manifest.libraries["chartjs"].filename
@@ -275,6 +379,15 @@ async def test_vendor_route_allowlist_and_headers(server_config: ServerConfig, f
         assert ok.headers["cross-origin-resource-policy"] == "cross-origin"
         assert "immutable" in ok.headers["cache-control"]
 
+        head_ok = await client.head(f"/vendor/{chart_name}")
+        assert head_ok.status_code == 200
+        assert "immutable" in head_ok.headers["cache-control"]
+
+        fav = await client.get("/favicon.ico")
+        assert fav.status_code == 200
+        assert fav.headers["content-type"].startswith("image/svg+xml")
+        assert "immutable" in fav.headers["cache-control"]
+
         bad = await client.get("/vendor/vendor-manifest.json")
         assert bad.status_code == 404
         traversal = await client.get("/vendor/..%2F..%2Fpyproject.toml")
@@ -284,22 +397,23 @@ async def test_vendor_route_allowlist_and_headers(server_config: ServerConfig, f
 async def test_tailscale_header_no_display_name_fallback(server_config: ServerConfig, fake_clock: FakeClock) -> None:
     app, *_ = _make_app(server_config, fake_clock)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=server_config.public_base_url) as client:
-        # Tailscale-User-Name alone MUST be rejected
         r1 = await client.get("/api/v1/browser/artifacts", headers={"Tailscale-User-Name": "alice@example.com"})
         assert r1.status_code == 401
 
-        # Wrong Tailscale-User-Login MUST be forbidden
         r2 = await client.get("/api/v1/browser/artifacts", headers={"Tailscale-User-Login": "mallory@example.com"})
         assert r2.status_code == 403
 
-        # Allowed Tailscale-User-Login succeeds and reports bridge_online
         r3 = await client.get("/api/v1/browser/artifacts", headers={"Tailscale-User-Login": "alice@example.com"})
         assert r3.status_code == 200
+        assert r3.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in r3.headers["content-security-policy"]
         body = r3.json()
         assert body["items"][0]["bridge_online"] is True
 
 
-async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, fake_clock: FakeClock) -> None:
+async def test_strict_csp_on_hub_and_viewer_csp_plus_mutations(
+    server_config: ServerConfig, fake_clock: FakeClock
+) -> None:
     app, repo, *_ = _make_app(server_config, fake_clock)
     csrf = sign_csrf_token(server_config.csrf_secret, "ts:alice@example.com", issued_at_sec=fake_clock.now_ms() // 1000)
     headers = {
@@ -310,6 +424,14 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         "X-Artifact-CSRF": csrf,
     }
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=server_config.public_base_url) as client:
+        # Hub uses strict CSP without 'unsafe-inline'.
+        hub = await client.get("/", headers={"Tailscale-User-Login": "alice@example.com"})
+        assert hub.status_code == 200
+        assert "'unsafe-inline'" not in hub.headers["content-security-policy"]
+        assert "script-src 'self'" in hub.headers["content-security-policy"]
+        assert "/static/host-common.js" in hub.text
+        assert "/static/host-hub.js" in hub.text
+
         # Title containing template token must render literally (no re-expansion)
         repo.summary = repo.summary.model_copy(update={"title": "Demo {{HOST_CONFIG_JSON}}"})
         page = await client.get("/a/art_demo", headers={"Tailscale-User-Login": "alice@example.com"})
@@ -318,30 +440,54 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         assert 'sandbox="allow-scripts allow-forms"' in page.text
         assert "allow-same-origin" not in page.text
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+        assert "/static/host-common.js" in page.text
+        assert "/static/host-viewer.js" in page.text
 
-        # GET /state and /meta expose draft_state
-        st = await client.get("/api/v1/browser/artifacts/art_demo/state", headers={"Tailscale-User-Login": "alice@example.com"})
+        # GET /meta skips recent_events query and strips fallback_target.
+        repo.include_events_calls.clear()
+        meta = await client.get(
+            "/api/v1/browser/artifacts/art_demo/meta",
+            headers={"Tailscale-User-Login": "alice@example.com"},
+        )
+        assert meta.status_code == 200
+        assert meta.headers["x-frame-options"] == "DENY"
+        assert repo.include_events_calls == [False]
+        meta_json = meta.json()
+        assert meta_json["draft_state"] == {"name": "Alice"}
+        assert "fallback_target" not in meta_json["latest_delivery"]
+        assert "private-workstation" not in meta.text
+
+        st = await client.get(
+            "/api/v1/browser/artifacts/art_demo/state",
+            headers={"Tailscale-User-Login": "alice@example.com"},
+        )
         assert st.status_code == 200
         assert st.json()["state"] == {"name": "Alice"}
         assert st.json()["draft_state"] == {"name": "Alice"}
-        meta = await client.get("/api/v1/browser/artifacts/art_demo/meta", headers={"Tailscale-User-Login": "alice@example.com"})
-        assert meta.status_code == 200
-        assert meta.json()["draft_state"] == {"name": "Alice"}
 
         # Login session endpoint disabled outside bearer_only mode
         r_sess = await client.post(
             "/api/v1/browser/auth/session",
-            headers={"Origin": server_config.public_origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+            headers={
+                "Origin": server_config.public_origin,
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/json",
+            },
             json={"token": server_config.browser_token},
         )
         assert r_sess.status_code == 404
 
-        ren = await client.get("/api/v1/browser/artifacts/art_demo/render", headers={"Tailscale-User-Login": "alice@example.com"})
+        ren = await client.get(
+            "/api/v1/browser/artifacts/art_demo/render",
+            headers={"Tailscale-User-Login": "alice@example.com"},
+        )
         assert ren.status_code == 200
         data = ren.json()
+        assert data["rendered_version"] == 1
+        assert "fallback_target" not in data["latest_delivery"]
+        assert "private-workstation" not in ren.text
         assert len(data["frame_nonce"]) == 64
         assert len(data["host_nonce"]) == 64
-        # Author literal placeholder untouched
         assert "Hello __LA_FRAME_NONCE__" in data["srcdoc"]
         assert data["frame_nonce"] in data["srcdoc"]
 
@@ -363,14 +509,35 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         )
         assert r_sfs.status_code == 403
 
-        # Valid PATCH + PUT + DELETE (empty body allowed)
+        # Valid PATCH returns real db.py contract {"ok": True, "state": ...} + RFC 7396 merge
         r_patch = await client.patch(
             "/api/v1/browser/artifacts/art_demo/state",
             headers=headers,
-            json={"expected_revision": 0, "artifact_version": 1, "mutation_id": "m1", "patch": {"x": 2}},
+            json={"expected_revision": 0, "artifact_version": 1, "mutation_id": "m1", "patch": {"x": 2, "name": None}},
         )
         assert r_patch.status_code == 200
+        assert r_patch.json()["ok"] is True
+        assert r_patch.json()["state"] == {"x": 2}
         assert r_patch.json()["state_revision"] == 1
+        assert r_patch.json()["deduplicated"] is False
+
+        # Idempotent retry of same mutation_id
+        r_dup = await client.patch(
+            "/api/v1/browser/artifacts/art_demo/state",
+            headers=headers,
+            json={"expected_revision": 0, "artifact_version": 1, "mutation_id": "m1", "patch": {"x": 999}},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.json()["deduplicated"] is True
+        assert r_dup.json()["state"] == {"x": 2}
+
+        # Stale expected_revision triggers 409 STATE_CONFLICT
+        r_conflict = await client.patch(
+            "/api/v1/browser/artifacts/art_demo/state",
+            headers=headers,
+            json={"expected_revision": 0, "artifact_version": 1, "mutation_id": "m2", "patch": {"x": 3}},
+        )
+        assert r_conflict.status_code == 409
 
         r_evt = await client.post(
             "/api/v1/browser/artifacts/art_demo/events",
@@ -388,7 +555,6 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         assert r_evt.status_code == 200
 
         del_headers = {k: v for k, v in headers.items() if k != "Content-Type"}
-        # Stray alias DELETE /api/v1/browser/{id} is removed
         r_alias = await client.delete("/api/v1/browser/art_demo", headers=del_headers)
         assert r_alias.status_code in {404, 405}
 
@@ -405,7 +571,51 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         assert r_ref.json()["csrf_token"]
 
 
-async def test_login_open_redirect_and_rate_limit(fake_clock: FakeClock, tmp_path: Any) -> None:
+async def test_debounced_live_rate_limit_and_no_bucket_for_missing_artifact(
+    server_config: ServerConfig, fake_clock: FakeClock
+) -> None:
+    limiter = SlidingWindowRateLimiter(max_events=2, window_ms=60_000, clock=fake_clock)
+    app, repo, *_ = _make_app(server_config, fake_clock, rate_limiter=limiter)
+    repo.summary = repo.summary.model_copy(update={"push_mode": PushMode.DEBOUNCED_LIVE})
+    csrf = sign_csrf_token(server_config.csrf_secret, "ts:alice@example.com", issued_at_sec=fake_clock.now_ms() // 1000)
+    headers = {
+        "Tailscale-User-Login": "alice@example.com",
+        "Origin": server_config.public_origin,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+        "X-Artifact-CSRF": csrf,
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=server_config.public_base_url) as client:
+        # Missing artifact must NOT allocate a rate-limit bucket.
+        r_missing = await client.post(
+            "/api/v1/browser/artifacts/art_does_not_exist/events",
+            headers=headers,
+            json={
+                "event_type": EventType.USER_SUBMIT.value,
+                "action": "submit",
+                "payload": {},
+                "state": {},
+                "expected_revision": 0,
+                "artifact_version": 1,
+                "client_event_id": "client-event-missing",
+            },
+        )
+        assert r_missing.status_code == 404
+        assert "ts:alice@example.com:art_does_not_exist" not in limiter._buckets
+
+        # debounced_live PATCH /state enforces rate_limiter.
+        statuses = []
+        for idx in range(3):
+            r = await client.patch(
+                "/api/v1/browser/artifacts/art_demo/state",
+                headers=headers,
+                json={"expected_revision": idx, "artifact_version": 1, "mutation_id": f"m{idx}", "patch": {"n": idx}},
+            )
+            statuses.append(r.status_code)
+        assert statuses == [200, 200, 429]
+
+
+async def test_login_open_redirect_strict_csp_and_rate_limit(fake_clock: FakeClock, tmp_path: Any) -> None:
     cfg = ServerConfig(
         public_base_url="https://artifacts.example.ts.net",
         db_path=tmp_path / "artifacts.db",
@@ -415,32 +625,42 @@ async def test_login_open_redirect_and_rate_limit(fake_clock: FakeClock, tmp_pat
     )
     app, *_ = _make_app(cfg, fake_clock)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cfg.public_base_url) as client:
-        # Control char open redirect attempt neutralized to "/"
+        # Control char open redirect attempt neutralized to "/" and strict CSP has no 'unsafe-inline'.
         r_next = await client.get("/login?next=/%09/evil.example")
         assert r_next.status_code == 200
-        assert 'var nextUrl = "/";' in r_next.text
+        assert 'data-next-url="/"' in r_next.text
+        assert "'unsafe-inline'" not in r_next.headers["content-security-policy"]
+        assert "/static/login.js" in r_next.text
 
-        # Rate-limit brute-force failed login attempts
+        # Rate-limit brute-force failed login attempts BEFORE reading body.
         login_headers = {"Origin": cfg.public_origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"}
         statuses = []
-        for _ in range(11):
+        for _ in range(10):
             r = await client.post("/api/v1/browser/auth/session", headers=login_headers, json={"token": "wrong"})
             statuses.append(r.status_code)
-        assert statuses[:9] == [401] * 9
-        assert 429 in statuses
+        assert statuses == [401] * 10
+        # 11th request with oversized body still hits 429 (rate-limited before reading body!).
+        r_over = await client.post(
+            "/api/v1/browser/auth/session",
+            headers=login_headers,
+            content=b"x" * 10_000,
+        )
+        assert r_over.status_code == 429
 
 
-async def test_bearer_only_login_sets_secure_httponly_cookie(fake_clock: FakeClock, tmp_path: Any) -> None:
+async def test_bearer_only_login_sets_secure_httponly_cookie_with_config_ttl(
+    fake_clock: FakeClock, tmp_path: Any
+) -> None:
     cfg = ServerConfig(
         public_base_url="https://artifacts.example.ts.net",
         db_path=tmp_path / "artifacts.db",
         auth_mode=AuthMode.BEARER_ONLY,
         browser_token="super-secret-browser-tok",
         csrf_secret="csrf-secret-value-0123456789abcdef",
+        csrf_ttl_sec=1200,
     )
     app, *_ = _make_app(cfg, fake_clock)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cfg.public_base_url) as client:
-        # Unauthenticated HTML redirects to /login
         r_hub = await client.get("/", follow_redirects=False)
         assert r_hub.status_code == 303
         assert r_hub.headers["location"].startswith("/login")
@@ -455,6 +675,7 @@ async def test_bearer_only_login_sets_secure_httponly_cookie(fake_clock: FakeClo
         assert "httponly" in set_cookie
         assert "secure" in set_cookie
         assert "samesite=strict" in set_cookie
+        assert f"max-age={cfg.csrf_ttl_sec * 7}" in set_cookie
 
         r_ok = await client.get("/api/v1/browser/artifacts")
         assert r_ok.status_code == 200
@@ -522,7 +743,6 @@ async def _collect_sse_events(
     task = asyncio.create_task(app(scope, receive, send))
     try:
         await asyncio.wait_for(disconnected.wait(), timeout=timeout_sec)
-        # Allow response task to notice disconnect and run finally unsubscribe
         await asyncio.wait_for(task, timeout=1.0)
     except TimeoutError:
         task.cancel()
@@ -540,13 +760,12 @@ async def test_sse_subscribe_before_catchup_dedup_and_heartbeat(server_config: S
     e2 = ChangeLogEntry(change_seq=2, artifact_id="art_demo", change_type="artifact.updated", payload={"version": 2}, created_at_ms=20)
     changelog.entries.extend([e1, e2])
 
-    # Simulate race: e2 AND e3 are pushed onto the subscribed queue DURING read_changes_after!
     e3 = ChangeLogEntry(change_seq=3, artifact_id="art_demo", change_type="artifact.replied", payload={"message": "ok"}, created_at_ms=30)
 
     def _inject_during_catchup() -> None:
         changelog.on_read_hook = None
-        pubsub.publish(e2)  # duplicate of catch-up seq 2
-        pubsub.publish(e3)  # new event arrived mid-catch-up
+        pubsub.publish(e2)
+        pubsub.publish(e3)
 
     changelog.on_read_hook = _inject_during_catchup
 
@@ -597,7 +816,6 @@ async def test_sse_last_event_id_pagination_and_live_presence(
     cfg = server_config.model_copy(update={"sse_heartbeat_interval_sec": 0.08})
     app, _, changelog, pubsub, _ = _make_app(cfg, fake_clock)
 
-    # Seed 250 entries to verify multi-page catch-up loop (>200 limit)
     for seq in range(1, 251):
         changelog.entries.append(
             ChangeLogEntry(
@@ -609,7 +827,6 @@ async def test_sse_last_event_id_pagination_and_live_presence(
             )
         )
 
-    # Inject an ephemeral live bridge.presence (change_seq=0) and stream.reset sentinel
     def _inject_live() -> None:
         changelog.on_read_hook = None
         pubsub.publish(
@@ -644,11 +861,9 @@ async def test_sse_last_event_id_pagination_and_live_presence(
         stop_when=lambda evs: any(ev == "stream.reset" for ev, _ in evs),
     )
 
-    # Must honor Last-Event-ID=20 and paginate through 250 without dropping gaps!
     seqs = [data["change_seq"] for ev, data in received if ev == "artifact.updated"]
     assert seqs == list(range(21, 251))
 
-    # Ephemeral bridge.presence must NOT be dropped by change_seq <= last_seq
     presences = [data for ev, data in received if ev == "bridge.presence"]
     assert len(presences) >= 2
     live_p = presences[-1]
@@ -656,3 +871,90 @@ async def test_sse_last_event_id_pagination_and_live_presence(
     assert live_p["online"] is False
     assert isinstance(live_p["connected_clients"], list)
     assert any(ev == "stream.reset" for ev, _ in received)
+
+
+async def test_sse_overflow_emits_single_reset_and_caps_streams(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+) -> None:
+    cfg = server_config.model_copy(update={"sse_heartbeat_interval_sec": 0.08})
+    bus = InMemoryEventBus()
+    app, _, changelog, _, _ = _make_app(cfg, fake_clock, pubsub=bus)
+
+    # Overflow happens during catch-up; must emit EXACTLY ONE stream.reset (no double-reset).
+    def _overflow_during_catchup() -> None:
+        changelog.on_read_hook = None
+        for seq in range(1, 1030):
+            bus.notify_change(
+                ChangeLogEntry(
+                    change_seq=seq,
+                    artifact_id="art_demo",
+                    change_type="artifact.updated",
+                    payload={},
+                    created_at_ms=seq,
+                )
+            )
+
+    changelog.on_read_hook = _overflow_during_catchup
+
+    received = await _collect_sse_events(
+        app,
+        "/api/v1/browser/stream",
+        query_string="after=0&artifact_id=art_demo",
+        headers={"Tailscale-User-Login": "alice@example.com"},
+        stop_when=lambda evs: any(ev == "heartbeat" for ev, _ in evs),
+    )
+    resets = [ev for ev, _ in received if ev == "stream.reset"]
+    assert len(resets) == 1, f"Expected single stream.reset on overflow, got {len(resets)}"
+
+    # Concurrent SSE stream cap (20 max per subject -> 21st gets 429 RATE_LIMITED).
+    raw_headers = [(b"tailscale-user-login", b"alice@example.com")]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "https",
+        "path": "/api/v1/browser/stream",
+        "raw_path": b"/api/v1/browser/stream",
+        "query_string": b"after=0",
+        "headers": raw_headers,
+        "server": ("artifacts.example.ts.net", 443),
+        "client": ("127.0.0.1", 50000),
+    }
+    stops: list[asyncio.Event] = []
+    tasks: list[asyncio.Task[None]] = []
+    opened: list[asyncio.Event] = []
+
+    async def open_stream() -> int:
+        stop_ev = asyncio.Event()
+        open_ev = asyncio.Event()
+        stops.append(stop_ev)
+        opened.append(open_ev)
+        status_holder: list[int] = []
+
+        async def recv() -> dict[str, Any]:
+            await stop_ev.wait()
+            return {"type": "http.disconnect"}
+
+        async def snd(msg: dict[str, Any]) -> None:
+            if msg["type"] == "http.response.start":
+                status_holder.append(int(msg["status"]))
+                open_ev.set()
+
+        t = asyncio.create_task(app(scope, recv, snd))
+        tasks.append(t)
+        await asyncio.wait_for(open_ev.wait(), timeout=2.0)
+        return status_holder[0]
+
+    try:
+        codes = [await open_stream() for _ in range(20)]
+        assert codes == [200] * 20
+        code_21 = await open_stream()
+        assert code_21 == 429
+    finally:
+        for ev in stops:
+            ev.set()
+        for t in tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(t, timeout=1.0)

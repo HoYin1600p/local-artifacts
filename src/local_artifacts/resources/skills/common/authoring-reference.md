@@ -113,7 +113,7 @@ Prefer `explicit_submit` unless the user explicitly wants continuous live update
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Deployment Checklist</title>
   <style>
     * { box-sizing: border-box; }
@@ -155,7 +155,7 @@ Prefer `explicit_submit` unless the user explicitly wants continuous live update
       border-radius: 8px;
       cursor: pointer;
       background: var(--la-accent, #3b82f6);
-      color: #fff;
+      color: var(--la-accent-text, #fff);
     }
     .reply {
       margin-top: 1rem;

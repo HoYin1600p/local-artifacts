@@ -1,7 +1,8 @@
-"""Structural HTML sandbox assembler, vendor manifest loader, and CSP helpers.
+"""Structural HTML sandbox assembler and CSP helpers.
 
-All HTML assembly uses Python's standard-library :mod:`html.parser` — no regex
-rewriting of HTML tags or global string replacement across author markup.
+All HTML assembly uses Python's standard-library :mod:`html.parser` with
+hardened HTML5-aligned raw-text/foreign-content tracking and comment filtering —
+no regex rewriting of HTML tags or global string replacement across author markup.
 
 Nonce placeholders (``__LA_FRAME_NONCE__`` and ``__LA_HOST_NONCE__``) exist
 only inside the generated bootstrap ``<script>`` segment and are substituted by
@@ -11,9 +12,8 @@ joining structured parts, never by calling ``str.replace`` over author HTML.
 from __future__ import annotations
 
 import html
-import importlib.resources as importlib_resources
-import json
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
@@ -23,6 +23,26 @@ from urllib.parse import urlsplit
 from local_artifacts.core.config import origin_of
 from local_artifacts.core.constants import SDK_VERSION
 from local_artifacts.core.security import escape_script_json
+from local_artifacts.server.vendor_manifest import (
+    VendorAsset,
+    VendorManifest,
+    load_vendor_manifest,
+)
+
+__all__ = [
+    "FRAME_NONCE_PLACEHOLDER",
+    "HOST_NONCE_PLACEHOLDER",
+    "SrcdocTemplate",
+    "VendorAsset",
+    "VendorManifest",
+    "assemble_srcdoc",
+    "build_srcdoc_template",
+    "clear_caches",
+    "load_vendor_manifest",
+    "parent_csp_header",
+    "sandbox_csp_meta_content",
+    "strict_host_csp_header",
+]
 
 FRAME_NONCE_PLACEHOLDER = "__LA_FRAME_NONCE__"
 HOST_NONCE_PLACEHOLDER = "__LA_HOST_NONCE__"
@@ -46,121 +66,22 @@ _VOID_ELEMENTS = frozenset(
     }
 )
 _HEAD_ALLOWED_TAGS = frozenset({"title", "style", "link", "meta", "noscript"})
-_RAW_TEXT_TAGS = frozenset({"script", "style", "textarea", "title"})
+_RAW_TEXT_TAGS = frozenset({"script", "style", "textarea", "title", "noscript"})
+_FOREIGN_ROOT_TAGS = frozenset({"svg", "math"})
+_HTML_INTEGRATION_TAGS = frozenset({"foreignobject", "annotation-xml"})
 _VENDOR_URL_ATTRS = frozenset({"src", "href"})
+_STRIPPED_META_HTTP_EQUIV = frozenset(
+    {"content-security-policy", "refresh", "x-dns-prefetch-control"}
+)
+_FORBIDDEN_LINK_RELS = frozenset(
+    {"dns-prefetch", "preconnect", "preload", "prefetch", "modulepreload", "prerender"}
+)
+_HTML_ALLOWED_ATTRS = frozenset({"lang", "dir", "class"})
+_SAFE_DATA_ATTR_RE = re.compile(r"^data-[a-z0-9][a-z0-9_.-]*$")
 
 _SERVER_DIR = Path(__file__).resolve().parent
 _STATIC_DIR = _SERVER_DIR / "static"
 _SDK_DIR = _STATIC_DIR / "sdk"
-_VENDOR_DIR = _SERVER_DIR.parent / "resources" / "vendor"
-
-
-@dataclass(frozen=True)
-class VendorAsset:
-    alias: str
-    display_name: str
-    version: str
-    filename: str
-    sha256: str
-    license: str
-    source_url: str
-    global_symbol: str
-    legacy_paths: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class VendorManifest:
-    manifest_version: int
-    libraries: dict[str, VendorAsset]
-    vendor_dir: Path
-    _by_filename: dict[str, VendorAsset] = field(repr=False)
-    _by_path: dict[str, VendorAsset] = field(repr=False)
-
-    def resolve_vendor_path(self, raw_url: str) -> VendorAsset | None:
-        """Resolve a relative ``/vendor/...`` URL to an allowlisted asset, if any."""
-        parsed = urlsplit(raw_url.strip())
-        if parsed.scheme or parsed.netloc:
-            return None
-        path = parsed.path
-        if not path.startswith("/vendor/"):
-            return None
-        if ".." in path or "\\" in path:
-            return None
-        exact = self._by_path.get(path.lower())
-        if exact is not None:
-            return exact
-        filename = path[len("/vendor/") :]
-        return self._by_filename.get(filename.lower())
-
-    def get_filename(self, filename: str) -> Path | None:
-        """Return safe disk path ONLY for allowlisted content-addressed filenames."""
-        if not filename or "/" in filename or "\\" in filename or ".." in filename:
-            return None
-        asset = self._by_filename.get(filename.lower())
-        if asset is None or asset.filename != filename:
-            return None
-        candidate = (self.vendor_dir / asset.filename).resolve()
-        if candidate.parent != self.vendor_dir.resolve() or not candidate.is_file():
-            return None
-        return candidate
-
-
-def _locate_vendor_dir() -> Path:
-    try:
-        ref = importlib_resources.files("local_artifacts.resources").joinpath("vendor")
-        path = Path(str(ref))
-        if (path / "vendor-manifest.json").is_file():
-            return path
-    except (ModuleNotFoundError, FileNotFoundError, OSError):
-        pass
-    return _VENDOR_DIR
-
-
-@lru_cache(maxsize=4)
-def load_vendor_manifest(vendor_dir: str | None = None) -> VendorManifest:
-    """Load and index ``vendor-manifest.json`` from package resources or path."""
-    resolved_dir = Path(vendor_dir) if vendor_dir else _locate_vendor_dir()
-    manifest_path = resolved_dir / "vendor-manifest.json"
-    if not manifest_path.is_file():
-        return VendorManifest(
-            manifest_version=0,
-            libraries={},
-            vendor_dir=resolved_dir,
-            _by_filename={},
-            _by_path={},
-        )
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    libraries: dict[str, VendorAsset] = {}
-    by_filename: dict[str, VendorAsset] = {}
-    by_path: dict[str, VendorAsset] = {}
-
-    for alias, entry in (raw.get("libraries") or {}).items():
-        legacy = tuple(str(p) for p in entry.get("legacy_paths", ()))
-        asset = VendorAsset(
-            alias=str(alias).lower(),
-            display_name=str(entry.get("display_name", alias)),
-            version=str(entry.get("version", "")),
-            filename=str(entry.get("filename", "")),
-            sha256=str(entry.get("sha256", "")),
-            license=str(entry.get("license", "")),
-            source_url=str(entry.get("source_url", "")),
-            global_symbol=str(entry.get("global_symbol", "")),
-            legacy_paths=legacy,
-        )
-        libraries[asset.alias] = asset
-        if asset.filename:
-            by_filename[asset.filename.lower()] = asset
-            by_path[f"/vendor/{asset.filename}".lower()] = asset
-        for lp in legacy:
-            by_path[lp.lower()] = asset
-
-    return VendorManifest(
-        manifest_version=int(raw.get("manifest_version", 1)),
-        libraries=libraries,
-        vendor_dir=resolved_dir,
-        _by_filename=by_filename,
-        _by_path=by_path,
-    )
 
 
 def clear_caches() -> None:
@@ -193,19 +114,36 @@ def sandbox_csp_meta_content(public_origin: str) -> str:
     )
 
 
+def strict_host_csp_header(public_origin: str) -> str:
+    """Build strict host CSP WITHOUT ``'unsafe-inline'`` for ``/login`` and ``/``."""
+    _ = origin_of(public_origin)
+    return (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "img-src 'self' data:; "
+        "font-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-src 'none'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self';"
+    )
+
+
 def parent_csp_header(public_origin: str) -> str:
     """Build parent document ``Content-Security-Policy`` compatible with ``srcdoc``.
 
     IMPORTANT: Browsers enforce the intersection of the parent document's CSP and
     an ``<iframe srcdoc>`` child document's CSP (child ``srcdoc`` inherits parent
-    CSP). Therefore, the parent header intentionally allows ``'unsafe-inline'``
-    for scripts and styles so inline scripts/styles inside sandboxed ``srcdoc``
-    artifacts continue to execute, while keeping the parent shell tightly locked
-    down on ``connect-src 'self'``, ``frame-ancestors 'none'``, ``base-uri 'self'``,
-    ``form-action 'self'``, and ``object-src 'none'``. Inside the child ``srcdoc``,
-    the injected ``<meta http-equiv="Content-Security-Policy">`` further restricts
-    ``connect-src 'none'``, ``frame-src 'none'``, ``base-uri 'none'``, and
-    ``form-action 'none'``.
+    CSP). Therefore, the viewer page (``/a/{id}``) intentionally allows
+    ``'unsafe-inline'`` for scripts and styles so inline scripts/styles inside
+    sandboxed ``srcdoc`` artifacts continue to execute, while keeping the parent
+    shell tightly locked down on ``connect-src 'self'``, ``frame-ancestors 'none'``,
+    ``base-uri 'self'``, ``form-action 'self'``, and ``object-src 'none'``.
+    Pages without an artifact iframe (``/login``, ``/``) use
+    :func:`strict_host_csp_header` without ``'unsafe-inline'``.
     """
     origin = origin_of(public_origin)
     vendor = f"{origin}/vendor/"
@@ -238,6 +176,25 @@ def _serialize_start_tag(tag: str, attrs: list[tuple[str, str | None]], *, self_
     return f"<{tag}{attr_str}>"
 
 
+def _sanitize_html_attrs(attrs: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    """Allowlist ``<html>`` attributes to ``lang``, ``dir``, ``class``, and safe ``data-*``."""
+    out: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    for name, value in attrs:
+        low_name = name.strip().lower()
+        if low_name not in _HTML_ALLOWED_ATTRS and not _SAFE_DATA_ATTR_RE.match(low_name):
+            continue
+        if low_name in seen:
+            continue
+        seen.add(low_name)
+        out.append((low_name, value))
+    return out
+
+
+def _strip_id_attr(attrs: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    return [(name, value) for name, value in attrs if name.strip().lower() != "id"]
+
+
 def _rewrite_attrs(
     tag: str,
     attrs: list[tuple[str, str | None]],
@@ -245,7 +202,7 @@ def _rewrite_attrs(
     public_origin: str,
     manifest: VendorManifest,
     used_vendor_aliases: set[str],
-) -> list[tuple[str, str | None]]:
+) -> tuple[list[tuple[str, str | None]], bool]:
     out: list[tuple[str, str | None]] = []
     rewrote_vendor = False
     has_crossorigin = False
@@ -266,28 +223,60 @@ def _rewrite_attrs(
         out.append((name, value))
     if rewrote_vendor and not has_crossorigin and tag in {"script", "link"}:
         out.append(("crossorigin", "anonymous"))
-    return out
+    return out, rewrote_vendor
 
 
-def _is_csp_meta(attrs: list[tuple[str, str | None]]) -> bool:
+def _should_strip_meta(attrs: list[tuple[str, str | None]]) -> bool:
     for name, value in attrs:
-        if name.lower() == "http-equiv" and (value or "").strip().lower() == "content-security-policy":
+        low_name = name.strip().lower()
+        low_val = (value or "").strip().lower()
+        if low_name == "http-equiv" and low_val in _STRIPPED_META_HTTP_EQUIV:
+            return True
+        if low_name == "name" and low_val == "viewport":
             return True
     return False
+
+
+def _should_strip_link(attrs: list[tuple[str, str | None]], *, rewrote_vendor: bool) -> bool:
+    if not rewrote_vendor:
+        return True
+    for name, value in attrs:
+        if name.strip().lower() == "rel":
+            tokens = {tok.strip().lower() for tok in (value or "").split() if tok.strip()}
+            if tokens & _FORBIDDEN_LINK_RELS:
+                return True
+    return False
+
+
+def _is_unsafe_comment(data: str) -> bool:
+    """Reject HTML5 bang-terminated, abrupt-empty, or nested-terminator comments."""
+    if "--!" in data or "<!-->" in data or "-->" in data:
+        return True
+    return data.startswith((">", "->"))
 
 
 class _StructuralArtifactParser(HTMLParser):
     """Parse arbitrary HTML documents or fragments into separated head/body streams.
 
-    - Strips ``<base>`` tags completely.
-    - Strips author ``<meta http-equiv="Content-Security-Policy">`` tags.
-    - Handles missing or duplicate ``<html>``, ``<head>``, and ``<body>`` tags.
+    Hardened against HTMLParser vs HTML5 parser differentials:
+    - Treats ``title``, ``textarea``, ``noscript``, ``style``, and ``script``
+      as raw-text/RCDATA in HTML namespace so ``<title><style></title>...``
+      cannot desync CDATA mode.
+    - Tracks ``<svg>``/``<math>`` foreign content (with HTML integration points)
+      and disables ``set_cdata_mode`` inside foreign content so
+      ``<svg><style><div><base>...`` is parsed tag-by-tag and sanitized.
+    - Drops all HTML comments in ``<head>`` and drops any comment containing
+      ``--!>``, ``<!-->``, ``-->``, or leading ``>``/``->``.
+    - Strips ``<base>``, author CSP/refresh/x-dns-prefetch-control/viewport
+      ``<meta>`` tags, and all non-vendor (or prefetch/preload/preconnect) ``<link>`` tags.
+    - Allowlists ``<html>`` attributes and strips ``id`` from ``<html>`` and ``<body>``.
     - Rewrites relative ``/vendor/...`` URLs to content-addressed absolute URLs
       with ``crossorigin="anonymous"``.
-    - Moves any ``<script>`` found inside ``<head>`` into ``deferred_head_scripts``
-      so NO author script can ever run before our CSP meta, theme CSS, bootstrap
-      payload, SDK, and declared vendor libraries.
+    - Defers any ``<script>`` found inside ``<head>`` until after CSP meta,
+      x-dns-prefetch-control meta, theme CSS, bootstrap payload, SDK, and vendor libs.
     """
+
+    CDATA_CONTENT_ELEMENTS = ("script", "style", "title", "textarea", "noscript")
 
     def __init__(self, *, public_origin: str, manifest: VendorManifest) -> None:
         super().__init__(convert_charrefs=False)
@@ -301,12 +290,23 @@ class _StructuralArtifactParser(HTMLParser):
         self._in_body = False
         self._head_depth = 0
         self._script_in_head_depth = 0
-        self._noscript_depth = 0
         self._raw_tag_stack: list[str] = []
+        # Stack of ("foreign" | "html", tag_name) tracking svg/math vs integration points.
+        self._ns_stack: list[tuple[str, str]] = []
         self.head_parts: list[str] = []
         self.deferred_head_scripts: list[str] = []
         self.body_parts: list[str] = []
         self.used_vendor_aliases: set[str] = set()
+
+    def _in_foreign_content(self) -> bool:
+        return bool(self._ns_stack and self._ns_stack[-1][0] == "foreign")
+
+    def set_cdata_mode(self, elem: str) -> None:
+        # Inside <svg>/<math>, HTML raw-text semantics do NOT apply to <style>/<script>/<title>.
+        # Likewise, never allow a nested raw-text tag to overwrite an active cdata_elem.
+        if self._in_foreign_content() or self.cdata_elem is not None:
+            return
+        super().set_cdata_mode(elem.lower())
 
     def _target_list(self) -> list[str]:
         if self._script_in_head_depth > 0:
@@ -323,6 +323,11 @@ class _StructuralArtifactParser(HTMLParser):
         return
 
     def handle_comment(self, data: str) -> None:
+        # Drop all comments from <head> and drop any comment with HTML5 terminator quirks.
+        if self._in_head and not self._in_body and self._script_in_head_depth == 0:
+            return
+        if _is_unsafe_comment(data):
+            return
         self._target_list().append(f"<!--{data}-->")
 
     def handle_entityref(self, name: str) -> None:
@@ -351,7 +356,7 @@ class _StructuralArtifactParser(HTMLParser):
         if low == "html":
             if not self._seen_html:
                 self._seen_html = True
-                self.html_attrs = list(attrs)
+                self.html_attrs = _sanitize_html_attrs(attrs)
             return
         if low == "head":
             self._head_depth += 1
@@ -364,52 +369,46 @@ class _StructuralArtifactParser(HTMLParser):
             self._in_body = True
             if not self._seen_body:
                 self._seen_body = True
-                self.body_attrs = list(attrs)
+                self.body_attrs = _strip_id_attr(attrs)
             return
         if low == "base":
             # Always strip <base> to prevent relative URL hijacking.
             return
-        if low == "meta" and _is_csp_meta(attrs):
-            # Always strip author CSP meta so ours is authoritative and first.
+        if low == "meta" and _should_strip_meta(attrs):
             return
 
-        rewritten = _rewrite_attrs(
+        rewritten, rewrote_vendor = _rewrite_attrs(
             low,
             attrs,
             public_origin=self.public_origin,
             manifest=self.manifest,
             used_vendor_aliases=self.used_vendor_aliases,
         )
+        if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
+            return
+
         serialized = _serialize_start_tag(tag, rewritten, self_closing=False)
 
         if self._in_head and not self._in_body:
-            if low == "noscript":
-                self._noscript_depth += 1
-                self.head_parts.append(serialized)
-                return
-            if low == "script" and self._noscript_depth == 0 and not any(
-                t in {"title", "textarea"} for t in self._raw_tag_stack
-            ):
+            if low == "script" and not self._in_foreign_content():
                 self._script_in_head_depth += 1
                 self._raw_tag_stack.append(low)
                 self.deferred_head_scripts.append(serialized)
                 return
-            if low in _HEAD_ALLOWED_TAGS or self._noscript_depth > 0 or any(
-                t in {"title", "textarea"} for t in self._raw_tag_stack
-            ):
-                if low in _RAW_TEXT_TAGS:
+            if low in _HEAD_ALLOWED_TAGS:
+                if low in _RAW_TEXT_TAGS and not self._in_foreign_content():
                     self._raw_tag_stack.append(low)
                 self.head_parts.append(serialized)
                 return
             # Fragment / malformed HTML placed a body element before </head>; move it to body.
             self._in_head = False
             self._in_body = True
-            if low in _RAW_TEXT_TAGS:
-                self._raw_tag_stack.append(low)
-            self.body_parts.append(serialized)
-            return
 
-        if low in _RAW_TEXT_TAGS:
+        if low in _FOREIGN_ROOT_TAGS:
+            self._ns_stack.append(("foreign", low))
+        elif low in _HTML_INTEGRATION_TAGS and self._in_foreign_content():
+            self._ns_stack.append(("html", low))
+        elif low in _RAW_TEXT_TAGS and not self._in_foreign_content():
             self._raw_tag_stack.append(low)
         self.body_parts.append(serialized)
 
@@ -417,27 +416,27 @@ class _StructuralArtifactParser(HTMLParser):
         low = tag.lower()
         if low in {"base", "html", "head", "body"}:
             return
-        if low == "meta" and _is_csp_meta(attrs):
+        if low == "meta" and _should_strip_meta(attrs):
             return
-        rewritten = _rewrite_attrs(
+        rewritten, rewrote_vendor = _rewrite_attrs(
             low,
             attrs,
             public_origin=self.public_origin,
             manifest=self.manifest,
             used_vendor_aliases=self.used_vendor_aliases,
         )
+        if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
+            return
         # HTML5 has no self-closing <script/>; expand it to <script></script>.
-        if low == "script" and not any(t in {"title", "textarea"} for t in self._raw_tag_stack):
+        if low == "script" and not self._in_foreign_content():
             expanded = f"{_serialize_start_tag(tag, rewritten, self_closing=False)}</{tag}>"
-            if self._in_head and not self._in_body and self._noscript_depth == 0:
+            if self._in_head and not self._in_body:
                 self.deferred_head_scripts.append(expanded)
-            elif self._in_head and not self._in_body:
-                self.head_parts.append(expanded)
             else:
                 self.body_parts.append(expanded)
             return
         serialized = _serialize_start_tag(tag, rewritten, self_closing=True)
-        if self._in_head and not self._in_body and (low in _HEAD_ALLOWED_TAGS or self._noscript_depth > 0):
+        if self._in_head and not self._in_body and low in _HEAD_ALLOWED_TAGS:
             self.head_parts.append(serialized)
         else:
             self.body_parts.append(serialized)
@@ -454,22 +453,15 @@ class _StructuralArtifactParser(HTMLParser):
             return
         if low in _VOID_ELEMENTS:
             return
+        if self._ns_stack and self._ns_stack[-1][1] == low:
+            self._ns_stack.pop()
         if self._raw_tag_stack and self._raw_tag_stack[-1] == low:
             self._raw_tag_stack.pop()
-        if low == "noscript" and self._noscript_depth > 0:
-            self._noscript_depth -= 1
-            if self._in_head and not self._in_body:
-                self.head_parts.append(f"</{tag}>")
-            else:
-                self.body_parts.append(f"</{tag}>")
-            return
         if low == "script" and self._script_in_head_depth > 0:
             self.deferred_head_scripts.append(f"</{tag}>")
             self._script_in_head_depth -= 1
             return
-        if self._in_head and not self._in_body and (
-            low in _HEAD_ALLOWED_TAGS or self._noscript_depth > 0
-        ):
+        if self._in_head and not self._in_body and low in _HEAD_ALLOWED_TAGS:
             self.head_parts.append(f"</{tag}>")
         else:
             self.body_parts.append(f"</{tag}>")
@@ -486,8 +478,6 @@ class SrcdocTemplate:
         """Join segments inserting nonces ONLY into the bootstrap payload slots."""
         encoded_frame = escape_script_json(frame_nonce)
         encoded_host = escape_script_json(host_nonce)
-        # Strip surrounding JSON quotes because the template embeds tokens inside JSON strings
-        # or directly as complete JSON string literals (we emit complete literal slots!).
         out: list[str] = [self.segments[0]]
         for idx, slot in enumerate(self.slots):
             if slot == "frame":
@@ -523,10 +513,7 @@ def _build_bootstrap_segments(
         "meta": meta,
         "state": initial_state,
     }
-    # escape_script_json outputs a JSON object string starting with "{" and ending with "}"
-    # with all <, >, &, U+2028, U+2029 escaped safely.
     base_json = escape_script_json(payload)
-    # Splice frameNonce and hostNonce fields cleanly right after opening "{".
     rest = base_json[1:]
     seg0 = '<script id="la-bootstrap" type="application/json">{"frameNonce":'
     seg1 = ',"hostNonce":'
@@ -609,14 +596,15 @@ def build_srcdoc_template(
         html_open_attrs.append(("data-theme", meta_payload["theme"]))
 
     # IMPORTANT: csp_meta is strictly the VERY FIRST child of <head>, followed
-    # immediately by theme CSS, bootstrap JSON (with nonce slots), SDK script,
-    # declared vendor scripts, author head tags (no scripts), and deferred head
-    # scripts (always after bootstrap + SDK + vendor!).
+    # immediately by x-dns-prefetch-control, charset, viewport, theme CSS,
+    # bootstrap JSON (with nonce slots), SDK script, declared vendor scripts,
+    # author head tags (no scripts/comments), and deferred head scripts.
     prefix_before_bootstrap = (
         "<!DOCTYPE html>"
         f"{_serialize_start_tag('html', html_open_attrs)}"
         "<head>"
         f"{csp_meta}"
+        '<meta http-equiv="x-dns-prefetch-control" content="off">'
         '<meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
         f'<style data-la-theme="1">{theme_css}</style>'

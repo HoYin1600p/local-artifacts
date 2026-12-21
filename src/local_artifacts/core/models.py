@@ -10,6 +10,7 @@ from local_artifacts.core.constants import (
     DEFAULT_DEBOUNCE_MS,
     MAX_DEBOUNCE_MS,
     MIN_DEBOUNCE_MS,
+    REPLY_STATUS_VALUES,
     SUPPORTED_LIBRARIES,
     DeliveryStatus,
     EventType,
@@ -125,7 +126,7 @@ class ReplyArtifactRequest(BaseModel):
     @field_validator("status")
     @classmethod
     def check_reply_status(cls, value: WorkflowStatus) -> WorkflowStatus:
-        if value not in {WorkflowStatus.REPLIED, WorkflowStatus.WAITING_FOR_INPUT, WorkflowStatus.IDLE}:
+        if value not in REPLY_STATUS_VALUES:
             raise ValueError("status must be replied, waiting_for_input, or idle")
         return value
 
@@ -137,7 +138,7 @@ class AckEventRequest(BaseModel):
     @field_validator("status")
     @classmethod
     def check_ack_status(cls, value: WorkflowStatus) -> WorkflowStatus:
-        if value not in {WorkflowStatus.REPLIED, WorkflowStatus.WAITING_FOR_INPUT, WorkflowStatus.IDLE}:
+        if value not in REPLY_STATUS_VALUES:
             raise ValueError("status must be replied, waiting_for_input, or idle")
         return value
 
@@ -205,8 +206,14 @@ class BridgeHttpHeartbeatRequest(BaseModel):
 
 
 class RegisterBridgeClientRequest(BaseModel):
-    client_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._-]+$")
+    client_id: str = Field(min_length=1, max_length=128)
     token: str | None = None
+    agent_token: str | None = None
+
+    @field_validator("client_id")
+    @classmethod
+    def check_client_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, field_name="client_id", allow_empty=False)
 
 
 class ArtifactSummary(BaseModel):

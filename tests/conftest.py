@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,26 @@ from local_artifacts.core.config import BridgePolicy, ClientConfig, ServerConfig
 from local_artifacts.core.constants import AuthMode, Harness, WakeOutcome
 from local_artifacts.core.models import WakeResult
 from local_artifacts.core.protocol import DeliveryDispatchFrame
+
+
+async def wait_until(
+    predicate: Callable[[], Any],
+    *,
+    timeout: float = 5.0,
+    interval: float = 0.02,
+    description: str = "condition",
+) -> None:
+    """Async polling helper replacing fragile fixed sleeps in integration tests."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        result = predicate()
+        if asyncio.iscoroutine(result):
+            result = await result
+        if result:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError(f"Timed out waiting for {description} after {timeout:.2f}s")
+        await asyncio.sleep(interval)
 
 
 class FakeWakeAdapter:

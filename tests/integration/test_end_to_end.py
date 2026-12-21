@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import uuid
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from conftest import FakeWakeAdapter, wait_until
 
 from local_artifacts.bridge.state_store import BridgeStateStore
 from local_artifacts.bridge.ws_client import BridgeDaemonClient
@@ -24,6 +26,12 @@ from local_artifacts.core.constants import (
     WorkflowStatus,
 )
 from local_artifacts.core.models import WakeResult
+from local_artifacts.core.protocol import (
+    DeliveryDispatchFrame,
+    DispatchArtifactInfo,
+    DispatchEventInfo,
+    DispatchTargetInfo,
+)
 from local_artifacts.core.security import sign_csrf_token
 from local_artifacts.server.app import create_app
 
@@ -51,15 +59,14 @@ class _LiveServer:
     async def start(self) -> None:
         self._task = asyncio.create_task(self._server.serve())
         async with httpx.AsyncClient(timeout=2.0) as client:
-            for _ in range(100):
+            async def _healthy() -> bool:
                 try:
                     resp = await client.get(f"{self.url}/api/v1/health")
-                    if resp.status_code == 200:
-                        return
+                    return resp.status_code == 200
                 except httpx.HTTPError:
-                    pass
-                await asyncio.sleep(0.05)
-        raise RuntimeError("Live test server did not become healthy in time")
+                    return False
+
+            await wait_until(_healthy, timeout=5.0, interval=0.05, description="live test server healthy")
 
     async def stop(self) -> None:
         self._server.should_exit = True
@@ -109,8 +116,6 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
         policy=BridgePolicy(allowed_cwds=[str(tmp_path)], allowed_profiles=["default"]),
     )
 
-    from conftest import FakeWakeAdapter
-
     adapter = FakeWakeAdapter(
         Harness.HERMES,
         result=WakeResult(
@@ -134,10 +139,12 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
 
     try:
         # Wait for WS bridge to register
-        for _ in range(100):
-            if bridge.connected and app.state.bridges.is_client_online("ws-int"):
-                break
-            await asyncio.sleep(0.05)
+        await wait_until(
+            lambda: bridge.connected and app.state.bridges.is_client_online("ws-int"),
+            timeout=5.0,
+            interval=0.02,
+            description="bridge connected to live server",
+        )
         assert bridge.connected, "Bridge did not connect to live server"
 
         agent_headers = {
@@ -241,10 +248,12 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
             sub_data = submit_resp.json()
             event_id = sub_data["event_id"]
 
-            for _ in range(100):
-                if len(adapter.calls) >= 1:
-                    break
-                await asyncio.sleep(0.05)
+            await wait_until(
+                lambda: len(adapter.calls) >= 1,
+                timeout=5.0,
+                interval=0.02,
+                description="first wake dispatch received",
+            )
             assert len(adapter.calls) == 1
             dispatched_frame, dispatched_prompt, _, _ = adapter.calls[0]
             assert dispatched_frame.target.session_id == "hermes-sess-v1"
@@ -253,20 +262,26 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
 
             # Wait for ACK & lineage rotation to persist on server
             art_after: dict[str, Any] = {}
-            for _ in range(100):
+
+            async def _lineage_rotated() -> bool:
+                nonlocal art_after
                 ga = await http.get(f"{base_url}/api/v1/artifacts/{artifact_id}", headers=agent_headers)
                 assert ga.status_code == 200
                 art_after = ga.json()
-                if (
+                return (
                     art_after["latest_delivery"]["status"] in (
                         DeliveryStatus.ACCEPTED.value,
                         DeliveryStatus.DELIVERED.value,
                     )
                     and art_after["artifact"]["session_id"] == "hermes-sess-v2"
-                ):
-                    break
-                await asyncio.sleep(0.05)
+                )
 
+            await wait_until(
+                _lineage_rotated,
+                timeout=5.0,
+                interval=0.02,
+                description="ACK and lineage rotation v1 -> v2",
+            )
             assert art_after["artifact"]["session_id"] == "hermes-sess-v2"
 
             # 6. Agent replies with ack_event_id -> workflow becomes replied
@@ -285,10 +300,12 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
             # 7. Offline replay test: stop bridge, submit event, restart bridge, verify rotated session_id!
             bridge.request_stop()
             await asyncio.wait_for(bridge_task, timeout=5.0)
-            for _ in range(40):
-                if not app.state.bridges.is_client_online("ws-int"):
-                    break
-                await asyncio.sleep(0.05)
+            await wait_until(
+                lambda: not app.state.bridges.is_client_online("ws-int"),
+                timeout=3.0,
+                interval=0.02,
+                description="bridge offline",
+            )
 
             offline_submit = await http.post(
                 f"{base_url}/api/v1/browser/artifacts/{artifact_id}/events",
@@ -316,10 +333,12 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
             )
             bridge_task = asyncio.create_task(bridge2.run())
             try:
-                for _ in range(100):
-                    if len(adapter.calls) >= 2:
-                        break
-                    await asyncio.sleep(0.05)
+                await wait_until(
+                    lambda: len(adapter.calls) >= 2,
+                    timeout=5.0,
+                    interval=0.02,
+                    description="second wake dispatch replayed on restart",
+                )
                 assert len(adapter.calls) == 2
                 frame2, _, _, _ = adapter.calls[1]
                 assert frame2.target.session_id == "hermes-sess-v2"
@@ -334,6 +353,385 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
             except Exception:
                 bridge_task.cancel()
         await store.close()
+        await live.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_fail_closed_allowlist_and_explicit_wildcard(tmp_path: Path) -> None:
+    csrf_secret = "allowlist-csrf-secret-0123456789abcdef"
+
+    def _make_cfg(port: int, allowed: list[str], db_name: str) -> ServerConfig:
+        base_url = f"http://127.0.0.1:{port}"
+        return ServerConfig(
+            bind_host="127.0.0.1",
+            bind_port=port,
+            public_base_url=base_url,
+            db_path=tmp_path / db_name,
+            auth_mode=AuthMode.TAILSCALE_HEADER,
+            allowed_tailscale_users=allowed,
+            agent_token="a-tok",
+            admin_token="adm-tok",
+            csrf_secret=csrf_secret,
+            scheduler_tick_sec=1.0,
+        )
+
+    # 1. Empty allowlist fails closed with 403
+    p_empty = _find_free_port()
+    live_empty = _LiveServer(create_app(_make_cfg(p_empty, [], "empty.db")), p_empty)
+    await live_empty.start()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            r = await http.get(
+                f"{live_empty.url}/api/v1/browser/artifacts",
+                headers={"Tailscale-User-Login": "anyone@example.com"},
+            )
+            assert r.status_code == 403
+    finally:
+        await live_empty.stop()
+
+    # 2. Explicit ["*"] allows authenticated Tailscale login
+    p_wild = _find_free_port()
+    live_wild = _LiveServer(create_app(_make_cfg(p_wild, ["*"], "wild.db")), p_wild)
+    await live_wild.start()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            r = await http.get(
+                f"{live_wild.url}/api/v1/browser/artifacts",
+                headers={"Tailscale-User-Login": "anyone@example.com"},
+            )
+            assert r.status_code == 200
+    finally:
+        await live_wild.stop()
+
+    # 3. Exact allowlist allows listed login and rejects others
+    p_exact = _find_free_port()
+    live_exact = _LiveServer(
+        create_app(_make_cfg(p_exact, ["owner@example.com"], "exact.db")), p_exact
+    )
+    await live_exact.start()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            ok = await http.get(
+                f"{live_exact.url}/api/v1/browser/artifacts",
+                headers={"Tailscale-User-Login": "owner@example.com"},
+            )
+            assert ok.status_code == 200
+            denied = await http.get(
+                f"{live_exact.url}/api/v1/browser/artifacts",
+                headers={"Tailscale-User-Login": "other@example.com"},
+            )
+            assert denied.status_code == 403
+    finally:
+        await live_exact.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_oversized_body_rejected_with_413(tmp_path: Path) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "size.db",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        allowed_tailscale_users=["owner@example.com"],
+        agent_token="a-tok",
+        admin_token="adm-tok",
+        csrf_secret="size-csrf-secret-0123456789abcdef",
+        scheduler_tick_sec=1.0,
+    )
+    live = _LiveServer(create_app(cfg), port)
+    await live.start()
+    try:
+        oversized = b"x" * (3 * 1024 * 1024 + 128)
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            # Declared Content-Length (unauthenticated -> still rejected 413 pre-auth)
+            r_cl = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                content=oversized,
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_cl.status_code == 413
+            assert r_cl.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+            # Unauthenticated chunked streaming body is rejected 401 pre-body (zero bytes buffered)
+            async def _chunks() -> Any:
+                chunk = b"y" * (512 * 1024)
+                for _ in range(7):
+                    yield chunk
+
+            r_stream_unauth = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                content=_chunks(),
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_stream_unauth.status_code == 401
+
+            # Authenticated chunked streaming body exceeding 3 MiB is rejected 413 mid-stream
+            r_stream = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                content=_chunks(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer a-tok",
+                },
+            )
+            assert r_stream.status_code == 413
+            assert r_stream.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    finally:
+        await live.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_bridge_token_rotate_and_revoke_disconnects_ws(tmp_path: Path) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "rot.db",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        allowed_tailscale_users=["owner@example.com"],
+        agent_token="r-agent-tok",
+        admin_token="r-admin-tok",
+        csrf_secret="rot-csrf-secret-0123456789abcdef",
+        bridge_tokens={"ws-rot": "orig-bridge-tok"},
+        scheduler_tick_sec=0.2,
+    )
+    app = create_app(cfg)
+    live = _LiveServer(app, port)
+    await live.start()
+
+    state_dir = tmp_path / "bridge_rot"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    client_cfg = ClientConfig(
+        server_url=base_url,
+        bridge_token="orig-bridge-tok",
+        client_id="ws-rot",
+        state_dir=state_dir,
+    )
+    store = BridgeStateStore(client_cfg.bridge_db_path)
+    await store.open()
+    bridge = BridgeDaemonClient(
+        client_cfg,
+        state_store=store,
+        adapters={},
+        backoff_base_sec=0.1,
+        backoff_max_sec=0.2,
+    )
+    bridge_task = asyncio.create_task(bridge.run())
+    admin_headers = {"Authorization": "Bearer r-admin-tok", "Content-Type": "application/json"}
+    try:
+        await wait_until(
+            lambda: bridge.connected and app.state.bridges.is_client_online("ws-rot"),
+            timeout=5.0,
+            interval=0.02,
+            description="bridge online before rotation",
+        )
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            # Rotate token -> live WS disconnected with 4401 and old token cannot reconnect
+            rot = await http.post(
+                f"{base_url}/api/v1/admin/bridge-clients",
+                json={"client_id": "ws-rot", "token": "new-bridge-tok"},
+                headers=admin_headers,
+            )
+            assert rot.status_code == 201, rot.text
+            assert rot.json()["disconnected"] is True
+
+            await wait_until(
+                lambda: not app.state.bridges.is_client_online("ws-rot"),
+                timeout=3.0,
+                interval=0.02,
+                description="old WS disconnected after rotation",
+            )
+            # Reconnect using old token rejected via HTTP bridge endpoint
+            old_probe = await http.get(
+                f"{base_url}/api/v1/bridge/events/evt_missing",
+                headers={"Authorization": "Bearer orig-bridge-tok", "X-Bridge-Client-Id": "ws-rot"},
+            )
+            assert old_probe.status_code == 401
+
+            # Revoke client -> new token also rejected
+            rev = await http.post(
+                f"{base_url}/api/v1/admin/bridge-clients/ws-rot/revoke",
+                headers=admin_headers,
+            )
+            assert rev.status_code == 200, rev.text
+            assert rev.json()["revoked"] is True
+
+            new_probe = await http.get(
+                f"{base_url}/api/v1/bridge/events/evt_missing",
+                headers={"Authorization": "Bearer new-bridge-tok", "X-Bridge-Client-Id": "ws-rot"},
+            )
+            assert new_probe.status_code == 401
+    finally:
+        bridge.request_stop()
+        try:
+            await asyncio.wait_for(bridge_task, timeout=5.0)
+        except Exception:
+            bridge_task.cancel()
+        await store.close()
+        await live.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_debounced_live_coalescing_and_rate_limit(tmp_path: Path) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    csrf_secret = "live-csrf-secret-0123456789abcdef"
+    user_login = "owner@example.com"
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "live.db",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        allowed_tailscale_users=[user_login],
+        agent_token="l-agent-tok",
+        admin_token="l-admin-tok",
+        csrf_secret=csrf_secret,
+        bridge_tokens={"ws-live": "l-bridge-tok"},
+        scheduler_tick_sec=1.0,
+        wake_rate_limit_per_min=3,
+    )
+    app = create_app(cfg)
+    live = _LiveServer(app, port)
+    await live.start()
+
+    agent_headers = {"Authorization": "Bearer l-agent-tok", "Content-Type": "application/json"}
+    csrf_tok = sign_csrf_token(csrf_secret, f"ts:{user_login}")
+    browser_headers = {
+        "Tailscale-User-Login": user_login,
+        "Origin": base_url,
+        "Sec-Fetch-Site": "same-origin",
+        "X-Artifact-CSRF": csrf_tok,
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            pub = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={
+                    "title": "Live Debounce Test",
+                    "html": "<p>live</p>",
+                    "push_mode": PushMode.DEBOUNCED_LIVE.value,
+                    "debounce_ms": 5000,
+                    "await_input": True,
+                    "harness": Harness.HERMES.value,
+                    "session_id": "sess-live-1",
+                    "origin_client_id": "ws-live",
+                },
+                headers=agent_headers,
+            )
+            assert pub.status_code == 201, pub.text
+            artifact_id = pub.json()["artifact_id"]
+
+            # 3 rapid draft saves coalesce into ONE queued event/delivery row
+            for rev in range(3):
+                resp = await http.put(
+                    f"{base_url}/api/v1/browser/artifacts/{artifact_id}/state",
+                    json={
+                        "expected_revision": rev,
+                        "artifact_version": 1,
+                        "mutation_id": str(uuid.uuid4()),
+                        "state": {"step": rev + 1},
+                    },
+                    headers=browser_headers,
+                )
+                assert resp.status_code == 200, resp.text
+
+            # 4th save exceeds wake_rate_limit_per_min=3 -> 429
+            rl_resp = await http.put(
+                f"{base_url}/api/v1/browser/artifacts/{artifact_id}/state",
+                json={
+                    "expected_revision": 3,
+                    "artifact_version": 1,
+                    "mutation_id": str(uuid.uuid4()),
+                    "state": {"step": 4},
+                },
+                headers=browser_headers,
+            )
+            assert rl_resp.status_code == 429
+
+            # Verify DB has exactly ONE event and ONE queued delivery updated in place
+            db = app.state.db
+            async with db._read_transaction() as conn:
+                ev_rows = await (
+                    await conn.execute(
+                        "SELECT COUNT(*), MAX(state_snapshot_json) FROM events WHERE artifact_id = ?",
+                        (artifact_id,),
+                    )
+                ).fetchone()
+                del_rows = await (
+                    await conn.execute(
+                        "SELECT COUNT(*), MAX(status) FROM deliveries WHERE artifact_id = ?",
+                        (artifact_id,),
+                    )
+                ).fetchone()
+            assert ev_rows is not None and ev_rows[0] == 1
+            assert json.loads(ev_rows[1]) == {"step": 3}
+            assert del_rows is not None and del_rows[0] == 1
+            assert del_rows[1] == DeliveryStatus.QUEUED.value
+    finally:
+        await live.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_delete_artifact_idempotency_replay_and_conflict(tmp_path: Path) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "del.db",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        allowed_tailscale_users=["owner@example.com"],
+        agent_token="d-agent-tok",
+        admin_token="d-admin-tok",
+        csrf_secret="del-csrf-secret-0123456789abcdef",
+        scheduler_tick_sec=1.0,
+    )
+    live = _LiveServer(create_app(cfg), port)
+    await live.start()
+    agent_headers = {"Authorization": "Bearer d-agent-tok", "Content-Type": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            pub1 = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={"title": "Delete Me 1", "html": "<p>1</p>"},
+                headers=agent_headers,
+            )
+            pub2 = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={"title": "Delete Me 2", "html": "<p>2</p>"},
+                headers=agent_headers,
+            )
+            assert pub1.status_code == 201 and pub2.status_code == 201
+            id1 = pub1.json()["artifact_id"]
+            id2 = pub2.json()["artifact_id"]
+
+            del_headers = {**agent_headers, "Idempotency-Key": "del-key-1"}
+            d1 = await http.delete(f"{base_url}/api/v1/artifacts/{id1}", headers=del_headers)
+            assert d1.status_code == 200, d1.text
+            assert d1.json() == {"ok": True, "artifact_id": id1, "deleted": True}
+
+            # Replay same Idempotency-Key on same artifact_id -> 200 replayed
+            d1_rep = await http.delete(f"{base_url}/api/v1/artifacts/{id1}", headers=del_headers)
+            assert d1_rep.status_code == 200, d1_rep.text
+            assert d1_rep.headers.get("X-Idempotency-Replayed") == "true"
+            assert d1_rep.json() == {"ok": True, "artifact_id": id1, "deleted": True}
+
+            # Reusing same Idempotency-Key for a different artifact_id -> 409 conflict
+            d_conflict = await http.delete(f"{base_url}/api/v1/artifacts/{id2}", headers=del_headers)
+            assert d_conflict.status_code == 409
+
+            # Confirm id1 is gone and id2 still exists
+            assert (await http.get(f"{base_url}/api/v1/artifacts/{id1}", headers=agent_headers)).status_code == 404
+            assert (await http.get(f"{base_url}/api/v1/artifacts/{id2}", headers=agent_headers)).status_code == 200
+    finally:
         await live.stop()
 
 
@@ -379,8 +777,6 @@ async def test_e2e_bridge_only_reconciliation_and_confirm_uncertain_retry(
         state_dir=client_state_dir,
         policy=BridgePolicy(allowed_cwds=[str(tmp_path)], allowed_profiles=["default"]),
     )
-
-    from conftest import FakeWakeAdapter
 
     adapter = FakeWakeAdapter(
         Harness.HERMES,
@@ -440,13 +836,6 @@ async def test_e2e_bridge_only_reconciliation_and_confirm_uncertain_retry(
             event_id = sub.json()["event_id"]
 
             # Simulate crash right after bridge persisted `received` -> `invoking` before spawn/ACK
-            from local_artifacts.core.protocol import (
-                DeliveryDispatchFrame,
-                DispatchArtifactInfo,
-                DispatchEventInfo,
-                DispatchTargetInfo,
-            )
-
             prior_frame = DeliveryDispatchFrame(
                 delivery_id=delivery_id,
                 lease_id="prior-lease",
@@ -500,12 +889,14 @@ async def test_e2e_bridge_only_reconciliation_and_confirm_uncertain_retry(
 
             # First dispatch must NOT reinvoke — it must park as uncertain
             art_state: dict[str, Any] = {}
-            for _ in range(100):
+
+            async def _is_uncertain() -> bool:
+                nonlocal art_state
                 ga = await http.get(f"{base_url}/api/v1/artifacts/{artifact_id}", headers=agent_headers)
                 art_state = ga.json()
-                if art_state["latest_delivery"]["status"] == DeliveryStatus.UNCERTAIN.value:
-                    break
-                await asyncio.sleep(0.05)
+                return art_state["latest_delivery"]["status"] == DeliveryStatus.UNCERTAIN.value
+
+            await wait_until(_is_uncertain, timeout=5.0, interval=0.02, description="delivery parked uncertain")
             assert art_state["latest_delivery"]["status"] == DeliveryStatus.UNCERTAIN.value
             assert len(adapter.calls) == 0
 
@@ -517,21 +908,27 @@ async def test_e2e_bridge_only_reconciliation_and_confirm_uncertain_retry(
             )
             assert retry_resp.status_code == 200, retry_resp.text
 
-            for _ in range(100):
-                if len(adapter.calls) >= 1:
-                    break
-                await asyncio.sleep(0.05)
+            await wait_until(
+                lambda: len(adapter.calls) >= 1,
+                timeout=5.0,
+                interval=0.02,
+                description="confirmed retry invokes adapter once",
+            )
             assert len(adapter.calls) == 1
 
-            for _ in range(100):
-                ga = await http.get(f"{base_url}/api/v1/artifacts/{artifact_id}", headers=agent_headers)
-                if ga.json()["latest_delivery"]["status"] in (
+            ga_after: dict[str, Any] = {}
+
+            async def _is_accepted() -> bool:
+                nonlocal ga_after
+                resp = await http.get(f"{base_url}/api/v1/artifacts/{artifact_id}", headers=agent_headers)
+                ga_after = resp.json()
+                return ga_after["latest_delivery"]["status"] in (
                     DeliveryStatus.ACCEPTED.value,
                     DeliveryStatus.DELIVERED.value,
-                ):
-                    break
-                await asyncio.sleep(0.05)
-            assert ga.json()["latest_delivery"]["status"] in (
+                )
+
+            await wait_until(_is_accepted, timeout=5.0, interval=0.02, description="confirmed retry accepted")
+            assert ga_after["latest_delivery"]["status"] in (
                 DeliveryStatus.ACCEPTED.value,
                 DeliveryStatus.DELIVERED.value,
             )

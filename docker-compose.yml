@@ -18,6 +18,8 @@ services:
       # or another authenticated HTTPS reverse proxy in front of 127.0.0.1:8195.
       - "127.0.0.1:${LOCAL_ARTIFACTS_BIND_PORT:-8195}:8195"
     volumes:
+      # If switching to a host bind mount (e.g., ./data:/data), ensure the host
+      # directory is owned by uid/gid 10001 (the non-root appuser in the image).
       - artifacts_data:/data
     tmpfs:
       - /tmp

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import sys
@@ -9,8 +10,8 @@ import tempfile
 
 from local_artifacts.bridge.adapters.base import (
     BaseWakeAdapter,
-    is_cwd_allowed,
     is_profile_allowed,
+    resolve_allowed_cwd,
 )
 from local_artifacts.core.config import BridgePolicy
 from local_artifacts.core.constants import Harness, WakeOutcome
@@ -40,10 +41,8 @@ def _write_secure_query_file(prompt_text: str) -> str:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(prompt_text)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(path)
-        except OSError:
-            pass
         raise
     return path
 
@@ -142,12 +141,12 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     message=f"Hermes wake timed out after {timeout_sec}s",
                 )
 
-            combined = f"{result.stdout}\n{result.stderr}"
+            stderr_text = result.stderr or ""
             rotated_tip = self._validate_resolved_session_id(
-                _extract_stderr_session_tip(result.stderr)
+                _extract_stderr_session_tip(stderr_text)
             )
 
-            if _INPUT_REQUIRED_MARKER in combined:
+            if _INPUT_REQUIRED_MARKER in stderr_text:
                 return WakeResult(
                     outcome=WakeOutcome.INPUT_REQUIRED,
                     accepted=True,
@@ -166,7 +165,7 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     harness_version=self._version_str,
                 )
 
-            if _PAUSED_TURN_MARKER in combined.lower():
+            if _PAUSED_TURN_MARKER in stderr_text.lower():
                 return WakeResult(
                     outcome=WakeOutcome.REJECTED,
                     retryable=True,
@@ -193,14 +192,17 @@ class HermesWakeAdapter(BaseWakeAdapter):
                         message="Hermes fallback profile rejected by local policy",
                     )
                 fb_cwd = str(fallback.get("cwd", "")).strip()
-                if fb_cwd and not is_cwd_allowed(fb_cwd, policy):
-                    return WakeResult(
-                        outcome=WakeOutcome.REJECTED,
-                        retryable=False,
-                        diagnostic_code="cwd_not_allowed",
-                        harness_version=self._version_str,
-                        message="Hermes fallback cwd rejected by local policy",
-                    )
+                resolved_fb_cwd: str | None = None
+                if fb_cwd or policy.allowed_cwds:
+                    resolved_fb_cwd = resolve_allowed_cwd(fb_cwd, policy)
+                    if resolved_fb_cwd is None:
+                        return WakeResult(
+                            outcome=WakeOutcome.REJECTED,
+                            retryable=False,
+                            diagnostic_code="cwd_not_allowed",
+                            harness_version=self._version_str,
+                            message="Hermes fallback cwd rejected by local policy",
+                        )
 
                 fb_argv = _build_hermes_argv(
                     binary,
@@ -211,7 +213,7 @@ class HermesWakeAdapter(BaseWakeAdapter):
                 try:
                     fb_result = await self._exec(
                         fb_argv,
-                        cwd=fb_cwd or None,
+                        cwd=resolved_fb_cwd,
                         timeout_sec=timeout_sec,
                     )
                 except FileNotFoundError:
@@ -232,11 +234,11 @@ class HermesWakeAdapter(BaseWakeAdapter):
                         message=f"Hermes new_session_fallback timed out after {timeout_sec}s",
                     )
 
-                fb_combined = f"{fb_result.stdout}\n{fb_result.stderr}"
+                fb_stderr = fb_result.stderr or ""
                 fb_tip = self._validate_resolved_session_id(
-                    _extract_stderr_session_tip(fb_result.stderr)
+                    _extract_stderr_session_tip(fb_stderr)
                 )
-                if _INPUT_REQUIRED_MARKER in fb_combined:
+                if _INPUT_REQUIRED_MARKER in fb_stderr:
                     return WakeResult(
                         outcome=WakeOutcome.INPUT_REQUIRED,
                         accepted=True,
@@ -252,7 +254,7 @@ class HermesWakeAdapter(BaseWakeAdapter):
                         diagnostic_code="new_session_fallback_ok",
                         harness_version=self._version_str,
                     )
-                if _PAUSED_TURN_MARKER in fb_combined.lower():
+                if _PAUSED_TURN_MARKER in fb_stderr.lower():
                     return WakeResult(
                         outcome=WakeOutcome.REJECTED,
                         retryable=True,
@@ -275,7 +277,5 @@ class HermesWakeAdapter(BaseWakeAdapter):
                 message=(result.stderr or result.stdout or "")[:300],
             )
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(query_file)
-            except OSError:
-                pass

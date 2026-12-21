@@ -42,11 +42,11 @@ flowchart LR
 - **Opaque `null`-origin iframe:** Every artifact renders inside `<iframe sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer">` (never `allow-same-origin`). Author JavaScript cannot read host cookies, CSRF tokens, `localStorage`, or reach the server API directly.
 - **Strict CSP & parent inheritance:** Artifacts receive a strict `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'`, `connect-src 'none'`, `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, vendored assets only from `<public_origin>/vendor/`). Because `srcdoc` frames inherit parent CSP, the host shell allows `'unsafe-inline'` for child scripts/styles while locking down `connect-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, and `form-action 'self'`.
 - **Host submit confirmation:** Untrusted iframe JS can call `ArtifactBridge.submit(...)`. In `explicit_submit` mode, the host chrome renders a trusted submit confirmation bar (with an optional per-session auto-confirm toggle). `debounced_live` mode displays a visible live-sync indicator.
-- **Scoped credentials:** Separate CSPRNG secrets isolate `agent`, `admin`, `browser` (generated and used only in `bearer_only` mode; disabled in `tailscale_header` mode), and per-client `bridge` tokens (stored SHA-256 hashed in `bridge_clients`, never shared with browsers).
+- **Scoped credentials:** Separate CSPRNG secrets isolate `agent` (global `LOCAL_ARTIFACTS_AGENT_TOKEN` or per-client scoped `LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS`), `admin`, `browser` (generated and used only in `bearer_only` mode; disabled in `tailscale_header` mode), and per-client `bridge` tokens (stored SHA-256 hashed in `bridge_clients`, never shared with browsers). Using `LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS` (`client_id:token,...`) limits each workstation's agent token to its own `client_id` sessions.
 - **CSRF & origin enforcement:** Browser mutations require `Origin == public_origin`, `Sec-Fetch-Site: same-origin` (when sent), and HMAC-verified `X-Artifact-CSRF`.
-- **Tailscale Serve only (zero Funnel):** `tailscale_header` mode trusts `Tailscale-User-Login` strictly behind loopback-bound `tailscale serve` (optional allowlist via `LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS`, e.g., `alice@example.com`). Public Tailscale Funnel is never enabled.
+- **Tailscale Serve only (zero Funnel, fail-closed allowlist):** `tailscale_header` mode trusts `Tailscale-User-Login` strictly behind loopback-bound `tailscale serve`. `LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS` **fails closed at startup when empty** (set comma-separated logins such as `alice@example.com`, or explicit `*` to allow everyone on the tailnet). Because loopback header trust accepts `Tailscale-User-Login` from any local process that can reach `127.0.0.1:<port>`, run `tailscale_header` mode only on a **single-tenant host** where untrusted local users cannot connect to loopback. Public Tailscale Funnel is never enabled.
 - **At-least-once delivery & local ledger:** The bridge records each `delivery_id` in its local SQLite ledger (`invoking` is persisted **before** spawning any harness subprocess) and reconciles uncertain deliveries via the bridge-scoped `GET /api/v1/bridge/events/{event_id}` endpoint instead of blindly double-waking agents. Artifacts sharing `(client_id, harness, profile, session_id)` share one `session_bindings` row for per-session FIFO ordering and lineage rotation.
-- **Subprocess wake policy:** Unattended fallbacks (`allow_new_session_fallback`, `allow_unattended_exec`) default to `false` and validate `allowed_cwds`, `allowed_profiles`, and `allowed_projects` locally before running.
+- **Subprocess wake policy & argv visibility:** Unattended fallbacks (`allow_new_session_fallback`, `allow_unattended_exec`) default to `false` and validate `allowed_cwds`, `allowed_profiles`, and `allowed_projects` locally before running. Note that when waking Codex or Antigravity via CLI subprocesses, prompt payloads and flags passed on the command line may be transiently visible to same-host process inspection (`/proc` / `ps`).
 
 ## Quickstart: Server
 
@@ -69,9 +69,9 @@ Preview changes first without touching the system:
 What `install-server.sh` does:
 1. Creates a dedicated system user (`local-artifacts`) and Python 3.11+ virtualenv under `/opt/local-artifacts/.venv`.
 2. Installs `.[server]` and runs `scripts/bundle_vendor.py --verify` (strictly offline).
-3. Generates `/etc/local-artifacts/server.env` (`chmod 600`, owned by the service user) with separate CSPRNG secrets if absent — never printed to logs or world-readable files.
-4. Installs and starts `local-artifacts-server.service` hardened with `StateDirectory=local-artifacts`, `NoNewPrivileges=true`, `PrivateTmp=true`, and `ProtectSystem=strict`.
-5. Inspects `tailscale serve status --json` before configuring `tailscale serve --bg --https=443 http://127.0.0.1:8195`. If port `443` is already occupied, it **refuses to overwrite** and suggests `--tailscale-https-port 8443`. It never runs `tailscale funnel`.
+3. Generates `/etc/local-artifacts/server.env` (`root:<service-group>`, mode `0640`) with separate CSPRNG secrets if absent — never printed to logs or world-readable files, and auto-populates `LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS` from `tailscale status --json` (or `--allowed-tailscale-users <csv>`).
+4. Installs and restarts `local-artifacts-server.service` hardened with `StateDirectory=local-artifacts`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, and `ProtectHome=true` (switching to `ProtectHome=tmpfs` + `BindReadOnlyPaths=<venv>` only when installed under `/home/`).
+5. Inspects `tailscale serve status --json` (failing closed on errors or raw `TCP`/occupied ports) before configuring `tailscale serve --bg --https=443 http://127.0.0.1:8195`. If port `443` is already occupied, it **refuses to overwrite** and suggests `--tailscale-https-port 8443`. It never runs `tailscale funnel`.
 
 ### Option B — Docker Compose
 
@@ -184,7 +184,7 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 - `notify(message, level?)` — Displays a toast inside the host chrome.
 - `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input.
 - `onHostMessage(fn)` / `onStateChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
-- `ready()` / `getMeta()` — Signals readiness and exposes metadata (`artifactId`, `version`, `pushMode`, `debounceMs`, `sdkVersion`).
+- `ready()` / `getMeta()` — Signals readiness and exposes metadata (`artifactId`, `version`, `pushMode`, `debounceMs`, `stateSchemaVersion`, `sdkVersion`, `theme`, `title`).
 
 ### Push Modes
 
@@ -193,7 +193,7 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 
 ### Vendored Libraries & CSP
 
-External CDNs and `fetch()` are blocked inside artifacts. Reference built-in vendored libraries using `/vendor/...` (automatically rewritten to content-addressed URLs):
+External CDNs and `fetch()` are blocked inside artifacts. Declare built-in libraries by alias using `libraries: [...]` (API/MCP) or `--library <alias>` (CLI), or reference vendored scripts using legacy `/vendor/...` paths — the server automatically injects or rewrites them to content-addressed `/vendor/<name>.<hash8>.min.js` URLs:
 
 - `chartjs` — Charts (`Chart`)
 - `marked` — Markdown rendering (`marked`)
@@ -207,7 +207,9 @@ External CDNs and `fetch()` are blocked inside artifacts. Reference built-in ven
 Create a consistent SQLite backup while the server is running:
 
 ```bash
-local-artifacts-server --backup /var/lib/local-artifacts/backups/artifacts-$(date +%Y%m%d).db
+sudo -u local-artifacts /opt/local-artifacts/.venv/bin/local-artifacts-server \
+  --env-file /etc/local-artifacts/server.env \
+  --backup /var/lib/local-artifacts/backups/artifacts-$(date +%Y%m%d).db
 ```
 
 ### Retention & Maintenance

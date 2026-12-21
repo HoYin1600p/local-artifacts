@@ -6,7 +6,6 @@ from enum import StrEnum
 
 PROTOCOL_VERSION = 1
 SDK_VERSION = "1.0.0"
-POSTMESSAGE_CHANNEL = "local-artifacts:v1"
 SCHEMA_VERSION = 1
 
 # Network defaults
@@ -21,7 +20,6 @@ MAX_PAYLOAD_BYTES = 256 * 1024            # 256 KiB
 MAX_INLINE_PROMPT_JSON_BYTES = 2048       # inline JSON excerpt in wake prompt
 MAX_WAKE_PROMPT_UTF8_BYTES = 4096         # total wake prompt cap after escaping
 MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024   # bounded stdout/stderr drain
-MAX_POSTMESSAGE_RATE_PER_SEC = 20
 
 MIN_DEBOUNCE_MS = 500
 MAX_DEBOUNCE_MS = 30_000
@@ -108,8 +106,6 @@ class EventType(StrEnum):
     USER_SUBMIT = "user_submit"
     LIVE_STATE_CHANGE = "live_state_change"
     DRAFT_RESET = "draft_reset"
-    ARTIFACT_PUBLISHED = "artifact_published"
-    ARTIFACT_UPDATED = "artifact_updated"
     AGENT_REPLIED = "agent_replied"
     ARTIFACT_ARCHIVED = "artifact_archived"
 
@@ -118,13 +114,6 @@ class AuthMode(StrEnum):
     TAILSCALE_HEADER = "tailscale_header"
     BEARER_ONLY = "bearer_only"
     NONE = "none"
-
-
-class CredentialScope(StrEnum):
-    AGENT = "agent"
-    ADMIN = "admin"
-    BRIDGE = "bridge"
-    BROWSER = "browser"
 
 
 class ErrorCode(StrEnum):
@@ -157,11 +146,4 @@ SUPPORTED_LIBRARIES = frozenset({"chartjs", "marked", "mermaid", "lucide"})
 # Reply status values allowed on reply / ack endpoints (unified enum across REST & MCP)
 REPLY_STATUS_VALUES = frozenset(
     {WorkflowStatus.REPLIED, WorkflowStatus.WAITING_FOR_INPUT, WorkflowStatus.IDLE}
-)
-
-# SQLite statuses considered active/blocking for per-binding FIFO
-FIFO_BLOCKING_DELIVERY_STATUSES = (
-    DeliveryStatus.QUEUED.value,
-    DeliveryStatus.RETRY_SCHEDULED.value,
-    DeliveryStatus.IN_FLIGHT.value,
 )
