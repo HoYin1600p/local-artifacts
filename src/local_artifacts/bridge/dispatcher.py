@@ -338,7 +338,7 @@ class DeliveryDispatcher:
             # Persist in local session_inbox BEFORE invoking the adapter. Mark injected_at_ms
             # tentatively so a concurrent CLI wake does not double-inject via its own hook;
             # clear back to pending (guarded by tentative_ts) if queued or permanently rejected.
-            prev_injected_at_ms, prev_acked_at_ms, tentative_ts = (
+            prev_injected_at_ms, prev_acked_at_ms, prev_inject_source, tentative_ts = (
                 await self._state.upsert_inbox_event(frame, prompt, delivered_directly=True)
             )
             if prev_acked_at_ms is not None:
@@ -358,9 +358,9 @@ class DeliveryDispatcher:
                     outcome=WakeOutcome.COMPLETED,
                 )
                 return
-            if prev_injected_at_ms is not None and frame.attempt > 1:
+            if prev_inject_source == "hook":
                 logger.info(
-                    "Skipping wake for delivery_id=%s (attempt=%d); event_id=%s already injected",
+                    "Skipping wake for delivery_id=%s (attempt=%d); event_id=%s already claimed by hook",
                     delivery_id,
                     frame.attempt,
                     frame.event.event_id,
@@ -376,6 +376,11 @@ class DeliveryDispatcher:
                     outcome=WakeOutcome.QUEUED,
                 )
                 return
+            reset_expected_ts = (
+                tentative_ts
+                if tentative_ts is not None
+                else (prev_injected_at_ms if prev_inject_source == "direct" else None)
+            )
             result = await adapter.wake(
                 frame,
                 prompt,
@@ -404,10 +409,10 @@ class DeliveryDispatcher:
 
         if result.accepted:
             if result.diagnostic_code == "queued_for_hook_pickup":
-                if tentative_ts is not None:
+                if reset_expected_ts is not None:
                     await self._state.set_inbox_pending(
                         frame.event.event_id,
-                        expected_injected_at_ms=tentative_ts,
+                        expected_injected_at_ms=reset_expected_ts,
                     )
                 logger.info(
                     "Queued delivery_id=%s (harness=%s) in local session_inbox for hook pickup",
@@ -473,7 +478,7 @@ class DeliveryDispatcher:
             if (
                 not result.retryable
                 and on_closed == "notify_only"
-                and tentative_ts is not None
+                and reset_expected_ts is not None
                 and result.diagnostic_code
                 not in {
                     "invalid_session_id",
@@ -484,7 +489,7 @@ class DeliveryDispatcher:
             ):
                 await self._state.set_inbox_pending(
                     frame.event.event_id,
-                    expected_injected_at_ms=tentative_ts,
+                    expected_injected_at_ms=reset_expected_ts,
                 )
             err_msg = result.diagnostic_code or result.message or "wake_rejected"
             await self._state.mark_failed(delivery_id, lease_id=lease_id, error=err_msg)

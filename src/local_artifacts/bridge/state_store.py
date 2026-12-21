@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS session_inbox (
     prompt_text TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     injected_at_ms INTEGER,
+    inject_source TEXT,
     acked_at_ms INTEGER
 );
 
@@ -217,6 +218,10 @@ class BridgeStateStore:
             await conn.execute(
                 "ALTER TABLE deliveries_ledger ADD COLUMN last_confirm_generation INTEGER NOT NULL DEFAULT 0"
             )
+        async with conn.execute("PRAGMA table_info(session_inbox)") as cur:
+            inbox_cols = {row["name"] for row in await cur.fetchall()}
+        if "inject_source" not in inbox_cols:
+            await conn.execute("ALTER TABLE session_inbox ADD COLUMN inject_source TEXT")
         now_ms = self._clock.now_ms()
         await conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)",
@@ -224,6 +229,10 @@ class BridgeStateStore:
         )
         await conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (2, ?)",
+            (now_ms,),
+        )
+        await conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (3, ?)",
             (now_ms,),
         )
         self._conn = conn
@@ -657,25 +666,29 @@ class BridgeStateStore:
         prompt_text: str,
         *,
         delivered_directly: bool = False,
-    ) -> tuple[int | None, int | None, int | None]:
+    ) -> tuple[int | None, int | None, str | None, int | None]:
         """Persist a dispatched event in local ``session_inbox`` for hook pickup or dedup.
 
-        Returns ``(prev_injected_at_ms, prev_acked_at_ms, tentative_injected_at_ms)`` where
-        ``tentative_injected_at_ms`` is the timestamp written by this call (or ``None`` if
-        an existing ``injected_at_ms``/``acked_at_ms`` was preserved or not marked direct).
+        Returns ``(prev_injected_at_ms, prev_acked_at_ms, prev_inject_source,
+        tentative_injected_at_ms)`` where ``tentative_injected_at_ms`` is the timestamp written
+        by this call (or ``None`` if an existing timestamp/ack was preserved or not direct).
         """
         now_ms = self._clock.now_ms()
         initial_injected = now_ms if delivered_directly else None
+        initial_source = "direct" if delivered_directly else None
         mark_direct = 1 if delivered_directly else 0
 
-        async def _op(conn: aiosqlite.Connection) -> tuple[int | None, int | None, int | None]:
+        async def _op(
+            conn: aiosqlite.Connection,
+        ) -> tuple[int | None, int | None, str | None, int | None]:
             async with conn.execute(
-                "SELECT injected_at_ms, acked_at_ms FROM session_inbox WHERE event_id = ?",
+                "SELECT injected_at_ms, acked_at_ms, inject_source FROM session_inbox WHERE event_id = ?",
                 (frame.event.event_id,),
             ) as cur:
                 existing = await cur.fetchone()
             prev_injected: int | None = existing["injected_at_ms"] if existing is not None else None
             prev_acked: int | None = existing["acked_at_ms"] if existing is not None else None
+            prev_source: str | None = existing["inject_source"] if existing is not None else None
             tentative = (
                 now_ms
                 if (delivered_directly and prev_injected is None and prev_acked is None)
@@ -686,8 +699,8 @@ class BridgeStateStore:
                 INSERT INTO session_inbox (
                     event_id, delivery_id, artifact_id, artifact_title, artifact_url,
                     artifact_version, harness, session_id, event_type, action,
-                    prompt_text, created_at_ms, injected_at_ms, acked_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    prompt_text, created_at_ms, injected_at_ms, inject_source, acked_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(event_id) DO UPDATE SET
                     delivery_id = excluded.delivery_id,
                     artifact_title = excluded.artifact_title,
@@ -699,10 +712,14 @@ class BridgeStateStore:
                     action = excluded.action,
                     prompt_text = excluded.prompt_text,
                     injected_at_ms = CASE
-                        WHEN ? AND session_inbox.acked_at_ms IS NULL
-                            THEN COALESCE(session_inbox.injected_at_ms, ?)
+                        WHEN ? THEN COALESCE(session_inbox.injected_at_ms, ?)
                         ELSE session_inbox.injected_at_ms
+                    END,
+                    inject_source = CASE
+                        WHEN ? AND session_inbox.injected_at_ms IS NULL THEN 'direct'
+                        ELSE session_inbox.inject_source
                     END
+                WHERE session_inbox.acked_at_ms IS NULL
                 """,
                 (
                     frame.event.event_id,
@@ -718,13 +735,15 @@ class BridgeStateStore:
                     prompt_text,
                     int(frame.event.created_at_ms or now_ms),
                     initial_injected,
+                    initial_source,
                     mark_direct,
                     now_ms,
+                    mark_direct,
                 ),
             )
-            return prev_injected, prev_acked, tentative
+            return prev_injected, prev_acked, prev_source, tentative
 
-        result: tuple[int | None, int | None, int | None] = await self._run_write(_op)
+        result: tuple[int | None, int | None, str | None, int | None] = await self._run_write(_op)
         return result
 
     async def set_inbox_pending(
@@ -733,14 +752,15 @@ class BridgeStateStore:
         *,
         expected_injected_at_ms: int | None = None,
     ) -> None:
-        """Clear ``injected_at_ms`` for an unacked event so lifecycle hooks pick it up."""
+        """Clear ``injected_at_ms`` and ``inject_source`` for an unacked event for hook pickup."""
 
         async def _op(conn: aiosqlite.Connection) -> None:
             if expected_injected_at_ms is None:
                 await conn.execute(
                     """
                     UPDATE session_inbox
-                    SET injected_at_ms = NULL
+                    SET injected_at_ms = NULL,
+                        inject_source = NULL
                     WHERE event_id = ? AND acked_at_ms IS NULL
                     """,
                     (event_id,),
@@ -749,7 +769,8 @@ class BridgeStateStore:
                 await conn.execute(
                     """
                     UPDATE session_inbox
-                    SET injected_at_ms = NULL
+                    SET injected_at_ms = NULL,
+                        inject_source = NULL
                     WHERE event_id = ? AND acked_at_ms IS NULL AND injected_at_ms = ?
                     """,
                     (event_id, int(expected_injected_at_ms)),

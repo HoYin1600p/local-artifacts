@@ -47,12 +47,14 @@ def _make_frame(
     session_id: str = "sess_1",
     on_closed: str = "notify_only",
     attempt: int = 1,
+    confirm_generation: int = 0,
     created_at_ms: int = 1_760_000_000_000,
 ) -> DeliveryDispatchFrame:
     return DeliveryDispatchFrame(
         delivery_id=delivery_id,
         lease_id="lse_1",
         attempt=attempt,
+        confirm_generation=confirm_generation,
         lease_expires_at_ms=created_at_ms + 90_000,
         lease_deadline_at_ms=created_at_ms + 600_000,
         artifact=DispatchArtifactInfo(
@@ -575,28 +577,26 @@ async def test_hook_runner_bad_cli_args_and_oversized_stdin_fail_open(tmp_path: 
     assert [e["event_id"] for e in remaining_events] == ["evt_big"]
 
 
-async def test_dispatcher_retryable_reject_no_double_inject_and_guarded_pending_reset(
+async def test_dispatcher_inject_source_provenance_retries_and_hook_dedup(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "bridge_state.db"
     store = BridgeStateStore(db_path)
     await store.open()
-    wake_calls = 0
+    wake_calls: dict[str, int] = {}
+    outcomes: dict[str, list[WakeResult]] = {}
     acks: list[dict[str, Any]] = []
     nacks: list[dict[str, Any]] = []
 
-    class _RetryAdapter:
+    class _ScriptedAdapter:
         def probe_binary(self) -> str | None:
             return "C:/fake/bin.exe"
 
-        async def wake(self, *args: Any, **kwargs: Any) -> WakeResult:
-            nonlocal wake_calls
-            wake_calls += 1
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=True,
-                diagnostic_code="paused_behind_turn",
-            )
+        async def wake(self, frame: DeliveryDispatchFrame, *args: Any, **kwargs: Any) -> WakeResult:
+            key = frame.event.event_id
+            wake_calls[key] = wake_calls.get(key, 0) + 1
+            queue = outcomes.get(key, [])
+            return queue.pop(0) if queue else WakeResult(outcome=WakeOutcome.ACCEPTED, accepted=True)
 
     async def _send_ack(delivery_id: str, lease_id: str, **kwargs: Any) -> bool:
         acks.append({"delivery_id": delivery_id, **kwargs})
@@ -614,7 +614,7 @@ async def test_dispatcher_retryable_reject_no_double_inject_and_guarded_pending_
 
     dispatcher = DeliveryDispatcher(
         state_store=store,
-        adapters={Harness.HERMES: _RetryAdapter()},
+        adapters={Harness.HERMES: _ScriptedAdapter(), Harness.CODEX: _ScriptedAdapter()},
         policy=BridgePolicy(),
         send_ack=_send_ack,
         send_nack=_send_nack,
@@ -623,34 +623,141 @@ async def test_dispatcher_retryable_reject_no_double_inject_and_guarded_pending_
     )
 
     try:
-        # Attempt 1 rejects with retryable=True -> inbox stays tentatively marked (not reset to pending)
+        # (a) Retryable rejection keeps hook empty during backoff, and Attempt 2 actually wakes
+        outcomes["evt_r1"] = [
+            WakeResult(outcome=WakeOutcome.REJECTED, retryable=True, diagnostic_code="paused_behind_turn"),
+            WakeResult(outcome=WakeOutcome.ACCEPTED, accepted=True, diagnostic_code="ok"),
+        ]
         await dispatcher.dispatch(
             _make_frame(Harness.HERMES, delivery_id="dlv_r1", event_id="evt_r1", session_id="hm-r", attempt=1)
         )
-        assert wake_calls == 1
+        assert wake_calls["evt_r1"] == 1
         assert nacks[0]["retryable"] is True
         hook_ev, _ = claim_pending_inbox_events("hermes", "hm-r", db_path=db_path)
         assert hook_ev == []
 
-        # Attempt 2 (redelivery after tentative mark or hook claim) skips wake and ACKs QUEUED
         await dispatcher.dispatch(
             _make_frame(Harness.HERMES, delivery_id="dlv_r2", event_id="evt_r1", session_id="hm-r", attempt=2)
         )
-        assert wake_calls == 1
-        assert acks[-1]["outcome"] == WakeOutcome.QUEUED
+        assert wake_calls["evt_r1"] == 2
+        assert acks[-1]["delivery_id"] == "dlv_r2"
+        assert acks[-1]["outcome"] == WakeOutcome.ACCEPTED
 
-        # Guarded set_inbox_pending must never clobber a hook claim with a different timestamp
+        # (b) Real hook claim (inject_source='hook') skips wake on both attempt=1 and attempt=2
+        for attempt_num, dlv_id, evt_id in ((1, "dlv_h1", "evt_h1"), (2, "dlv_h2", "evt_h2")):
+            f_hook = _make_frame(Harness.CODEX, delivery_id=dlv_id, event_id=evt_id, session_id="cx-h")
+            await store.upsert_inbox_event(f_hook, f"<artifact_event>{evt_id}</artifact_event>", delivered_directly=False)
+            claimed, _ = claim_pending_inbox_events("codex", "cx-h", db_path=db_path)
+            assert [e["event_id"] for e in claimed] == [evt_id]
+            assert claimed[0]["inject_source"] == "hook"
+
+            await dispatcher.dispatch(
+                _make_frame(
+                    Harness.CODEX,
+                    delivery_id=f"{dlv_id}_d",
+                    event_id=evt_id,
+                    session_id="cx-h",
+                    attempt=attempt_num,
+                )
+            )
+            assert wake_calls.get(evt_id, 0) == 0
+            assert acks[-1]["outcome"] == WakeOutcome.QUEUED
+
+        # (c) UNKNOWN -> user-confirmed replay (confirm_generation=1) actually wakes again
+        outcomes["evt_u1"] = [
+            WakeResult(outcome=WakeOutcome.UNKNOWN, retryable=False, diagnostic_code="timeout"),
+            WakeResult(outcome=WakeOutcome.ACCEPTED, accepted=True, diagnostic_code="ok"),
+        ]
+        await dispatcher.dispatch(
+            _make_frame(
+                Harness.HERMES,
+                delivery_id="dlv_u1",
+                event_id="evt_u1",
+                session_id="hm-u",
+                attempt=1,
+                confirm_generation=0,
+            )
+        )
+        assert wake_calls["evt_u1"] == 1
+        assert nacks[-1]["uncertain"] is True
+
+        await dispatcher.dispatch(
+            _make_frame(
+                Harness.HERMES,
+                delivery_id="dlv_u1",
+                event_id="evt_u1",
+                session_id="hm-u",
+                attempt=2,
+                confirm_generation=1,
+            )
+        )
+        assert wake_calls["evt_u1"] == 2
+        assert acks[-1]["outcome"] == WakeOutcome.ACCEPTED
+
+        # (d) Guarded set_inbox_pending never clobbers a hook claim with a mismatched timestamp
         f_guard = _make_frame(Harness.CODEX, delivery_id="dlv_g", event_id="evt_g", session_id="cx-g")
-        _, _, tentative_ts = await store.upsert_inbox_event(f_guard, "p", delivered_directly=False)
+        _, _, _, tentative_ts = await store.upsert_inbox_event(f_guard, "p", delivered_directly=False)
         assert tentative_ts is None
-        claimed, _ = claim_pending_inbox_events("codex", "cx-g", db_path=db_path)
-        assert [e["event_id"] for e in claimed] == ["evt_g"]
-        wrong_ts = int(claimed[0]["injected_at_ms"]) - 12345
+        claimed_g, _ = claim_pending_inbox_events("codex", "cx-g", db_path=db_path)
+        assert [e["event_id"] for e in claimed_g] == ["evt_g"]
+        wrong_ts = int(claimed_g[0]["injected_at_ms"]) - 12345
         await store.set_inbox_pending("evt_g", expected_injected_at_ms=wrong_ts)
         still_claimed, _ = claim_pending_inbox_events("codex", "cx-g", db_path=db_path)
         assert still_claimed == []
     finally:
         await store.close()
+
+
+async def test_state_store_migrates_legacy_session_inbox_without_inject_source(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_bridge.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE session_inbox (
+                event_id TEXT PRIMARY KEY,
+                delivery_id TEXT NOT NULL,
+                artifact_id TEXT NOT NULL,
+                artifact_title TEXT NOT NULL DEFAULT '',
+                artifact_url TEXT NOT NULL DEFAULT '',
+                artifact_version INTEGER NOT NULL DEFAULT 1,
+                harness TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                event_type TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                prompt_text TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                injected_at_ms INTEGER,
+                acked_at_ms INTEGER
+            );
+            INSERT INTO session_inbox VALUES (
+                'evt_legacy', 'dlv_l', 'art_l', 'Legacy', 'https://example.test/a/art_l',
+                1, 'codex', 'cx-legacy', 'user_submit', 'submit', 'old prompt', 1760000000000, NULL, NULL
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = BridgeStateStore(db_path)
+    await store.open()
+    try:
+        events, rem = claim_pending_inbox_events("codex", "cx-legacy", db_path=db_path)
+        assert [e["event_id"] for e in events] == ["evt_legacy"]
+        assert events[0]["inject_source"] == "hook"
+        assert rem == 0
+    finally:
+        await store.close()
+
+    check_conn = sqlite3.connect(str(db_path))
+    try:
+        cols = {row[1] for row in check_conn.execute("PRAGMA table_info(session_inbox)").fetchall()}
+        assert "inject_source" in cols
+        versions = {row[0] for row in check_conn.execute("SELECT version FROM schema_migrations").fetchall()}
+        assert 3 in versions
+    finally:
+        check_conn.close()
 
 
 async def test_inbox_sync_query_plan_uses_covering_index(tmp_path: Path) -> None:

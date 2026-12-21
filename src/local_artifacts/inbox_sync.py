@@ -217,9 +217,11 @@ _PENDING_COUNT_SQL: dict[tuple[bool, bool, bool], str] = {
 
 _MARK_INJECTED_SQL = """
 UPDATE session_inbox
-SET injected_at_ms = ?
+SET injected_at_ms = ?,
+    inject_source = 'hook'
 WHERE event_id = ?
   AND injected_at_ms IS NULL
+  AND acked_at_ms IS NULL
 """
 
 
@@ -333,6 +335,7 @@ def claim_pending_inbox_events(
 
     for item in claimed:
         item["injected_at_ms"] = now
+        item["inject_source"] = "hook"
     return claimed, remaining
 
 

@@ -404,6 +404,23 @@ def _build_hook_item_lines(
     ]
 
 
+def _match_hook_item_prop(
+    line: str,
+    prop_indent_len: int,
+    *,
+    is_first: bool,
+) -> tuple[str, str, str] | None:
+    match = _HOOK_ITEM_KEY_RE.match(line.rstrip("\r\n"))
+    if not match:
+        return None
+    prefix, key_part, rest = match.group(1), match.group(2), match.group(3)
+    has_dash = "-" in prefix
+    if not ((is_first and has_dash) or (not has_dash and len(prefix) == prop_indent_len)):
+        return None
+    key = key_part.rstrip(":").strip().strip("\"'")
+    return prefix, key, rest
+
+
 def _update_hook_item_lines(
     item_lines: list[str],
     item_indent: str,
@@ -412,15 +429,20 @@ def _update_hook_item_lines(
     newline: str,
 ) -> list[str]:
     prop_indent = item_indent + "  "
+    prop_indent_len = len(prop_indent)
     updated: list[str] = []
     seen_command = False
     seen_timeout = False
-    for line in item_lines:
-        match = _HOOK_ITEM_KEY_RE.match(line.rstrip("\r\n"))
-        if match:
-            prefix, key_part = match.group(1), match.group(2)
-            key = key_part.rstrip(":").strip().strip("\"'")
+    for idx, line in enumerate(item_lines):
+        prop = _match_hook_item_prop(line, prop_indent_len, is_first=idx == 0)
+        if prop is not None:
+            prefix, key, rest = prop
             if key == "command":
+                if rest.split("#", 1)[0].strip().startswith(("|", ">")):
+                    raise ValueError(
+                        "Unsupported block-scalar YAML value for managed hook 'command'. "
+                        "Convert it to a quoted single-line string first."
+                    )
                 seen_command = True
                 updated.append(f"{prefix}command: {yaml_quote(hook_command)}{newline}")
                 continue

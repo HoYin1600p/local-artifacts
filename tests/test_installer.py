@@ -8,6 +8,8 @@ import tomllib
 from importlib import resources
 from pathlib import Path
 
+import pytest
+
 from local_artifacts.mcp_client.installer import (
     MANIFEST_FILENAME,
     detect_installed_harnesses,
@@ -630,3 +632,35 @@ def test_codex_custom_hook_command_override_updates_and_uninstalls(tmp_path: Pat
     ups_after = after_uninstall["hooks"]["UserPromptSubmit"]
     assert len(ups_after) == 1
     assert ups_after[0]["hooks"][0]["command"] == "keep-ups.py"
+
+
+def test_hermes_hooks_preserves_nested_env_keys_and_rejects_block_scalar() -> None:
+    nested = (
+        "hooks:\n"
+        "  pre_llm_call:\n"
+        '    - command: "/old/bin/local-artifacts-hook hermes"\n'
+        "      timeout: 10\n"
+        "      env:\n"
+        "        timeout: 3\n"
+        '        command: "nested-keep"\n'
+    )
+    updated, changed = patch_hermes_hooks_yaml(
+        nested,
+        "/new/bin/local-artifacts-hook hermes",
+        timeout=5,
+    )
+    assert changed is True
+    assert '    - command: "/new/bin/local-artifacts-hook hermes"\n' in updated
+    assert "      timeout: 5\n" in updated
+    assert "        timeout: 3\n" in updated
+    assert '        command: "nested-keep"\n' in updated
+
+    block_scalar = (
+        "hooks:\n"
+        "  pre_llm_call:\n"
+        "    - command: >-\n"
+        "        /old/bin/local-artifacts-hook hermes\n"
+        "      timeout: 10\n"
+    )
+    with pytest.raises(ValueError, match="block-scalar"):
+        patch_hermes_hooks_yaml(block_scalar, "/new/bin/local-artifacts-hook hermes", timeout=5)
