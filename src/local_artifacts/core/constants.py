@@ -1,0 +1,167 @@
+"""Shared enums, protocol versions, limits, and defaults."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+PROTOCOL_VERSION = 1
+SDK_VERSION = "1.0.0"
+POSTMESSAGE_CHANNEL = "local-artifacts:v1"
+SCHEMA_VERSION = 1
+
+# Network defaults
+DEFAULT_SERVER_BIND_HOST = "127.0.0.1"
+DEFAULT_SERVER_BIND_PORT = 8195
+DEFAULT_BRIDGE_HEALTH_PORT = 8196
+
+# Size and rate limits (bytes / milliseconds / counts)
+MAX_HTML_BYTES = 2 * 1024 * 1024          # 2 MiB
+MAX_STATE_BYTES = 256 * 1024              # 256 KiB
+MAX_PAYLOAD_BYTES = 256 * 1024            # 256 KiB
+MAX_INLINE_PROMPT_JSON_BYTES = 2048       # inline JSON excerpt in wake prompt
+MAX_WAKE_PROMPT_UTF8_BYTES = 4096         # total wake prompt cap after escaping
+MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024   # bounded stdout/stderr drain
+MAX_POSTMESSAGE_RATE_PER_SEC = 20
+
+MIN_DEBOUNCE_MS = 500
+MAX_DEBOUNCE_MS = 30_000
+DEFAULT_DEBOUNCE_MS = 2_000
+
+DEFAULT_LEASE_TTL_MS = 90_000
+DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS = 30_000
+DEFAULT_LEASE_MAX_DURATION_MS = 600_000
+DEFAULT_MAX_DELIVERY_ATTEMPTS = 8
+DEFAULT_MAX_IN_FLIGHT = 8
+DEFAULT_RETRY_BASE_MS = 2_000
+DEFAULT_RETRY_MAX_MS = 300_000
+
+DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC = 15.0
+DEFAULT_CSRF_TTL_SEC = 86_400
+DEFAULT_WAKE_RATE_LIMIT_PER_MIN = 30
+
+# Retention defaults
+DEFAULT_RETENTION_DELIVERIES_DAYS = 14
+DEFAULT_RETENTION_CHANGELOG_DAYS = 7
+DEFAULT_RETENTION_LIVE_EVENTS_DAYS = 3
+DEFAULT_IDEMPOTENCY_TTL_HOURS = 24
+
+
+class LifecycleStatus(StrEnum):
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+
+
+class WorkflowStatus(StrEnum):
+    IDLE = "idle"
+    WAITING_FOR_INPUT = "waiting_for_input"
+    PENDING_AGENT = "pending_agent"
+    REPLIED = "replied"
+
+
+class DeliveryStatus(StrEnum):
+    QUEUED = "queued"
+    IN_FLIGHT = "in_flight"
+    RETRY_SCHEDULED = "retry_scheduled"
+    ACCEPTED = "accepted"
+    DELIVERED = "delivered"
+    UNCERTAIN = "uncertain"
+    SUPERSEDED = "superseded"
+    DEAD_LETTER = "dead_letter"
+
+
+class LedgerState(StrEnum):
+    """Bridge local SQLite ledger state (at-least-once + reconciliation)."""
+
+    RECEIVED = "received"
+    INVOKING = "invoking"
+    ACCEPTED = "accepted"
+    COMPLETED = "completed"
+    UNKNOWN = "unknown"
+    FAILED = "failed"
+
+
+class WakeOutcome(StrEnum):
+    """Normalized harness adapter invocation outcome."""
+
+    REJECTED = "rejected"
+    ACCEPTED = "accepted"
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    INPUT_REQUIRED = "input_required"
+    UNKNOWN = "unknown"
+
+
+class PushMode(StrEnum):
+    EXPLICIT_SUBMIT = "explicit_submit"
+    DEBOUNCED_LIVE = "debounced_live"
+
+
+class Harness(StrEnum):
+    ANTIGRAVITY = "antigravity"
+    HERMES = "hermes"
+    CODEX = "codex"
+    STANDALONE = "standalone"
+
+
+class EventType(StrEnum):
+    USER_SUBMIT = "user_submit"
+    LIVE_STATE_CHANGE = "live_state_change"
+    DRAFT_RESET = "draft_reset"
+    ARTIFACT_PUBLISHED = "artifact_published"
+    ARTIFACT_UPDATED = "artifact_updated"
+    AGENT_REPLIED = "agent_replied"
+    ARTIFACT_ARCHIVED = "artifact_archived"
+
+
+class AuthMode(StrEnum):
+    TAILSCALE_HEADER = "tailscale_header"
+    BEARER_ONLY = "bearer_only"
+    NONE = "none"
+
+
+class CredentialScope(StrEnum):
+    AGENT = "agent"
+    ADMIN = "admin"
+    BRIDGE = "bridge"
+    BROWSER = "browser"
+
+
+class ErrorCode(StrEnum):
+    INVALID_REQUEST = "INVALID_REQUEST"
+    UNAUTHORIZED = "UNAUTHORIZED"
+    FORBIDDEN_CSRF = "FORBIDDEN_CSRF"
+    FORBIDDEN_USER = "FORBIDDEN_USER"
+    ARTIFACT_NOT_FOUND = "ARTIFACT_NOT_FOUND"
+    EVENT_NOT_FOUND = "EVENT_NOT_FOUND"
+    DELIVERY_NOT_FOUND = "DELIVERY_NOT_FOUND"
+    STATE_CONFLICT = "STATE_CONFLICT"
+    VERSION_CONFLICT = "VERSION_CONFLICT"
+    IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
+    ARTIFACT_ARCHIVED = "ARTIFACT_ARCHIVED"
+    SESSION_UNAVAILABLE = "SESSION_UNAVAILABLE"
+    CLIENT_ID_CONFLICT = "CLIENT_ID_CONFLICT"
+    LEASE_EXPIRED = "LEASE_EXPIRED"
+    LEASE_CONFLICT = "LEASE_CONFLICT"
+    DELIVERY_UNCERTAIN = "DELIVERY_UNCERTAIN"
+    STREAM_CURSOR_EXPIRED = "STREAM_CURSOR_EXPIRED"
+    PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
+    UNSUPPORTED_LIBRARY = "UNSUPPORTED_LIBRARY"
+    RATE_LIMITED = "RATE_LIMITED"
+    INTERNAL_ERROR = "INTERNAL_ERROR"
+
+
+# Canonical supported vendored library aliases
+SUPPORTED_LIBRARIES = frozenset({"chartjs", "marked", "mermaid", "lucide"})
+
+# Reply status values allowed on reply / ack endpoints (unified enum across REST & MCP)
+REPLY_STATUS_VALUES = frozenset(
+    {WorkflowStatus.REPLIED, WorkflowStatus.WAITING_FOR_INPUT, WorkflowStatus.IDLE}
+)
+
+# SQLite statuses considered active/blocking for per-binding FIFO
+FIFO_BLOCKING_DELIVERY_STATUSES = (
+    DeliveryStatus.QUEUED.value,
+    DeliveryStatus.RETRY_SCHEDULED.value,
+    DeliveryStatus.IN_FLIGHT.value,
+)

@@ -1,0 +1,165 @@
+"""Security helpers: IDs, hashing, constant-time compare, CSRF HMAC, escaping, RFC 7396."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import time
+from typing import Any
+
+# C0 control chars except \t, \n, \r, plus DEL and bidi isolate/override chars
+_CONTROL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]"
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CLOSING_ARTIFACT_TAG_RE = re.compile(r"</\s*artifact_", re.IGNORECASE)
+_OPENING_ARTIFACT_TAG_RE = re.compile(r"<\s*artifact_", re.IGNORECASE)
+
+
+def generate_id(prefix: str, nbytes: int = 12) -> str:
+    """Return a URL-safe unguessable identifier such as ``art_<hex>``."""
+    return f"{prefix}_{secrets.token_hex(nbytes)}"
+
+
+def generate_token(nbytes: int = 32) -> str:
+    """Return a high-entropy URL-safe secret token."""
+    return secrets.token_urlsafe(nbytes)
+
+
+def generate_nonce(nbytes: int = 32) -> str:
+    """Return a 256-bit hex nonce."""
+    return secrets.token_hex(nbytes)
+
+
+def sha256_hex(data: str | bytes) -> str:
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.sha256(raw).hexdigest()
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def canonical_json_dumps(value: Any) -> str:
+    """Deterministic UTF-8 JSON representation for hashing and SQLite storage."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def request_hash(value: Any) -> str:
+    return sha256_hex(canonical_json_dumps(value))
+
+
+def sign_csrf_token(secret: str, subject: str, *, issued_at_sec: int | None = None) -> str:
+    ts = int(time.time()) if issued_at_sec is None else int(issued_at_sec)
+    payload = f"{subject}:{ts}"
+    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+
+def verify_csrf_token(
+    secret: str,
+    subject: str,
+    token: str,
+    *,
+    ttl_sec: int = 86_400,
+    now_sec: int | None = None,
+) -> bool:
+    if not secret or not token or "." not in token:
+        return False
+    ts_str, _, sig = token.partition(".")
+    if not ts_str.isdigit() or not sig:
+        return False
+    ts = int(ts_str)
+    current = int(time.time()) if now_sec is None else int(now_sec)
+    if ts > current + 60 or current - ts > ttl_sec:
+        return False
+    expected = sign_csrf_token(secret, subject, issued_at_sec=ts)
+    return constant_time_equals(token, expected)
+
+
+def sign_session_cookie(secret: str, subject: str, *, issued_at_sec: int | None = None) -> str:
+    ts = int(time.time()) if issued_at_sec is None else int(issued_at_sec)
+    msg = f"browser:{subject}:{ts}"
+    sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+
+def verify_session_cookie(
+    secret: str,
+    cookie_val: str,
+    subject: str,
+    *,
+    ttl_sec: int = 86_400 * 7,
+    now_sec: int | None = None,
+) -> bool:
+    if not secret or not cookie_val or "." not in cookie_val:
+        return False
+    ts_str, _, sig = cookie_val.partition(".")
+    if not ts_str.isdigit() or not sig:
+        return False
+    ts = int(ts_str)
+    current = int(time.time()) if now_sec is None else int(now_sec)
+    if ts > current + 60 or current - ts > ttl_sec:
+        return False
+    expected = sign_session_cookie(secret, subject, issued_at_sec=ts)
+    return constant_time_equals(cookie_val, expected)
+
+
+def escape_script_json(value: Any) -> str:
+    """Serialize JSON safely for embedding inside an HTML ``<script>`` block."""
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def strip_control_chars(text: str) -> str:
+    """Strip ANSI escape sequences, unsafe C0 controls, and bidi overrides."""
+    return _CONTROL_AND_BIDI_RE.sub("", _ANSI_ESCAPE_RE.sub("", text))
+
+
+def escape_prompt_xml(text: str) -> str:
+    """Neutralize XML fence breakout sequences inside untrusted wake payload text."""
+    cleaned = strip_control_chars(text)
+    cleaned = _CLOSING_ARTIFACT_TAG_RE.sub(r"<\\/artifact_", cleaned)
+    cleaned = _OPENING_ARTIFACT_TAG_RE.sub("<artifact\\_", cleaned)
+    return cleaned
+
+
+def rfc7396_merge_patch(target: Any, patch: Any) -> Any:
+    """Apply an RFC 7396 JSON Merge Patch without mutating inputs."""
+    if not isinstance(patch, dict):
+        return patch
+    result = dict(target) if isinstance(target, dict) else {}
+    for key, value in patch.items():
+        if value is None:
+            result.pop(key, None)
+        elif isinstance(value, dict):
+            result[key] = rfc7396_merge_patch(result.get(key), value)
+        else:
+            result[key] = value
+    return result
+
+
+def parse_bridge_token_map(raw: str) -> dict[str, str]:
+    """Parse ``client_a:tok_a,client_b:tok_b`` from env into a dict."""
+    mapping: dict[str, str] = {}
+    for entry in (raw or "").split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        client_id, sep, token = item.partition(":")
+        client_id = client_id.strip()
+        token = token.strip()
+        if sep and client_id and token:
+            mapping[client_id] = token
+    return mapping

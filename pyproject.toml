@@ -1,0 +1,81 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "local-artifacts"
+version = "0.1.0"
+description = "Self-hosted interactive HTML artifact server with a zero-LLM push bridge for Antigravity, Hermes, and Codex."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "HoYin1600p", email = "hoyin1600p@gmail.com" }]
+requires-python = ">=3.11"
+keywords = ["artifacts", "mcp", "tailscale", "fastapi", "ai-agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "httpx>=0.27.0",
+    "pydantic>=2.10.0",
+    "tomli-w>=1.1.0",
+]
+
+[project.optional-dependencies]
+server = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "websockets>=14.0",
+    "aiosqlite>=0.20.0",
+]
+bridge = [
+    "websockets>=14.0",
+    "aiosqlite>=0.20.0",
+]
+mcp = [
+    "mcp>=1.6.0",
+]
+all = [
+    "local-artifacts[server,bridge,mcp]",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-xdist>=3.6.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+local-artifacts = "local_artifacts.mcp_client.cli:main"
+local-artifacts-server = "local_artifacts.server.main:main"
+local-artifacts-bridge = "local_artifacts.bridge.main:main"
+local-artifacts-mcp = "local_artifacts.mcp_client.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/local_artifacts"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/local_artifacts",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+    ".env.example",
+    "Dockerfile",
+    "docker-compose.yml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+markers = [
+    "integration: end-to-end tests spanning server, bridge, and fake harnesses",
+]
