@@ -395,6 +395,7 @@ def create_browser_api_router(
             state_schema_version=full.state_schema_version,
             theme=theme if theme in {"light", "dark"} else "dark",
             media_token=media_token,
+            media_token_expires_at=media_token_exp if config.auth_mode == AuthMode.BEARER_ONLY else None,
         )
         body: dict[str, Any] = {
             "artifact": _enrich_summary(full.artifact, deps.bridges),

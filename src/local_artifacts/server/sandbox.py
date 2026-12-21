@@ -62,6 +62,7 @@ class SrcdocOptions(TypedDict, total=False):
     theme: str
     vendor_dir: str | None
     media_token: str | None
+    media_token_expires_at: int | None
 
 FRAME_NONCE_PLACEHOLDER = "__LA_FRAME_NONCE__"
 HOST_NONCE_PLACEHOLDER = "__LA_HOST_NONCE__"
@@ -689,11 +690,13 @@ def _build_bootstrap_segments(
     initial_media: list[dict[str, Any]] | None = None,
     parent_origin: str,
     media_token: str | None = None,
+    media_token_expires_at: int | None = None,
 ) -> tuple[tuple[str, str, str], tuple[str, str]]:
     """Build JSON bootstrap ``<script>`` with structured slots for frame & host nonces."""
     payload = {
         "parentOrigin": parent_origin,
         "mediaToken": media_token or "",
+        "mediaTokenExpiresAt": int(media_token_expires_at) if media_token_expires_at else 0,
         "meta": meta,
         "state": initial_state,
         "media": initial_media if isinstance(initial_media, list) else [],
@@ -740,6 +743,7 @@ def _assemble_srcdoc_template(
     theme = options.get("theme", "dark")
     vendor_dir = options.get("vendor_dir")
     media_token: str | None = options.get("media_token") or None
+    media_token_expires_at = options.get("media_token_expires_at")
 
     manifest = load_vendor_manifest(vendor_dir)
 
@@ -756,6 +760,7 @@ def _assemble_srcdoc_template(
     csp_meta = f'<meta http-equiv="Content-Security-Policy" content="{html.escape(csp_content, quote=True)}">'
 
     theme_css = _safe_inline_style_text(_read_sdk_file("artifact-theme.css"))
+    activity_js = _safe_inline_script_text(_read_sdk_file("artifact-bridge-activity.js"))
     bridge_js = _safe_inline_script_text(_read_sdk_file("artifact-bridge.js"))
 
     meta_payload = {
@@ -776,6 +781,7 @@ def _assemble_srcdoc_template(
         initial_media=initial_media if isinstance(initial_media, list) else [],
         parent_origin=origin,
         media_token=media_token,
+        media_token_expires_at=media_token_expires_at,
     )
 
     # Inject declared vendor libraries that were not already referenced via /vendor/...
@@ -813,7 +819,7 @@ def _assemble_srcdoc_template(
 
     after_bootstrap = (
         f"{b2}"
-        f'<script data-la-sdk="1">{bridge_js}</script>'
+        f'<script data-la-sdk="1">{activity_js}\n{bridge_js}</script>'
         f"{''.join(vendor_script_tags)}"
         f"{''.join(parser.head_parts)}"
         f"{''.join(parser.deferred_head_scripts)}"

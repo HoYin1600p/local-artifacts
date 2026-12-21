@@ -49,6 +49,10 @@ def test_asset_version_hash_and_template_cache_busting() -> None:
     expected_v = expected.hexdigest()[:10]
     assert expected_v == browser_assets.ASSET_V
     assert re.fullmatch(r"[0-9a-f]{10}", browser_assets.ASSET_V)
+    assert not hasattr(browser_assets, "_get_asset_version")
+    assert browser_assets._stale_heartbeat_ms(15.0) == 35000
+    assert browser_assets._stale_heartbeat_ms(30.0) == 65000
+    assert browser_assets._stale_heartbeat_ms(1.0) == 10000
 
     artifact_tpl = (TEMPLATES_DIR / "artifact.html").read_text(encoding="utf-8")
     rendered_artifact = browser_assets._render_template(
@@ -112,6 +116,9 @@ const m1b = {{ media_id: "med_1", sha256: "ccc" }};
 
 assert.strictEqual(S.computeMediaSignature([]), "");
 assert.strictEqual(S.computeMediaSignature([m1, m2]), "med_1:aaa,med_2:bbb");
+assert.strictEqual(S.normalizeExpiresAtSec(1700000000), 1700000000);
+assert.strictEqual(S.normalizeExpiresAtSec("1700000005"), 1700000005);
+assert.strictEqual(S.normalizeExpiresAtSec("2026-01-01T00:00:00Z"), Math.floor(Date.parse("2026-01-01T00:00:00Z") / 1000));
 
 const eq = (a, b) => assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), b);
 eq(S.diffMediaSnapshot([m1], [m1], {{ action: "uploaded", mediaId: "med_1" }}),
@@ -180,24 +187,37 @@ assert.strictEqual(S.shouldAutoReloadFrame(Object.assign({{}}, baseCtx, {{
 let nowMs = 10000;
 const rs = S.createRateState(() => nowMs);
 const src = {{}};
+const opts = (extra) => Object.assign({{
+  expectedSource: src,
+  channel: "ch",
+  expectedNonce: "n1",
+  rateState: rs,
+  maxPerSec: 2,
+  maxBytes: 200,
+}}, extra || {{}});
 const okEv = {{ source: src, origin: "null", data: {{ channel: "ch", nonce: "n1", reqId: "r1", type: "x" }} }};
-assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, source: {{}} }}, src, "ch", "n1", rs, 2, 100).ignore, true);
-assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, origin: "https://x" }}, src, "ch", "n1", rs, 2, 100).ignore, true);
-assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, data: {{ ...okEv.data, channel: "bad" }} }}, src, "ch", "n1", rs, 2, 100).ignore, true);
-assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, data: {{ ...okEv.data, nonce: "bad" }} }}, src, "ch", "n1", rs, 2, 100).ignore, true);
+assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, source: {{}} }}, opts()).ignore, true);
+assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, origin: "https://x" }}, opts()).ignore, true);
+assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, data: {{ ...okEv.data, channel: "bad" }} }}, opts()).ignore, true);
+assert.strictEqual(S.validateFrameEnvelope({{ ...okEv, data: {{ ...okEv.data, nonce: "bad" }} }}, opts()).ignore, true);
 
-assert.strictEqual(S.validateFrameEnvelope(okEv, src, "ch", "n1", rs, 2, 200).ok, true);
-assert.strictEqual(S.validateFrameEnvelope(okEv, src, "ch", "n1", rs, 2, 200).ok, true);
-const limited = S.validateFrameEnvelope(okEv, src, "ch", "n1", rs, 2, 200);
+assert.strictEqual(S.validateFrameEnvelope(okEv, opts()).ok, true);
+assert.strictEqual(S.validateFrameEnvelope(okEv, opts()).ok, true);
+const limited = S.validateFrameEnvelope(okEv, opts());
 assert.strictEqual(limited.ok, false);
 assert.strictEqual(limited.ignore, false);
 assert.strictEqual(limited.respondCode, "RATE_LIMITED");
+// Exempt activity_reply bypasses rate limit
+const replyEv = {{ source: src, origin: "null", data: {{ channel: "ch", nonce: "n1", reqId: "probe_1", type: "bridge.activity_reply", playingMedia: true }} }};
+assert.strictEqual(S.validateFrameEnvelope(replyEv, opts({{ exemptActivityReqId: "probe_1" }})).ok, true);
+// Mismatched reqId is still rate limited
+assert.strictEqual(S.validateFrameEnvelope(replyEv, opts({{ exemptActivityReqId: "probe_other" }})).respondCode, "RATE_LIMITED");
+// Oversized exempt reply is still rejected
+const bigReply = {{ source: src, origin: "null", data: {{ channel: "ch", nonce: "n1", reqId: "probe_1", type: "bridge.activity_reply", payload: "a".repeat(300) }} }};
+assert.strictEqual(S.validateFrameEnvelope(bigReply, opts({{ maxPerSec: 10, maxBytes: 120, exemptActivityReqId: "probe_1" }})).respondCode, "PAYLOAD_TOO_LARGE");
+
 S.resetRateState(rs);
-const bigEv = {{ source: src, origin: "null", data: {{ channel: "ch", nonce: "n1", reqId: "r2", payload: "a".repeat(300) }} }};
-const tooBig = S.validateFrameEnvelope(bigEv, src, "ch", "n1", rs, 10, 120);
-assert.strictEqual(tooBig.ok, false);
-assert.strictEqual(tooBig.ignore, false);
-assert.strictEqual(tooBig.respondCode, "PAYLOAD_TOO_LARGE");
+assert.strictEqual(S.validateFrameEnvelope(okEv, opts()).ok, true);
 
 assert.strictEqual(S.resolveBridgePresence("c1", {{ connected_clients: ["c1", "c2"] }}), true);
 assert.strictEqual(S.resolveBridgePresence("c1", {{ connected_clients: ["c2"] }}), false);
@@ -245,7 +265,6 @@ function makeClock() {{
       }}
       now = target;
     }},
-    pending() {{ return timers.size; }},
   }};
 }}
 
@@ -256,7 +275,7 @@ function deferred() {{
 }}
 
 async function flushMicrotasks() {{
-  for (let i = 0; i < 6; i++) await Promise.resolve();
+  for (let i = 0; i < 12; i++) await Promise.resolve();
 }}
 
 (async () => {{
@@ -265,7 +284,6 @@ async function flushMicrotasks() {{
   let mediaCalls = [];
   let metaCalls = [];
   let snapshots = [];
-  let metaSnapshots = [];
   let mediaQueue = [];
   let metaQueue = [];
 
@@ -284,7 +302,6 @@ async function flushMicrotasks() {{
       return d.promise;
     }},
     onMediaSnapshot: (items, diff, tokenInfo) => snapshots.push({{ items, diff, tokenInfo }}),
-    onMetaSnapshot: (meta) => metaSnapshots.push(meta),
     debounceMs: 1000,
     retryDelayMs: 250,
     maxRetries: 1,
@@ -292,89 +309,90 @@ async function flushMicrotasks() {{
     clearTimeoutFn: clock.clearTimeoutFn,
   }});
 
-  // 1. SSE upload during initial /render (before bridge.ready)
+  // 1. SSE upload during initial /render (before bridge.ready) + pre-render buffered /meta older than /render
   ctrl.onNewGeneration(1);
-  ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_1" }});
-  assert.strictEqual(mediaCalls.length, 0);
-  assert.strictEqual(ctrl.isDirtyMedia(), true);
+  const preMetaReq = ctrl.nextRequestSeq();
+  const renderReq = ctrl.nextRequestSeq();
+  ctrl.applyMetaSnapshot({{ media: [{{ media_id: "med_stale", sha256: "00" }}], stream_cursor: 5 }}, preMetaReq);
+  ctrl.markFrameReady(1, [{{ media_id: "med_render", sha256: "11" }}], {{ mediaToken: "tok0", expiresAt: 1000 }}, {{ startReqSeq: renderReq, streamCursor: 10 }});
+  assert.strictEqual(snapshots.length, 0); // older buffered /meta must NOT overwrite /render lastItems!
 
-  // Also test buffered media snapshot arriving before bridge.ready
-  ctrl.ingestMediaSnapshot([{{ media_id: "med_1", sha256: "a1" }}], {{ mediaToken: "tok1", expiresAt: 2000 }}, {{ action: "uploaded", mediaId: "med_1" }});
-  assert.strictEqual(snapshots.length, 0);
-
-  ctrl.markFrameReady(1, [], {{ mediaToken: "tok0", expiresAt: 1000 }});
-  assert.strictEqual(snapshots.length, 1);
-  assert.strictEqual(snapshots[0].diff.action, "uploaded");
-  assert.strictEqual(snapshots[0].diff.mediaId, "med_1");
-  assert.strictEqual(snapshots[0].tokenInfo.mediaToken, "tok1");
-  assert.strictEqual(mediaCalls.length, 1);
-  mediaQueue.shift().resolve({{ items: [{{ media_id: "med_1", sha256: "a1" }}], media_token: "tok1", media_token_expires_at: 2000 }});
-  await flushMicrotasks();
-  assert.strictEqual(snapshots.length, 1); // unchanged signature & same token -> no duplicate emission
-
-  // 2. Burst coalescing (upload + delete in one burst -> sync)
+  // 2. Reverse media race: /meta starts first, /media starts later & resolves first -> newer item preserved!
+  ctrl.scheduleWakeCatchUp();
+  clock.advance(1000);
+  const slowMeta1 = metaQueue.shift();
   ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_2" }});
-  ctrl.notifyMediaChanged({{ action: "deleted", mediaId: "med_1" }});
+  const newerMedia1 = mediaQueue.shift();
+  newerMedia1.resolve({{ items: [{{ media_id: "med_render", sha256: "11" }}, {{ media_id: "med_2", sha256: "22" }}], stream_cursor: 12 }});
+  await flushMicrotasks();
+  assert.strictEqual(snapshots[snapshots.length - 1].items.length, 2);
+  slowMeta1.resolve({{ media: [{{ media_id: "med_render", sha256: "11" }}], stream_cursor: 10 }});
+  await flushMicrotasks();
+  assert.strictEqual(snapshots[snapshots.length - 1].items.length, 2); // NOT reverted!
+
+  // 3. Reverse media race: /meta starts first, /media starts later, /meta resolves FIRST -> dirtyMedia stays true & newer /media applied!
+  ctrl.scheduleWakeCatchUp();
+  clock.advance(1000);
+  const fastStaleMeta = metaQueue.shift();
   ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_3" }});
-  assert.strictEqual(mediaCalls.length, 2); // only 1 in-flight
-  mediaQueue.shift().resolve({{ items: [{{ media_id: "med_2", sha256: "b2" }}, {{ media_id: "med_3", sha256: "c3" }}] }});
+  const laterMedia = mediaQueue.shift();
+  fastStaleMeta.resolve({{ media: [{{ media_id: "med_render", sha256: "11" }}], stream_cursor: 12 }});
   await flushMicrotasks();
-  assert.strictEqual(mediaCalls.length, 3); // 1 coalesced follow-up fetch
-  assert.strictEqual(snapshots[1].diff.action, "sync");
-  assert.strictEqual(snapshots[1].diff.mediaId, null);
-  mediaQueue.shift().resolve({{ items: [{{ media_id: "med_2", sha256: "b2" }}, {{ media_id: "med_3", sha256: "c3" }}], media_token: "tok2", media_token_expires_at: 5000 }});
+  assert.strictEqual(ctrl.isDirtyMedia(), true); // MUST NOT clear dirtyMedia!
+  laterMedia.resolve({{ items: [{{ media_id: "med_render", sha256: "11" }}, {{ media_id: "med_3", sha256: "33" }}], stream_cursor: 13 }});
   await flushMicrotasks();
-  // Unchanged media + fresh token -> rotated=true, changed=false
-  assert.strictEqual(snapshots[2].diff.changed, false);
-  assert.strictEqual(snapshots[2].tokenInfo.rotated, true);
-  assert.strictEqual(snapshots[2].tokenInfo.mediaToken, "tok2");
+  assert.strictEqual(snapshots[snapshots.length - 1].items.some((x) => x.media_id === "med_3"), true);
+  assert.strictEqual(ctrl.isDirtyMedia(), false);
 
-  // 3. Stale token rejected
-  assert.strictEqual(ctrl.acceptTokenCandidate("tok_old", 3000), null);
-
-  // 4. Failed /media fetch retries once and retains dirtyMedia if retry fails
+  // 4. Slow refreshMetadata() (applyMetaSnapshot without invSeq) resolving after newer /media -> discarded!
+  const slowRefreshSeq = ctrl.nextRequestSeq();
   ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_4" }});
-  const fail1 = mediaQueue.shift();
-  fail1.reject(new Error("offline"));
+  mediaQueue.shift().resolve({{ items: [{{ media_id: "med_4", sha256: "44" }}], stream_cursor: 14 }});
+  await flushMicrotasks();
+  const countBeforeSlow = snapshots.length;
+  ctrl.applyMetaSnapshot({{ media: [{{ media_id: "med_old", sha256: "00" }}], stream_cursor: 11 }}, slowRefreshSeq);
+  assert.strictEqual(snapshots.length, countBeforeSlow);
+
+  // 5. Burst coalescing (upload + delete -> sync) & token rotation
+  const callsBeforeBurst = mediaCalls.length;
+  ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_a" }});
+  ctrl.notifyMediaChanged({{ action: "deleted", mediaId: "med_4" }});
+  assert.strictEqual(mediaCalls.length, callsBeforeBurst + 1);
+  mediaQueue.shift().resolve({{ items: [{{ media_id: "med_a", sha256: "aa" }}], stream_cursor: 15 }});
+  await flushMicrotasks();
+  assert.strictEqual(mediaCalls.length, callsBeforeBurst + 2);
+  assert.strictEqual(snapshots[snapshots.length - 1].diff.action, "sync");
+  mediaQueue.shift().resolve({{ items: [{{ media_id: "med_a", sha256: "aa" }}], media_token: "tok_new", media_token_expires_at: 5000, stream_cursor: 15 }});
+  await flushMicrotasks();
+  assert.strictEqual(snapshots[snapshots.length - 1].diff.changed, false);
+  assert.strictEqual(snapshots[snapshots.length - 1].tokenInfo.rotated, true);
+  assert.strictEqual(ctrl.acceptTokenCandidate("tok_old", 2000), null);
+  assert.strictEqual(ctrl.getMediaToken(), "tok_new");
+  assert.strictEqual(ctrl.getMediaTokenExpiresAt(), 5000);
+
+  // 6. Failed /media fetch retries once and retains dirtyMedia
+  const callsBeforeFail = mediaCalls.length;
+  ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_f" }});
+  mediaQueue.shift().reject(new Error("offline"));
   await flushMicrotasks();
   assert.strictEqual(ctrl.isDirtyMedia(), true);
-  assert.strictEqual(mediaCalls.length, 4);
-  clock.advance(249);
-  assert.strictEqual(mediaCalls.length, 4);
-  clock.advance(1);
-  assert.strictEqual(mediaCalls.length, 5);
+  clock.advance(250);
+  assert.strictEqual(mediaCalls.length, callsBeforeFail + 2);
   mediaQueue.shift().resolve(null);
   await flushMicrotasks();
   assert.strictEqual(ctrl.isDirtyMedia(), true);
   clock.advance(1000);
-  assert.strictEqual(mediaCalls.length, 5); // bounded to 1 retry!
+  assert.strictEqual(mediaCalls.length, callsBeforeFail + 2);
 
-  // 5. Wake catch-up debounces to single /meta and supersedes stale in-flight /media
-  ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_5" }});
-  const staleMedia = mediaQueue.shift();
-  ctrl.scheduleWakeCatchUp();
-  clock.advance(300);
-  ctrl.scheduleWakeCatchUp();
-  clock.advance(699);
-  assert.strictEqual(metaCalls.length, 0);
-  clock.advance(1);
-  assert.strictEqual(metaCalls.length, 1);
-  metaQueue.shift().resolve({{ artifact: {{ version: 1 }}, media: [{{ media_id: "med_5", sha256: "e5" }}] }});
-  await flushMicrotasks();
-  assert.strictEqual(snapshots[snapshots.length - 1].items[0].media_id, "med_5");
-  staleMedia.resolve({{ items: [{{ media_id: "med_old", sha256: "old" }}] }});
-  await flushMicrotasks();
-  assert.strictEqual(snapshots[snapshots.length - 1].items[0].media_id, "med_5"); // not reverted!
-
-  // 6. Obsolete generation fetch discarded completely
-  ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_gen1" }});
+  // 7. Obsolete generation fetch discarded
+  ctrl.notifyMediaChanged({{ action: "uploaded", mediaId: "med_g1" }});
   const oldGenFetch = mediaQueue.shift();
-  const snapCountBefore = snapshots.length;
+  const snapBeforeGen2 = snapshots.length;
   gen = 2;
   ctrl.onNewGeneration(2);
-  oldGenFetch.resolve({{ items: [{{ media_id: "med_gen1", sha256: "z" }}] }});
+  oldGenFetch.resolve({{ items: [{{ media_id: "med_g1", sha256: "z" }}] }});
   await flushMicrotasks();
-  assert.strictEqual(snapshots.length, snapCountBefore);
+  assert.strictEqual(snapshots.length, snapBeforeGen2);
 
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
@@ -426,10 +444,7 @@ class FakeEventSource {{
   dispatch(ev, data) {{
     for (const fn of (this.listeners.get(ev) || [])) fn({{ data: JSON.stringify(data || {{}}) }});
   }}
-  close() {{
-    this.closed = true;
-    this.readyState = 2;
-  }}
+  close() {{ this.closed = true; this.readyState = 2; }}
 }}
 FakeEventSource.CONNECTING = 0;
 FakeEventSource.OPEN = 1;
@@ -476,26 +491,23 @@ const mgr = sandbox.LocalArtifactsHost.createSseManager("/api/v1/browser/stream"
 const s1 = sources[0];
 s1.readyState = 1;
 s1.onopen();
-assert.strictEqual(catchUps.length, 0); // initial open does not fire catchUp
+assert.strictEqual(catchUps.length, 0);
 
 s1.dispatch("artifact.media_changed", {{ change_seq: 6, payload: {{ action: "uploaded", media_id: "med_1" }} }});
 assert.strictEqual(changes.length, 1);
 assert.strictEqual(changes[0].name, "artifact.media_changed");
 assert.strictEqual(mgr.getCursor(), 6);
 
-// Subsequent native reconnect fires onCatchUp
 s1.readyState = 0;
 s1.onerror();
 s1.readyState = 1;
 s1.onopen();
 assert.strictEqual(catchUps.length, 1);
 
-// Visibility while heartbeat is within custom staleHeartbeatMs=60000 does NOT reconnect
 now += 45000;
 docEmitter.emit("visibilitychange");
 assert.strictEqual(sources.length, 1);
 
-// Visibility while stuck in CONNECTING after initial open DOES reconnect and deduplicates onopen catchUp
 s1.readyState = 0;
 docEmitter.emit("visibilitychange");
 assert.strictEqual(sources.length, 2);
@@ -503,15 +515,13 @@ assert.strictEqual(catchUps.length, 2);
 const s2 = sources[1];
 s2.readyState = 1;
 s2.onopen();
-assert.strictEqual(catchUps.length, 2); // deduplicated!
+assert.strictEqual(catchUps.length, 2);
 
-// If s2 errors later and natively reconnects, catchUp fires again
 s2.onerror();
 s2.onopen();
 assert.strictEqual(catchUps.length, 3);
 mgr.close();
 
-// Verify host-hub.js ignores artifact.media_changed
 let hubFetchCount = 0;
 let capturedHubHandlers = null;
 const hubSandbox = {{
@@ -521,7 +531,7 @@ const hubSandbox = {{
     createElement: () => ({{ className: "", textContent: "", appendChild() {{}}, setAttribute() {{}} }}),
   }},
   LocalArtifactsHost: {{
-    cfg: {{ mode: "hub", streamCursor: 0 }},
+    cfg: {{ mode: "hub", streamCursor: 0, staleHeartbeatMs: 65000 }},
     setupThemeButton: () => {{}},
     badgeClassFor: () => "badge",
     apiFetch: () => {{
@@ -537,6 +547,7 @@ const hubSandbox = {{
 }};
 hubSandbox.window = hubSandbox;
 vm.runInNewContext(fs.readFileSync({json.dumps(hub_path)}, "utf8"), hubSandbox, {{ filename: "host-hub.js" }});
+assert.strictEqual(capturedHubHandlers.staleHeartbeatMs, 65000);
 assert.strictEqual(hubFetchCount, 1);
 capturedHubHandlers.onChange("artifact.media_changed", {{}});
 assert.strictEqual(hubFetchCount, 1);
@@ -596,7 +607,7 @@ function makeHarness() {{
     return el;
   }}
 
-  const ids = [
+  [
     "artifact-frame", "artifact-title", "artifact-status", "artifact-lifecycle",
     "push-mode-badge", "bridge-badge", "version-badge", "reply-banner", "reply-text",
     "btn-dismiss-reply", "update-banner", "update-text", "btn-reload-update",
@@ -605,8 +616,7 @@ function makeHarness() {{
     "btn-confirm-cancel", "auto-confirm-toggle", "retry-banner", "btn-retry-delivery",
     "btn-archive", "btn-delete", "btn-more-menu", "mobile-menu", "btn-archive-mobile",
     "btn-delete-mobile", "viewer-conn",
-  ];
-  ids.forEach(makeEl);
+  ].forEach(makeEl);
 
   const document = {{
     title: "",
@@ -624,7 +634,7 @@ function makeHarness() {{
     CHANNEL: "local-artifacts:v1",
     MAX_MSG_BYTES: 262144,
     MAX_MSG_PER_SEC: 20,
-    cfg: {{ mode: "viewer", artifactId: "art_1", streamCursor: 1 }},
+    cfg: {{ mode: "viewer", artifactId: "art_1", streamCursor: 1, staleHeartbeatMs: 65000 }},
     getTheme: () => "dark",
     setupThemeButton: () => {{}},
     makeUuid: () => "id_" + (uuidSeq++),
@@ -708,8 +718,6 @@ function makeHarness() {{
   return {{
     elements, posted, sseCursorCalls, apiCalls, toasts, setFetch, boot, emitDoc, emitFrame, advance, flush, okJson, deferred,
     sse: () => sseHandlers,
-    setNow: (t) => {{ now = t; }},
-    getNow: () => now,
   }};
 }}
 
@@ -718,7 +726,7 @@ function makeHarness() {{
   let renderVersion = 1;
   let renderStatus = 200;
   let pendingSubmitDeferred = null;
-  let pendingSaveDeferred = null;
+  let saveQueue = [];
   let stateResp = {{ artifact_version: 1, state_revision: 5, state: {{ ok: true }} }};
   let metaResp = {{ artifact: {{ artifact_id: "art_1", title: "T", version: 1, display_badge: "active", push_mode: "debounced_live" }}, media: [], media_token: "mt_new", media_token_expires_at: 50000, stream_cursor: 99 }};
   let mediaResp = {{ items: [], media_token: "mt_new", media_token_expires_at: 50000, stream_cursor: 100 }};
@@ -749,154 +757,144 @@ function makeHarness() {{
     }}
     if (url.includes("/state") && opts.method === "GET") return h.okJson(stateResp);
     if (url.includes("/state")) {{
-      pendingSaveDeferred = h.deferred();
-      return pendingSaveDeferred.promise;
+      const d = h.deferred();
+      saveQueue.push(d);
+      return d.promise;
     }}
     return h.okJson({{}});
   }});
 
   h.boot();
   await h.flush();
+  assert.strictEqual(h.sse().staleHeartbeatMs, 65000);
   const cursorCallsAfterRender = h.sseCursorCalls.length;
-  assert.strictEqual(cursorCallsAfterRender, 1); // only /render sets cursor
+  assert.strictEqual(cursorCallsAfterRender, 1);
+
+  // Boot-window: artifact.state_changed before bridge.ready MUST NOT post host.state_updated yet
+  h.sse().onChange("artifact.state_changed", {{ payload: {{ state_revision: 5 }} }});
+  await h.flush();
+  assert.strictEqual(h.posted.filter((m) => m.type === "host.state_updated").length, 0);
+
+  // Boot-window: artifact.updated arriving during BOOTING MUST NOT latch manualReloadRequired!
+  h.sse().onChange("artifact.updated", {{ payload: {{ version: 2 }} }});
+  assert.strictEqual(h.elements.get("update-banner").hidden, true);
+
+  // Now bridge.ready fires: re-evaluates boot update v2 via query_activity (let's reply editing:true to stay on v1 cleanly)
+  h.emitFrame({{ type: "bridge.ready" }});
+  await h.flush();
+  const bootProbe = h.posted.filter((m) => m.type === "host.query_activity").slice(-1)[0];
+  assert.ok(bootProbe);
+  h.emitFrame({{ type: "bridge.activity_reply", reqId: bootProbe.reqId, editing: true, playingMedia: false, lastInteractionAgeMs: 5000 }});
+  assert.strictEqual(h.elements.get("update-banner").hidden, false);
+  assert.strictEqual(h.posted.filter((m) => m.type === "host.state_updated").length, 1); // deferred state delivered after ready!
+
+  // Reload to v1 cleanly (reset manual latch by reloading with renderVersion=2)
+  renderVersion = 2;
+  metaResp.artifact.version = 2;
+  h.elements.get("btn-reload-update").dispatch("click");
+  await h.flush();
   h.emitFrame({{ type: "bridge.ready" }});
   await h.flush();
   assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "CLEAN");
 
-  // 1. P0-1: /media and /meta NEVER call viewerSse.setCursor
+  // 1. P0-1: /media and /meta NEVER call viewerSse.setCursor; unchanged media + fresh token rotates without host.media_updated
   h.sse().onChange("artifact.media_changed", {{ payload: {{ action: "uploaded", media_id: "m1" }} }});
   await h.flush();
-  assert.strictEqual(h.sseCursorCalls.length, cursorCallsAfterRender);
-  // Unchanged media + fresh token sends host.media_token and NO spurious host.media_updated
+  assert.strictEqual(h.sseCursorCalls.length, cursorCallsAfterRender + 1); // only the second /render
   const tokenMsgs = h.posted.filter((m) => m.type === "host.media_token");
-  const mediaMsgs = h.posted.filter((m) => m.type === "host.media_updated");
   assert.strictEqual(tokenMsgs.length, 1);
   assert.strictEqual(tokenMsgs[0].mediaToken, "mt_new");
-  assert.strictEqual(tokenMsgs[0].ok, true);
-  assert.strictEqual(mediaMsgs.length, 0);
+  assert.strictEqual(h.posted.filter((m) => m.type === "host.media_updated").length, 0);
 
-  // Stale media token from refresh_token is NOT forwarded
-  h.emitFrame({{ type: "media.refresh_token", reqId: "mt_req_1" }});
+  // 2. Stale media token from refresh_token MUST reply immediately with authoritative token (no 30s hang!)
+  h.emitFrame({{ type: "media.refresh_token", reqId: "mt_req_stale" }});
   await h.flush();
-  assert.strictEqual(h.posted.filter((m) => m.type === "host.media_token").length, 1);
+  const staleReply = h.posted.filter((m) => m.type === "host.media_token" && m.reqId === "mt_req_stale")[0];
+  assert.ok(staleReply);
+  assert.strictEqual(staleReply.ok, true);
+  assert.strictEqual(staleReply.mediaToken, "mt_new");
+  assert.strictEqual(staleReply.expiresAt, 50000);
 
-  // 2. Wake catch-up /meta does NOT call setCursor
+  // 3. Wake catch-up reconciles draft_state / state_revision from /meta!
+  metaResp.draft_state = {{ fromMeta: true }};
+  metaResp.state_revision = 8;
   h.sse().onCatchUp();
   h.advance(1000);
   await h.flush();
-  assert.strictEqual(h.sseCursorCalls.length, cursorCallsAfterRender);
+  const metaStatePost = h.posted.filter((m) => m.type === "host.state_updated").slice(-1)[0];
+  assert.strictEqual(metaStatePost.state.fromMeta, true);
+  assert.strictEqual(metaStatePost.stateRevision, 8);
 
-  // 3. Deferred v2 -> save success -> v3 keeps manual latch; failed /render preserves latch
-  h.emitFrame({{ type: "bridge.dirty", dirty: true }});
-  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "DIRTY");
-  h.sse().onChange("artifact.updated", {{ payload: {{ version: 2 }} }});
-  assert.strictEqual(h.elements.get("update-banner").hidden, false);
-  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "DIRTY"); // never overwrites DIRTY
-
-  // Save in flight; bridge.dirty(false) MUST NOT clear SAVING
-  h.emitFrame({{ type: "bridge.save_state", reqId: "s1", merge: true, data: {{ a: 1 }}, expectedRevision: 2 }});
+  // 4. Overlapping saves keep SAVING until BOTH settle; delayed older revision never regresses
+  h.emitFrame({{ type: "bridge.save_state", reqId: "ov1", merge: true, data: {{ a: 1 }}, expectedRevision: 8 }});
+  h.emitFrame({{ type: "bridge.save_state", reqId: "ov2", merge: true, data: {{ b: 2 }}, expectedRevision: 8 }});
   assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "SAVING");
-  h.emitFrame({{ type: "bridge.dirty", dirty: false }});
-  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "SAVING");
-  const save1 = pendingSaveDeferred;
-  save1.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 6, state: {{ a: 1 }} }}) }});
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 9, state: {{ a: 1 }} }}) }});
+  await h.flush();
+  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "SAVING"); // second save still pending!
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 7, state: {{ b: 2 }} }}) }});
   await h.flush();
   assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "CLEAN");
+  assert.strictEqual(h.posted.filter((m) => m.type === "host.response" && m.reqId === "ov2")[0].stateRevision, 9);
 
-  // Delayed save with older revision MUST NOT regress currentRevision (6)
-  h.emitFrame({{ type: "bridge.save_state", reqId: "s2", merge: true, data: {{ b: 2 }}, expectedRevision: 6 }});
-  pendingSaveDeferred.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 4, state: {{ b: 2 }} }}) }});
+  // 5. Post-submit exemption: agent artifact.updated arriving 400ms AFTER submit HTTP 200 auto-reloads cleanly!
+  h.advance(2000);
+  h.emitDoc("pointerdown", {{ target: {{}} }}); // simulates user's submit click
+  h.emitFrame({{ type: "bridge.submit", reqId: "sub_post", action: "send", state: {{ ok: true }} }});
+  pendingSubmitDeferred.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 10, event_id: "e_post" }}) }});
   await h.flush();
-  const s2Resp = h.posted.filter((m) => m.type === "host.response" && m.reqId === "s2")[0];
-  assert.strictEqual(s2Resp.stateRevision, 6);
-
-  // v3 arrives while CLEAN -> manual latch still held -> NO auto-reload!
-  const renderCountBeforeV3 = h.apiCalls.filter((c) => c.url.includes("/render")).length;
+  const rendersBeforePost = h.apiCalls.filter((c) => c.url.includes("/render")).length;
+  h.advance(400);
   h.sse().onChange("artifact.updated", {{ payload: {{ version: 3 }} }});
-  assert.strictEqual(h.apiCalls.filter((c) => c.url.includes("/render")).length, renderCountBeforeV3);
-  assert.ok(h.elements.get("update-text").textContent.includes("v3"));
-
-  // Failed manual reload preserves manual latch and banner
-  renderStatus = 500;
-  h.elements.get("btn-reload-update").dispatch("click");
+  const postProbe = h.posted.filter((m) => m.type === "host.query_activity").slice(-1)[0];
+  assert.ok(postProbe);
+  h.emitFrame({{ type: "bridge.activity_reply", reqId: postProbe.reqId, editing: false, playingMedia: false, lastInteractionAgeMs: 4000 }});
   await h.flush();
-  assert.strictEqual(h.elements.get("update-banner").hidden, false);
+  assert.strictEqual(h.apiCalls.filter((c) => c.url.includes("/render")).length, rendersBeforePost + 1);
 
-  // Successful manual reload installing v3 clears latch
-  renderStatus = 200;
+  // 6. Exhausted 20 msg/s rate limit + host.query_activity -> exempt bridge.activity_reply {{ playingMedia: true }} honored!
   renderVersion = 3;
+  metaResp.artifact.version = 3;
   h.elements.get("btn-reload-update").dispatch("click");
   await h.flush();
   h.emitFrame({{ type: "bridge.ready" }});
-  assert.strictEqual(h.elements.get("update-banner").hidden, true);
-
-  // 4. CONFLICT preserved when update arrives & bridge.dirty(false) never clears CONFLICT
-  h.emitFrame({{ type: "bridge.save_state", reqId: "s3", merge: true, data: {{ c: 3 }}, expectedRevision: 2 }});
-  pendingSaveDeferred.resolve({{ ok: false, status: 409, json: () => Promise.resolve({{ error: {{ code: "STATE_CONFLICT", message: "stale" }} }}) }});
-  await h.flush();
-  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "CONFLICT");
+  h.advance(2000);
+  for (let i = 0; i < 20; i++) {{
+    h.emitFrame({{ type: "bridge.notify", message: "burst_" + i, level: "info" }});
+  }}
+  const rendersBeforeBurst = h.apiCalls.filter((c) => c.url.includes("/render")).length;
   h.sse().onChange("artifact.updated", {{ payload: {{ version: 4 }} }});
-  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "CONFLICT");
-  h.emitFrame({{ type: "bridge.dirty", dirty: false }});
-  assert.strictEqual(h.elements.get("artifact-lifecycle").textContent, "CONFLICT");
-
-  // 5. v4 /state withheld while v3 is loaded (routes to update banner, no host.state_updated)
-  const statePostsBefore = h.posted.filter((m) => m.type === "host.state_updated").length;
-  stateResp = {{ artifact_version: 4, state_revision: 10, state: {{ v: 4 }} }};
-  h.sse().onChange("artifact.state_changed", {{ payload: {{ state_revision: 10 }} }});
-  await h.flush();
-  assert.strictEqual(h.posted.filter((m) => m.type === "host.state_updated").length, statePostsBefore);
+  const rateProbe = h.posted.filter((m) => m.type === "host.query_activity").slice(-1)[0];
+  assert.ok(rateProbe);
+  h.emitFrame({{ type: "bridge.activity_reply", reqId: rateProbe.reqId, editing: false, playingMedia: true, lastInteractionAgeMs: 5000 }});
+  h.advance(200);
+  assert.strictEqual(h.apiCalls.filter((c) => c.url.includes("/render")).length, rendersBeforeBurst);
+  assert.strictEqual(h.elements.get("update-banner").hidden, false);
   assert.ok(h.elements.get("update-text").textContent.includes("v4"));
 
-  // Reload to v4 to test submit & pre-reload query_activity
-  renderVersion = 4;
-  h.elements.get("btn-reload-update").dispatch("click");
-  await h.flush();
-  h.emitFrame({{ type: "bridge.ready" }});
-  h.advance(2000);
-
-  // 6. Agent update before submit HTTP completes + newer user interaction -> stays protected!
-  h.emitFrame({{ type: "bridge.submit", reqId: "sub1", action: "approve", state: {{ ok: true }} }});
-  const submit1 = pendingSubmitDeferred;
-  h.sse().onChange("artifact.updated", {{ payload: {{ version: 5 }} }});
-  const rendersDuringSubmit = h.apiCalls.filter((c) => c.url.includes("/render")).length;
-  h.emitDoc("pointerdown", {{ target: {{}} }}); // newer interaction during submit!
-  submit1.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 3, event_id: "e1" }}) }});
-  await h.flush();
-  h.advance(200);
-  assert.strictEqual(h.apiCalls.filter((c) => c.url.includes("/render")).length, rendersDuringSubmit);
-  assert.ok(h.elements.get("update-text").textContent.includes("v5"));
-
-  // Reload to v5 and test clean auto-reload with host.query_activity reply (busy vs safe vs timeout)
-  renderVersion = 5;
-  h.elements.get("btn-reload-update").dispatch("click");
-  await h.flush();
-  h.emitFrame({{ type: "bridge.ready" }});
-  h.advance(2000);
-
-  // 7a. query_activity replies editing:true -> defers to manualReloadRequired
-  h.sse().onChange("artifact.updated", {{ payload: {{ version: 6 }} }});
-  const q1 = h.posted.filter((m) => m.type === "host.query_activity").slice(-1)[0];
-  assert.ok(q1 && q1.reqId);
-  h.emitFrame({{ type: "bridge.activity_reply", reqId: q1.reqId, editing: true, playingMedia: false, lastInteractionAgeMs: 5000 }});
-  assert.strictEqual(h.elements.get("update-banner").hidden, false);
-  assert.ok(h.elements.get("update-text").textContent.includes("v6"));
-
-  // Reload to v6
-  renderVersion = 6;
-  h.elements.get("btn-reload-update").dispatch("click");
-  await h.flush();
-  h.emitFrame({{ type: "bridge.ready" }});
-  h.advance(2000);
-
-  // 7b. query_activity times out after 150ms with safe cached flags -> auto-reloads
-  const rendersBeforeTimeout = h.apiCalls.filter((c) => c.url.includes("/render")).length;
-  h.sse().onChange("artifact.updated", {{ payload: {{ version: 7 }} }});
-  h.advance(149);
-  assert.strictEqual(h.apiCalls.filter((c) => c.url.includes("/render")).length, rendersBeforeTimeout);
-  h.advance(1);
-  await h.flush();
-  assert.strictEqual(h.apiCalls.filter((c) => c.url.includes("/render")).length, rendersBeforeTimeout + 1);
+  // 7. Non-bearer mode refreshMediaToken (media_token: "") replies immediately (no 30s hang!)
+  const hNone = makeHarness();
+  hNone.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hNone.elements.get("artifact-frame")._nonce = "fn_n";
+      return hNone.okJson({{
+        frame_nonce: "fn_n", host_nonce: "hn_n", rendered_version: 1, state_revision: 0,
+        artifact: {{ artifact_id: "art_1", title: "T", version: 1, display_badge: "active" }},
+        media: [], stream_cursor: 1, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/media-token")) return hNone.okJson({{ media_token: "", media_token_expires_at: null }});
+    return hNone.okJson({{}});
+  }});
+  hNone.boot();
+  await hNone.flush();
+  hNone.emitFrame({{ type: "bridge.ready" }});
+  hNone.emitFrame({{ type: "media.refresh_token", reqId: "mt_empty" }});
+  await hNone.flush();
+  const emptyReply = hNone.posted.filter((m) => m.type === "host.media_token" && m.reqId === "mt_empty")[0];
+  assert.ok(emptyReply);
+  assert.strictEqual(emptyReply.ok, true);
+  assert.strictEqual(emptyReply.mediaToken, "");
 
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});

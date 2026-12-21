@@ -178,19 +178,14 @@ class MediaRepoMixin:
         tot_bytes = int(tot_row["bytes"]) if tot_row is not None else 0
         return art_bytes, art_count, tot_bytes
 
-    async def _verify_media_owner_and_quotas_in_tx(
+    async def _resolve_media_owner_in_tx(
         self,
         conn: aiosqlite.Connection,
-        *,
         artifact_id: str,
-        size_bytes: int,
         scoped_client_id: str | None,
         now_ms: int,
-        max_artifact_bytes: int,
-        max_artifact_count: int,
-        max_total_bytes: int,
     ) -> bool:
-        """Verify ownership and quotas inside a write transaction; return True if published."""
+        """Verify ownership inside a write transaction; return True if published."""
         cur_a = await conn.execute(
             "SELECT origin_client_id FROM artifacts WHERE artifact_id = ?",
             (artifact_id,),
@@ -222,7 +217,17 @@ class MediaRepoMixin:
                 ErrorCode.FORBIDDEN_USER,
                 "Client-scoped agent token is not permitted to upload media to another client's artifact.",
             )
+        return is_published
 
+    async def _check_media_quotas_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        artifact_id: str,
+        size_bytes: int,
+        limits: tuple[int, int, int],
+    ) -> None:
+        """Enforce ``(max_artifact_bytes, max_artifact_count, max_total_bytes)`` inside a tx."""
+        max_artifact_bytes, max_artifact_count, max_total_bytes = limits
         cur_q_art = await conn.execute(
             """
             SELECT COALESCE(SUM(size_bytes), 0) AS bytes, COUNT(*) AS cnt
@@ -256,7 +261,6 @@ class MediaRepoMixin:
                 ErrorCode.MEDIA_QUOTA_EXCEEDED,
                 f"Global media byte quota exceeded ({tot_bytes + size_bytes} > {max_total_bytes}).",
             )
-        return is_published
 
     async def _record_media_change_in_tx(
         self,
@@ -318,15 +322,17 @@ class MediaRepoMixin:
                             begun = False
                             replay_record = ArtifactMediaRecord(**cached)
                         else:
-                            is_published = await self._verify_media_owner_and_quotas_in_tx(
+                            is_published = await self._resolve_media_owner_in_tx(
                                 conn,
-                                artifact_id=staged.artifact_id,
-                                size_bytes=staged.size_bytes,
-                                scoped_client_id=scoped_client_id,
-                                now_ms=now_ms,
-                                max_artifact_bytes=max_artifact_bytes,
-                                max_artifact_count=max_artifact_count,
-                                max_total_bytes=max_total_bytes,
+                                staged.artifact_id,
+                                scoped_client_id,
+                                now_ms,
+                            )
+                            await self._check_media_quotas_in_tx(
+                                conn,
+                                staged.artifact_id,
+                                staged.size_bytes,
+                                (max_artifact_bytes, max_artifact_count, max_total_bytes),
                             )
 
                             # Rename already-flushed/fsynced/closed .tmp file to final path (cancel-safe).

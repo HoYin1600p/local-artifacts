@@ -215,6 +215,7 @@
 
   var sse = host.createSseManager("/api/v1/browser/stream", {
     initialCursor: Number(host.cfg.streamCursor || 0),
+    staleHeartbeatMs: Number(host.cfg.staleHeartbeatMs || 0) || undefined,
     onOpen: function () {
       if (connBadge) {
         connBadge.className = "badge badge-ok";

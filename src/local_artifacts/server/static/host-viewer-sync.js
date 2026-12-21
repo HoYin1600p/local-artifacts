@@ -8,6 +8,7 @@
   var DEFAULT_MAX_RETRIES = 1;
   var DEFAULT_MAX_MSG_PER_SEC = 20;
   var DEFAULT_MAX_MSG_BYTES = 262144;
+  var NUMERIC_EXP_RE = /^\d+(?:\.\d+)?$/;
 
   function computeMediaSignature(items) {
     if (!Array.isArray(items) || items.length === 0) {
@@ -196,54 +197,43 @@
     }
   }
 
-  function validateFrameEnvelope(
-    event,
-    expectedSource,
-    channel,
-    expectedNonce,
-    rateState,
-    maxPerSec,
-    maxBytes
-  ) {
+  function checkRateLimit(state, maxPerSec) {
+    var bucket = state && typeof state === "object" ? state : { timestamps: [] };
+    if (!Array.isArray(bucket.timestamps)) {
+      bucket.timestamps = [];
+    }
+    var now = typeof bucket.clock === "function" ? bucket.clock() : Date.now();
+    var recent = [];
+    for (var i = 0; i < bucket.timestamps.length; i += 1) {
+      if (now - bucket.timestamps[i] < 1000) {
+        recent.push(bucket.timestamps[i]);
+      }
+    }
+    bucket.timestamps = recent;
+    if (bucket.timestamps.length >= maxPerSec) {
+      return false;
+    }
+    bucket.timestamps.push(now);
+    return true;
+  }
+
+  function validateFrameEnvelope(event, opts) {
+    var cfg = opts && typeof opts === "object" ? opts : {};
     var silentIgnore = { ok: false, ignore: true, data: null, respondCode: null, respondError: null };
-    if (!event || !expectedSource || event.source !== expectedSource) {
+    if (!event || !cfg.expectedSource || event.source !== cfg.expectedSource) {
       return silentIgnore;
     }
     if (event.origin !== "null") {
       return silentIgnore;
     }
     var data = event.data;
-    if (!data || typeof data !== "object" || data.channel !== channel) {
+    if (!data || typeof data !== "object" || data.channel !== cfg.channel) {
       return silentIgnore;
     }
-    if (!expectedNonce || data.nonce !== expectedNonce) {
+    if (!cfg.expectedNonce || data.nonce !== cfg.expectedNonce) {
       return silentIgnore;
     }
-    var limitRate = typeof maxPerSec === "number" ? maxPerSec : DEFAULT_MAX_MSG_PER_SEC;
-    var limitBytes = typeof maxBytes === "number" ? maxBytes : DEFAULT_MAX_MSG_BYTES;
-    var state = rateState && typeof rateState === "object" ? rateState : { timestamps: [] };
-    if (!Array.isArray(state.timestamps)) {
-      state.timestamps = [];
-    }
-    var now = typeof state.clock === "function" ? state.clock() : Date.now();
-    var recent = [];
-    for (var i = 0; i < state.timestamps.length; i += 1) {
-      if (now - state.timestamps[i] < 1000) {
-        recent.push(state.timestamps[i]);
-      }
-    }
-    state.timestamps = recent;
-    if (state.timestamps.length >= limitRate) {
-      return {
-        ok: false,
-        ignore: false,
-        data: data,
-        respondCode: "RATE_LIMITED",
-        respondError: "Too many postMessage calls per second",
-      };
-    }
-    state.timestamps.push(now);
-
+    var limitBytes = typeof cfg.maxBytes === "number" ? cfg.maxBytes : DEFAULT_MAX_MSG_BYTES;
     var encodedSize = 0;
     try {
       encodedSize = utf8ByteLength(JSON.stringify(data));
@@ -257,6 +247,21 @@
         data: data,
         respondCode: "PAYLOAD_TOO_LARGE",
         respondError: "Message exceeds 256 KiB limit",
+      };
+    }
+    var isExemptReply = Boolean(
+      cfg.exemptActivityReqId &&
+        data.type === "bridge.activity_reply" &&
+        data.reqId === cfg.exemptActivityReqId
+    );
+    var limitRate = typeof cfg.maxPerSec === "number" ? cfg.maxPerSec : DEFAULT_MAX_MSG_PER_SEC;
+    if (!isExemptReply && !checkRateLimit(cfg.rateState, limitRate)) {
+      return {
+        ok: false,
+        ignore: false,
+        data: data,
+        respondCode: "RATE_LIMITED",
+        respondError: "Too many postMessage calls per second",
       };
     }
     return { ok: true, ignore: false, data: data, respondCode: null, respondError: null };
@@ -281,14 +286,17 @@
     return null;
   }
 
-  function normalizeExpiresAtMs(raw) {
+  function normalizeExpiresAtSec(raw) {
     if (typeof raw === "number" && isFinite(raw) && raw > 0) {
       return raw;
     }
     if (typeof raw === "string" && raw) {
+      if (NUMERIC_EXP_RE.test(raw)) {
+        return Number(raw);
+      }
       var parsed = Date.parse(raw);
       if (isFinite(parsed) && parsed > 0) {
-        return parsed;
+        return Math.floor(parsed / 1000);
       }
     }
     return 0;
@@ -312,7 +320,10 @@
     var lastItems = [];
     var lastMediaToken = "";
     var mediaTokenExpiresAt = 0;
-    var mediaAppliedSeq = 0;
+    var requestSeq = 0;
+    var mediaInvalidationSeq = 0;
+    var lastAppliedMediaReqSeq = 0;
+    var lastAppliedStreamCursor = 0;
     var dirtyMedia = false;
     var pendingTrigger = null;
     var pendingSnapshot = null;
@@ -323,6 +334,11 @@
     var wakeTimer = null;
     var wakeInFlight = false;
     var wakeQueued = false;
+
+    function nextRequestSeq() {
+      requestSeq += 1;
+      return requestSeq;
+    }
 
     function cancelRetryTimer() {
       if (retryTimer !== null) {
@@ -342,7 +358,7 @@
       if (!token || typeof token !== "string") {
         return null;
       }
-      var nextExpires = normalizeExpiresAtMs(rawExpiresAt);
+      var nextExpires = normalizeExpiresAtSec(rawExpiresAt);
       if (nextExpires > 0 && mediaTokenExpiresAt > 0 && nextExpires < mediaTokenExpiresAt) {
         return null;
       }
@@ -354,13 +370,13 @@
       return {
         mediaToken: token,
         expiresAt: nextExpires > 0 ? nextExpires : (rawExpiresAt || null),
-        expiresAtMs: nextExpires,
+        expiresAtSec: nextExpires,
         rotated: rotated,
       };
     }
 
     function canAcceptToken(rawExpiresAt) {
-      var nextExpires = normalizeExpiresAtMs(rawExpiresAt);
+      var nextExpires = normalizeExpiresAtSec(rawExpiresAt);
       if (nextExpires > 0 && mediaTokenExpiresAt > 0 && nextExpires < mediaTokenExpiresAt) {
         return false;
       }
@@ -374,35 +390,115 @@
       if (!existingToken || !existingToken.mediaToken) {
         return nextToken;
       }
-      var prevExp = normalizeExpiresAtMs(existingToken.expiresAt);
-      var nextExp = normalizeExpiresAtMs(nextToken.expiresAt);
+      var prevExp = normalizeExpiresAtSec(existingToken.expiresAt);
+      var nextExp = normalizeExpiresAtSec(nextToken.expiresAt);
       if (nextExp > 0 && prevExp > 0 && nextExp < prevExp) {
         return existingToken;
       }
       return nextToken;
     }
 
-    function ingestMediaSnapshot(nextItems, tokenInfo, trigger) {
+    function isSnapshotStale(meta) {
+      if (!meta || typeof meta !== "object") {
+        return false;
+      }
+      var cursor = typeof meta.streamCursor === "number" ? meta.streamCursor : 0;
+      if (cursor > 0 && lastAppliedStreamCursor > 0 && cursor < lastAppliedStreamCursor) {
+        return true;
+      }
+      var req = typeof meta.reqSeq === "number" ? meta.reqSeq : 0;
+      if (req > 0 && lastAppliedMediaReqSeq > 0 && req < lastAppliedMediaReqSeq) {
+        return true;
+      }
+      return false;
+    }
+
+    function ingestMediaSnapshot(nextItems, tokenInfo, trigger, meta) {
       var items = Array.isArray(nextItems) ? nextItems : [];
+      var info = meta && typeof meta === "object" ? meta : {};
+      var req = typeof info.reqSeq === "number" ? info.reqSeq : 0;
+      var cursor = typeof info.streamCursor === "number" ? info.streamCursor : 0;
+      var acceptedToken = tokenInfo && tokenInfo.mediaToken
+        ? acceptTokenCandidate(tokenInfo.mediaToken, tokenInfo.expiresAt)
+        : null;
+
       if (!ready) {
         var bufferedToken = pendingSnapshot ? pendingSnapshot.tokenInfo : null;
         var bufferedTrigger = pendingSnapshot ? pendingSnapshot.trigger : null;
+        var prevReq = pendingSnapshot ? pendingSnapshot.reqSeq : 0;
+        var prevCursor = pendingSnapshot ? pendingSnapshot.streamCursor : 0;
+        var olderThanBuffered =
+          (cursor > 0 && prevCursor > 0 && cursor < prevCursor) ||
+          (req > 0 && prevReq > 0 && req < prevReq);
+        if (olderThanBuffered) {
+          if (pendingSnapshot && acceptedToken) {
+            pendingSnapshot.tokenInfo = mergePendingToken(bufferedToken, tokenInfo);
+          }
+          return false;
+        }
         pendingSnapshot = {
           items: items,
           tokenInfo: mergePendingToken(bufferedToken, tokenInfo),
           trigger: coalesceTrigger(bufferedTrigger, trigger),
+          reqSeq: req,
+          streamCursor: cursor,
         };
-        return;
+        return true;
       }
-      var acceptedToken = tokenInfo && tokenInfo.mediaToken
-        ? acceptTokenCandidate(tokenInfo.mediaToken, tokenInfo.expiresAt)
-        : null;
+
+      if (isSnapshotStale(info)) {
+        if (acceptedToken && acceptedToken.rotated) {
+          onMediaSnapshot(lastItems.slice(), { changed: false, action: "sync", mediaId: null }, acceptedToken, null);
+        }
+        return false;
+      }
+
+      if (req > lastAppliedMediaReqSeq) {
+        lastAppliedMediaReqSeq = req;
+      }
+      if (cursor > lastAppliedStreamCursor) {
+        lastAppliedStreamCursor = cursor;
+      }
       var diff = diffMediaSnapshot(lastItems, items, trigger);
       if (diff.changed) {
         lastItems = items.slice();
       }
       if (diff.changed || (acceptedToken && acceptedToken.rotated)) {
         onMediaSnapshot(items.slice(), diff, acceptedToken, trigger || null);
+      }
+      return true;
+    }
+
+    function applyMetaSnapshot(meta, startReqSeq, startInvSeq) {
+      if (!meta || typeof meta !== "object") {
+        return;
+      }
+      var reqSeq = typeof startReqSeq === "number" ? startReqSeq : nextRequestSeq();
+      var hasInvWatermark = typeof startInvSeq === "number";
+      var tInfo = meta.media_token
+        ? {
+            mediaToken: String(meta.media_token),
+            expiresAt: meta.media_token_expires_at || null,
+          }
+        : null;
+      var cursor = typeof meta.stream_cursor === "number" ? meta.stream_cursor : 0;
+
+      if (Array.isArray(meta.media)) {
+        var canClearDirty = hasInvWatermark && mediaInvalidationSeq === startInvSeq;
+        var trig = canClearDirty ? pendingTrigger : null;
+        var applied = ingestMediaSnapshot(meta.media, tInfo, trig, {
+          reqSeq: reqSeq,
+          streamCursor: cursor,
+        });
+        if (applied && canClearDirty) {
+          dirtyMedia = false;
+          pendingTrigger = null;
+        }
+      } else if (tInfo) {
+        var rotated = acceptTokenCandidate(tInfo.mediaToken, tInfo.expiresAt);
+        if (rotated && rotated.rotated && ready) {
+          onMediaSnapshot(lastItems.slice(), { changed: false, action: "sync", mediaId: null }, rotated, null);
+        }
       }
     }
 
@@ -432,7 +528,8 @@
       }
       cancelRetryTimer();
       var opGen = generation;
-      var startAppliedSeq = mediaAppliedSeq;
+      var reqSeq = nextRequestSeq();
+      var startInvSeq = mediaInvalidationSeq;
       var trigger = pendingTrigger;
       pendingTrigger = null;
       mediaInFlight = true;
@@ -458,17 +555,20 @@
             return;
           }
           retryCount = 0;
-          dirtyMedia = mediaQueued;
-          if (startAppliedSeq === mediaAppliedSeq) {
-            var tokenInfo = payload.media_token
-              ? {
-                  mediaToken: String(payload.media_token),
-                  expiresAt: payload.media_token_expires_at || null,
-                }
-              : null;
-            ingestMediaSnapshot(payload.items, tokenInfo, trigger);
-          }
-          if (mediaQueued) {
+          var tokenInfo = payload.media_token
+            ? {
+                mediaToken: String(payload.media_token),
+                expiresAt: payload.media_token_expires_at || null,
+              }
+            : null;
+          var cursor = typeof payload.stream_cursor === "number" ? payload.stream_cursor : 0;
+          ingestMediaSnapshot(payload.items, tokenInfo, trigger, {
+            reqSeq: reqSeq,
+            streamCursor: cursor,
+          });
+          var newInvalidationArrived = mediaInvalidationSeq > startInvSeq;
+          dirtyMedia = mediaQueued || newInvalidationArrived;
+          if (dirtyMedia) {
             mediaQueued = false;
             startMediaFetch();
           }
@@ -491,7 +591,9 @@
       lastItems = [];
       lastMediaToken = "";
       mediaTokenExpiresAt = 0;
-      mediaAppliedSeq = 0;
+      mediaInvalidationSeq = 0;
+      lastAppliedMediaReqSeq = 0;
+      lastAppliedStreamCursor = 0;
       dirtyMedia = false;
       pendingTrigger = null;
       pendingSnapshot = null;
@@ -503,20 +605,42 @@
       cancelRetryTimer();
     }
 
-    function markFrameReady(gen, initialItems, initialTokenInfo) {
+    function markFrameReady(gen, initialItems, initialTokenInfo, renderInfo) {
       if (typeof gen === "number" && gen !== getGeneration()) {
         return;
       }
       generation = typeof gen === "number" ? gen : getGeneration();
       ready = true;
       lastItems = Array.isArray(initialItems) ? initialItems.slice() : [];
+      var rInfo = renderInfo && typeof renderInfo === "object" ? renderInfo : {};
+      var rReq = typeof rInfo.startReqSeq === "number" ? rInfo.startReqSeq : 0;
+      var rCursor = typeof rInfo.streamCursor === "number" ? rInfo.streamCursor : 0;
+      if (rReq > lastAppliedMediaReqSeq) {
+        lastAppliedMediaReqSeq = rReq;
+      }
+      if (rCursor > lastAppliedStreamCursor) {
+        lastAppliedStreamCursor = rCursor;
+      }
       if (initialTokenInfo && initialTokenInfo.mediaToken) {
         acceptTokenCandidate(initialTokenInfo.mediaToken, initialTokenInfo.expiresAt);
       }
       if (pendingSnapshot) {
         var snap = pendingSnapshot;
         pendingSnapshot = null;
-        ingestMediaSnapshot(snap.items, snap.tokenInfo, snap.trigger);
+        var olderThanRender =
+          (snap.streamCursor > 0 && rCursor > 0 && snap.streamCursor < rCursor) ||
+          (snap.reqSeq > 0 && rReq > 0 && snap.reqSeq < rReq);
+        if (!olderThanRender) {
+          ingestMediaSnapshot(snap.items, snap.tokenInfo, snap.trigger, {
+            reqSeq: snap.reqSeq,
+            streamCursor: snap.streamCursor,
+          });
+        } else if (snap.tokenInfo && snap.tokenInfo.mediaToken) {
+          var tok = acceptTokenCandidate(snap.tokenInfo.mediaToken, snap.tokenInfo.expiresAt);
+          if (tok && tok.rotated) {
+            onMediaSnapshot(lastItems.slice(), { changed: false, action: "sync", mediaId: null }, tok, null);
+          }
+        }
       }
       if (dirtyMedia && !mediaInFlight) {
         startMediaFetch();
@@ -524,6 +648,7 @@
     }
 
     function notifyMediaChanged(trigger) {
+      mediaInvalidationSeq += 1;
       dirtyMedia = true;
       pendingTrigger = coalesceTrigger(pendingTrigger, trigger);
       if (!ready) {
@@ -542,6 +667,8 @@
         return;
       }
       var opGen = getGeneration();
+      var startReqSeq = nextRequestSeq();
+      var startInvSeq = mediaInvalidationSeq;
       wakeInFlight = true;
       wakeQueued = false;
       var promise;
@@ -558,27 +685,7 @@
           }
           if (meta && typeof meta === "object") {
             onMetaSnapshot(meta);
-            if (Array.isArray(meta.media)) {
-              dirtyMedia = false;
-              mediaAppliedSeq += 1;
-              var tInfo = meta.media_token
-                ? {
-                    mediaToken: String(meta.media_token),
-                    expiresAt: meta.media_token_expires_at || null,
-                  }
-                : null;
-              var trig = pendingTrigger;
-              pendingTrigger = null;
-              ingestMediaSnapshot(meta.media, tInfo, trig);
-            } else if (meta.media_token) {
-              var rotated = acceptTokenCandidate(
-                String(meta.media_token),
-                meta.media_token_expires_at || null
-              );
-              if (rotated && rotated.rotated && ready) {
-                onMediaSnapshot(lastItems.slice(), { changed: false, action: "sync", mediaId: null }, rotated, null);
-              }
-            }
+            applyMetaSnapshot(meta, startReqSeq, startInvSeq);
           }
           if (dirtyMedia && ready && !mediaInFlight) {
             startMediaFetch();
@@ -613,11 +720,14 @@
       markFrameReady: markFrameReady,
       notifyMediaChanged: notifyMediaChanged,
       refreshMedia: startMediaFetch,
+      nextRequestSeq: nextRequestSeq,
+      applyMetaSnapshot: applyMetaSnapshot,
       ingestMediaSnapshot: ingestMediaSnapshot,
       scheduleWakeCatchUp: scheduleWakeCatchUp,
       runWakeCatchUp: runWakeCatchUp,
       canAcceptToken: canAcceptToken,
       acceptTokenCandidate: acceptTokenCandidate,
+      getMediaToken: function () { return lastMediaToken; },
       getMediaTokenExpiresAt: function () { return mediaTokenExpiresAt; },
       isDirtyMedia: function () { return dirtyMedia; },
       dispose: function () {
@@ -636,7 +746,7 @@
     createRateState: createRateState,
     resetRateState: resetRateState,
     resolveBridgePresence: resolveBridgePresence,
-    normalizeExpiresAtMs: normalizeExpiresAtMs,
+    normalizeExpiresAtSec: normalizeExpiresAtSec,
     createSyncController: createSyncController,
   };
 })(window);

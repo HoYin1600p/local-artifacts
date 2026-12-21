@@ -1196,6 +1196,7 @@ async def test_browser_media_meta_render_tailscale_and_auth(
         assert ren_body["media"] == med_body["items"]
         bootstrap = _extract_bootstrap_json(ren_body["srcdoc"])
         assert bootstrap["media"] == med_body["items"]
+        assert not bootstrap.get("mediaTokenExpiresAt")
         assert "</script><img src=x>" not in ren_body["srcdoc"]
 
 
@@ -1258,7 +1259,9 @@ async def test_browser_media_meta_bearer_only_and_rejects_agent_token(
         ren_body = r_ren.json()
         assert ren_body["media"] == med_body["items"]
         assert ren_body["media_token"] == tok
-        assert _extract_bootstrap_json(ren_body["srcdoc"])["media"] == med_body["items"]
+        bootstrap = _extract_bootstrap_json(ren_body["srcdoc"])
+        assert bootstrap["media"] == med_body["items"]
+        assert bootstrap["mediaTokenExpiresAt"] == exp
 
 
 async def test_sse_emits_media_changed_live_catchup_and_artifact_filter(

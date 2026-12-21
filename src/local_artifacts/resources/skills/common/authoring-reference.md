@@ -111,7 +111,7 @@ Opens the trusted host-owned fullscreen lightbox viewer (zoom/pan, keyboard/swip
 Resolves a same-artifact media target (`<media_id>`, `<media_id>.<ext>`, `/media/<artifact_id>/...`, or `<public_origin>/media/<artifact_id>/...`) to a capability URL carrying the current `?mt=` token when applicable. Does **not** resolve `media:<alias>` placeholders — those are substituted server-side during publish/update.
 
 ### `refreshMediaToken() -> Promise<string>`
-Requests a fresh `?mt=` capability token from the host (`POST /api/v1/browser/artifacts/{artifact_id}/media-token`) for long-lived `bearer_only` tabs, updates the private token used by `mediaUrl(...)`, `getMedia()`, and `openLightbox(...)`, and resolves with the refreshed token string. Token rotation is monotonic — older expiring tokens never overwrite a newer active token, and `mediaToken` is never exposed on `getMeta()`.
+Requests a fresh `?mt=` capability token from the host (`POST /api/v1/browser/artifacts/{artifact_id}/media-token`) for long-lived `bearer_only` tabs, updates the private token used by `mediaUrl(...)`, `getMedia()`, and `openLightbox(...)`, and resolves with the refreshed token string. Token rotation is monotonic — older expiring tokens never overwrite a newer active token, and `mediaToken` is never exposed on `getMeta()`. On token-only rotation (no media list change), the SDK updates its private token cache silently without firing a redundant `onMediaChanged` event or disrupting playing `<video>` elements; read fresh URLs via `getMedia()` or `mediaUrl()` when mounting new elements.
 
 ### Smart HTML Auto-Reload Guard
 When a newer HTML version is published while an artifact is open, the host automatically checks whether it is safe to reload without disrupting the user:

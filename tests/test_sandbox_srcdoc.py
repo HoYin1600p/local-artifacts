@@ -509,6 +509,7 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
         static_dir / "host-viewer-sync.js",
         static_dir / "host-viewer.js",
         static_dir / "login.js",
+        static_dir / "sdk" / "artifact-bridge-activity.js",
         static_dir / "sdk" / "artifact-bridge.js",
     ]
     assert not (static_dir / "host.js").exists(), "Legacy monolithic host.js should be removed"
@@ -523,7 +524,18 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
             )
             assert proc.returncode == 0, f"node --check failed for {js_file}: {proc.stderr}"
 
+    activity_text = (static_dir / "sdk" / "artifact-bridge-activity.js").read_text(encoding="utf-8")
     sdk_text = (static_dir / "sdk" / "artifact-bridge.js").read_text(encoding="utf-8")
+    assert len(activity_text.splitlines()) < 800
+    assert len(sdk_text.splitlines()) < 800
+    activity_nloc = sum(
+        1 for line in activity_text.splitlines() if line.strip() and not line.strip().startswith(("//", "/*", "*"))
+    )
+    sdk_nloc = sum(
+        1 for line in sdk_text.splitlines() if line.strip() and not line.strip().startswith(("//", "/*", "*"))
+    )
+    assert activity_nloc < 800
+    assert sdk_nloc < 800
     assert 'querySelector(\'script#la-bootstrap[type="application/json"]\')' in sdk_text
     assert "Object.create(null)" in sdk_text
     assert "event.persisted" in sdk_text
@@ -637,6 +649,7 @@ def test_node_vm_lightbox_and_bridge_unit_tests() -> None:
     assert node, "node is required for lightbox and SDK VM tests"
     static_dir = Path(__file__).resolve().parent.parent / "src" / "local_artifacts" / "server" / "static"
     lightbox_path = (static_dir / "host-lightbox.js").as_posix()
+    sdk_activity_path = (static_dir / "sdk" / "artifact-bridge-activity.js").as_posix()
     sdk_path = (static_dir / "sdk" / "artifact-bridge.js").as_posix()
 
     js_harness = r"""
@@ -645,6 +658,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const lightboxCode = fs.readFileSync(process.env.LA_LIGHTBOX_JS, "utf8");
+const sdkActivityCode = fs.readFileSync(process.env.LA_SDK_ACTIVITY_JS, "utf8");
 const sdkCode = fs.readFileSync(process.env.LA_SDK_JS, "utf8");
 
 // --- Test 1: LALightbox.validateLightboxMediaUrl + teardown ---
@@ -861,7 +875,7 @@ const sdkWin = {
   sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
 };
 sdkWin.window = sdkWin;
-vm.runInNewContext(sdkCode, {
+vm.runInNewContext(sdkActivityCode + "\n" + sdkCode, {
   window: sdkWin,
   document: sdkDoc,
   TextEncoder,
@@ -883,6 +897,7 @@ vm.runInNewContext(sdkCode, {
   TypeError,
 });
 
+assert.equal("__laBridgeInternals" in sdkWin, false);
 const bridge = sdkWin.ArtifactBridge;
 assert.equal(bootRemoved, true);
 assert.equal(bridge.getMeta().sdkVersion, "1.1.0");
@@ -1027,6 +1042,7 @@ assert.equal(posted[0].msg.index, 1);
         env={
             **dict(__import__("os").environ),
             "LA_LIGHTBOX_JS": lightbox_path,
+            "LA_SDK_ACTIVITY_JS": sdk_activity_path,
             "LA_SDK_JS": sdk_path,
         },
         capture_output=True,
@@ -1083,7 +1099,8 @@ def test_srcdoc_initial_media_escaped_and_options_typed() -> None:
     opts: SrcdocOptions = {
         "title": "Gallery",
         "initial_media": media_items,
-        "media_token": None,
+        "media_token": "1700003600.tok",
+        "media_token_expires_at": 1700003600,
     }
     srcdoc = assemble_srcdoc(
         "<p>Gallery</p>",
@@ -1099,10 +1116,11 @@ def test_srcdoc_initial_media_escaped_and_options_typed() -> None:
     inspector.feed(srcdoc)
     assert inspector.bootstrap_json is not None
     boot = json.loads(inspector.bootstrap_json)
-    assert boot["mediaToken"] == ""
+    assert boot["mediaToken"] == "1700003600.tok"
+    assert boot["mediaTokenExpiresAt"] == 1700003600
     assert boot["media"] == media_items
 
-    # Default omitted initial_media yields empty list.
+    # Default omitted initial_media yields empty list and mediaTokenExpiresAt defaults to 0.
     default_srcdoc = assemble_srcdoc(
         "<p>Empty</p>",
         public_origin=origin,
@@ -1114,13 +1132,17 @@ def test_srcdoc_initial_media_escaped_and_options_typed() -> None:
     inspector2 = _HeadInspector()
     inspector2.feed(default_srcdoc)
     assert inspector2.bootstrap_json is not None
-    assert json.loads(inspector2.bootstrap_json)["media"] == []
+    boot2 = json.loads(inspector2.bootstrap_json)
+    assert boot2["mediaToken"] == ""
+    assert boot2["mediaTokenExpiresAt"] == 0
+    assert boot2["media"] == []
 
 
 def test_node_vm_sdk_media_revision_and_activity() -> None:
     node = shutil.which("node")
     assert node, "node is required for SDK VM tests"
     static_dir = Path(__file__).resolve().parent.parent / "src" / "local_artifacts" / "server" / "static"
+    sdk_activity_path = (static_dir / "sdk" / "artifact-bridge-activity.js").as_posix()
     sdk_path = (static_dir / "sdk" / "artifact-bridge.js").as_posix()
 
     js_harness = r"""
@@ -1128,6 +1150,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
+const sdkActivityCode = fs.readFileSync(process.env.LA_SDK_ACTIVITY_JS, "utf8");
 const sdkCode = fs.readFileSync(process.env.LA_SDK_JS, "utf8");
 const origin = "https://artifacts.example.ts.net";
 const aid = "art_sdk2";
@@ -1271,7 +1294,7 @@ function dispatchWin(ev) {
   }
 }
 
-vm.runInNewContext(sdkCode, {
+vm.runInNewContext(sdkActivityCode + "\n" + sdkCode, {
   window: fakeWin,
   document: fakeDoc,
   MutationObserver: FakeMutationObserver,
@@ -1294,6 +1317,7 @@ vm.runInNewContext(sdkCode, {
   TypeError,
 });
 
+assert.equal("__laBridgeInternals" in fakeWin, false);
 const bridge = sdkWinRef();
 function sdkWinRef() { return fakeWin.ArtifactBridge; }
 
@@ -1489,25 +1513,34 @@ assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=3000.n
   assert.equal(activityMsgs().length, 1);
   assert.equal(activityMsgs()[0].editing, true);
 
-  // window blur transitions editing -> false immediately (when hasFocus reflects false)
-  hasFocusFlag = false;
+  // window blur transitions editing -> false immediately EVEN IF document.hasFocus() still returns true
+  hasFocusFlag = true;
   dispatchWin("blur");
   assert.equal(activityMsgs().length, 2);
   assert.equal(activityMsgs()[1].editing, false);
 
-  // window focus restores editing -> true immediately
-  hasFocusFlag = true;
-  dispatchWin("focus");
+  // focusin refreshes windowFocused when document.hasFocus() is true
+  dispatchDocCapture("focusin", textarea);
   assert.equal(activityMsgs().length, 3);
   assert.equal(activityMsgs()[2].editing, true);
+
+  // window blur + window focus also toggle cleanly
+  hasFocusFlag = false;
+  dispatchWin("blur");
+  assert.equal(activityMsgs().length, 4);
+  assert.equal(activityMsgs()[3].editing, false);
+  hasFocusFlag = true;
+  dispatchWin("focus");
+  assert.equal(activityMsgs().length, 5);
+  assert.equal(activityMsgs()[4].editing, true);
 
   // focusout defers check via setTimeout(0)
   fakeDoc.activeElement = null;
   dispatchDocCapture("focusout", textarea);
-  assert.equal(activityMsgs().length, 3);
+  assert.equal(activityMsgs().length, 5);
   advanceBy(0);
-  assert.equal(activityMsgs().length, 4);
-  assert.equal(activityMsgs()[3].editing, false);
+  assert.equal(activityMsgs().length, 6);
+  assert.equal(activityMsgs()[5].editing, false);
 
   // contenteditable="plaintext-only" and input without type are editable
   const cePlain = makeInput("DIV", {}, { contenteditable: "plaintext-only" });
@@ -1528,8 +1561,14 @@ assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=3000.n
   advanceBy(0);
   assert.equal(activityMsgs().at(-1).editing, false);
 
-  // 6. Playback tracking + MutationObserver only attached while activeMediaEls.size > 0
+  // 6. Playback tracking + ambient muted+loop skip + MutationObserver only attached while activeMediaEls.size > 0
   assert.equal(observers.length, 0);
+  const ambientVid = { tagName: "VIDEO", isConnected: true, muted: true, loop: true };
+  dispatchDocCapture("play", ambientVid);
+  dispatchDocCapture("playing", ambientVid);
+  assert.equal(observers.length, 0);
+  assert.equal(activityMsgs().some((m) => m.playingMedia === true), false);
+
   const vid = { tagName: "VIDEO", isConnected: true };
   dispatchDocCapture("play", vid);
   assert.equal(observers.length, 1);
@@ -1595,7 +1634,11 @@ assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=3000.n
 """
     proc = subprocess.run(
         [node, "-e", js_harness],
-        env={**dict(__import__("os").environ), "LA_SDK_JS": sdk_path},
+        env={
+            **dict(__import__("os").environ),
+            "LA_SDK_ACTIVITY_JS": sdk_activity_path,
+            "LA_SDK_JS": sdk_path,
+        },
         capture_output=True,
         text=True,
         check=False,

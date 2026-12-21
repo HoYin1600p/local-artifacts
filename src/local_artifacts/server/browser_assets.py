@@ -63,8 +63,8 @@ def _compute_static_asset_version() -> str:
     return digest.hexdigest()[:10]
 
 
-def _get_asset_version() -> str:
-    return _compute_static_asset_version()
+def _stale_heartbeat_ms(heartbeat_interval_sec: float) -> int:
+    return max(10000, int(round(heartbeat_interval_sec * 2000 + 5000)))
 
 
 ASSET_V = _compute_static_asset_version()
@@ -217,6 +217,7 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
             "mode": "hub",
             "csrfToken": csrf_tok,
             "streamCursor": stream_cursor,
+            "staleHeartbeatMs": _stale_heartbeat_ms(config.sse_heartbeat_interval_sec),
         }
         tpl = _read_template("hub.html")
         rendered = _render_template(
@@ -251,6 +252,7 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
             "artifactId": artifact_id,
             "csrfToken": csrf_tok,
             "streamCursor": full.stream_cursor,
+            "staleHeartbeatMs": _stale_heartbeat_ms(config.sse_heartbeat_interval_sec),
         }
         tpl = _read_template("artifact.html")
         rendered = _render_template(
