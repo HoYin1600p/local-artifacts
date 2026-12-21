@@ -145,7 +145,7 @@ def create_api_router(
         identity: AgentIdentity,
     ) -> ReserveArtifactResponse:
         actor, scoped_cid = identity
-        owner_client_id = scoped_cid or "global"
+        owner_client_id = scoped_cid or ""
         return await db.reserve_artifact_id(
             owner_client_id=owner_client_id,
             actor=actor,
@@ -177,6 +177,7 @@ def create_api_router(
             public_base_url=config.public_base_url,
             actor=actor,
             idempotency_key=_idempotency_key(request),
+            scoped_client_id=scoped_cid,
         )
         if replayed:
             response.status_code = 200
@@ -367,28 +368,22 @@ def create_api_router(
                     f"Media upload exceeds maximum allowed size of {config.max_media_bytes} bytes.",
                 )
 
-        art_bytes, art_count, total_bytes = await db.get_media_quota_usage(artifact_id)
-        if idem_key is None:
+        if idem_key is None and content_length is not None:
+            art_bytes, art_count, total_bytes = await db.get_media_quota_usage(artifact_id)
             if art_count >= config.max_artifact_media_count:
                 raise LocalArtifactsError(
                     ErrorCode.MEDIA_QUOTA_EXCEEDED,
                     f"Artifact media count limit ({config.max_artifact_media_count}) reached.",
                 )
-            if content_length is not None:
-                if art_bytes + content_length > config.max_artifact_media_bytes:
-                    raise LocalArtifactsError(
-                        ErrorCode.MEDIA_QUOTA_EXCEEDED,
-                        f"Upload would exceed per-artifact media limit ({config.max_artifact_media_bytes} bytes).",
-                    )
-                if total_bytes + content_length > config.max_total_media_bytes:
-                    raise LocalArtifactsError(
-                        ErrorCode.MEDIA_QUOTA_EXCEEDED,
-                        f"Upload would exceed global media limit ({config.max_total_media_bytes} bytes).",
-                    )
-            elif art_bytes >= config.max_artifact_media_bytes or total_bytes >= config.max_total_media_bytes:
+            if art_bytes + content_length > config.max_artifact_media_bytes:
                 raise LocalArtifactsError(
                     ErrorCode.MEDIA_QUOTA_EXCEEDED,
-                    "Media storage quota exceeded.",
+                    f"Upload would exceed per-artifact media limit ({config.max_artifact_media_bytes} bytes).",
+                )
+            if total_bytes + content_length > config.max_total_media_bytes:
+                raise LocalArtifactsError(
+                    ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                    f"Upload would exceed global media limit ({config.max_total_media_bytes} bytes).",
                 )
 
         store = media_store if media_store is not None else request.app.state.media_store
@@ -407,23 +402,18 @@ def create_api_router(
             max_bytes=config.max_media_bytes,
             clock=clock,
         )
-        try:
-            record, replayed = await db.insert_artifact_media(
-                staged,
-                public_base_url=config.public_base_url,
-                actor=actor,
-                scoped_client_id=scoped_cid,
-                max_artifact_bytes=config.max_artifact_media_bytes,
-                max_artifact_count=config.max_artifact_media_count,
-                max_total_bytes=config.max_total_media_bytes,
-                idempotency_key=idem_key,
-            )
-        except BaseException:
-            await store.coordinator.remove_file_safe(staged.tmp_path)
-            raise
+        record, replayed = await db.insert_artifact_media(
+            staged,
+            public_base_url=config.public_base_url,
+            actor=actor,
+            scoped_client_id=scoped_cid,
+            max_artifact_bytes=config.max_artifact_media_bytes,
+            max_artifact_count=config.max_artifact_media_count,
+            max_total_bytes=config.max_total_media_bytes,
+            idempotency_key=idem_key,
+        )
 
         if replayed:
-            await store.coordinator.remove_file_safe(staged.tmp_path)
             response.status_code = 200
             response.headers["X-Idempotency-Replayed"] = "true"
         return record

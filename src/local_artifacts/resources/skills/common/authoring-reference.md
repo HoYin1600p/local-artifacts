@@ -90,11 +90,17 @@ Returns read-only metadata:
 
 ### `openLightbox({ items, index }) -> void`
 Opens the trusted host-owned fullscreen lightbox viewer (zoom/pan, keyboard/swipe navigation, safe-area close control).
-- `items`: array of `{ src, type?, alt?, caption? }` objects (or URL strings). `src` should be a signed media URL (from `media:<alias_or_basename>` substitution or `ArtifactBridge.mediaUrl(...)`).
+- `items`: array of `{ type, src, alt?, caption?, poster? }` objects (bare URL strings are ignored).
+  - `type`: `"image"` (default) or `"video"`.
+  - `src`: required URL string (signed media URL from `media:<alias_or_basename>` substitution or `ArtifactBridge.mediaUrl(...)`).
+  - `alt` (optional string, up to 512 chars), `caption` (optional string, up to 1024 chars), `poster` (optional string, used only when `type === "video"`).
 - `index` (integer, default `0`): zero-based starting item index.
 
-### `mediaUrl(ref) -> string`
-Resolves an artifact media reference (`media_id`, alias, or server-provided signed path) to a usable capability URL for dynamic rendering in JS.
+### `mediaUrl(idOrPath) -> string`
+Resolves a same-artifact media target (`<media_id>`, `<media_id>.<ext>`, `/media/<artifact_id>/...`, or `<public_origin>/media/<artifact_id>/...`) to a capability URL carrying the current `?mt=` token when applicable. Does **not** resolve `media:<alias>` placeholders — those are substituted server-side during publish/update.
+
+### `refreshMediaToken() -> Promise<string>`
+Requests a fresh `?mt=` capability token from the host (`POST /api/v1/browser/artifacts/{artifact_id}/media-token`) for long-lived `bearer_only` tabs, updates the private token used by `mediaUrl(...)` and `openLightbox(...)`, and resolves with the refreshed token string.
 
 ## Disk-Backed Media Workflow (Zero-Base64)
 
@@ -116,8 +122,8 @@ Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact
 
 ### Mobile Playback & Built-In Host Lightbox
 - Always include `controls playsinline` on `<video controls playsinline>` so iOS Safari allows inline playback instead of forcing fullscreen takeover.
-- Every `<img>` automatically opens the built-in host fullscreen lightbox when clicked or tapped (`<img>` auto-lightbox).
-  - Add `data-no-lightbox` to opt out (for decorative icons or images inside custom interactive widgets).
+- Eligible `<img>` elements automatically open the built-in host fullscreen lightbox when clicked or tapped (`<img>` auto-lightbox).
+  - Auto-lightbox automatically skips images with `data-no-lightbox`, `onclick`, `role="button"`, or `tabindex` (other than `tabindex="-1"`), as well as images inside `[onclick]`, `[role="button"]`, `[tabindex]:not([tabindex="-1"])`, `a[href]`, `button`, `summary`, `label`, `input`, `select`, or `textarea` — unless `data-lightbox` is explicitly set.
   - Add `data-lightbox-group="<group-name>"` to group related images into a navigable gallery.
   - Call `ArtifactBridge.openLightbox({ items, index })` to launch the lightbox programmatically.
 

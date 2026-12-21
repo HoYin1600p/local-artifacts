@@ -590,16 +590,9 @@ su -s /bin/sh "${SERVICE_USER}" -c 'test -x "$1"' -- _ "${VENV_DIR}/bin/local-ar
 log "Verifying vendored assets offline..."
 "${VENV_DIR}/bin/python" "${VENDOR_VERIFY_SCRIPT}" --verify
 
-# 4. Create /etc/local-artifacts/server.env if absent (root:<group> 0640, CSPRNG secrets, never echoed)
-install -d -m 0750 -o root -g "${SERVICE_GROUP}" "${ENV_DIR}"
-if [[ ! -f "${ENV_FILE}" ]]; then
-    log "Generating ${ENV_FILE} with separate CSPRNG secrets..."
-    (
-        umask 077
-        "${PYTHON_BIN}" - "${ENV_FILE}" "${PORT}" "${PUBLIC_URL}" "${DATA_DIR}/artifacts.db" "${AUTH_MODE}" "${ALLOWED_TAILSCALE_USERS}" "${CLIENT_ID}" <<'PY'
+# 4. Shared atomic sibling temp-file writer (mode 0640 default; preserves st_uid/st_gid on replace)
+read -r -d '' ATOMIC_WRITE_PY <<'PY' || true
 import os
-import secrets
-import sys
 import tempfile
 from pathlib import Path
 
@@ -635,7 +628,23 @@ def atomic_write_text(path: Path, content: str, *, mode: int = 0o640) -> None:
         except OSError:
             pass
         raise
+PY
 
+run_py_atomic() {
+    local script_body
+    script_body="$(cat)"
+    "${PYTHON_BIN}" -c "${ATOMIC_WRITE_PY}"$'\n'"${script_body}" "$@"
+}
+
+# Create /etc/local-artifacts/server.env if absent (root:<group> 0640, CSPRNG secrets, never echoed)
+install -d -m 0750 -o root -g "${SERVICE_GROUP}" "${ENV_DIR}"
+if [[ ! -f "${ENV_FILE}" ]]; then
+    log "Generating ${ENV_FILE} with separate CSPRNG secrets..."
+    (
+        umask 077
+        run_py_atomic "${ENV_FILE}" "${PORT}" "${PUBLIC_URL}" "${DATA_DIR}/artifacts.db" "${AUTH_MODE}" "${ALLOWED_TAILSCALE_USERS}" "${CLIENT_ID}" <<'PY'
+import secrets
+import sys
 
 env_path = Path(sys.argv[1])
 port, public_url, db_path, auth_mode, allowed_users, client_id = sys.argv[2:8]
@@ -674,46 +683,9 @@ PY
     log "Wrote secrets to ${ENV_FILE} (root:${SERVICE_GROUP}, 0640). Read tokens directly with root privileges; do not print into logs."
 else
     if (( CLIENT_ID_EXPLICIT == 1 )); then
-        "${PYTHON_BIN}" - "${ENV_FILE}" "${CLIENT_ID}" <<'PY'
-import os
+        run_py_atomic "${ENV_FILE}" "${CLIENT_ID}" <<'PY'
 import secrets
 import sys
-import tempfile
-from pathlib import Path
-
-
-def atomic_write_text(path: Path, content: str, *, mode: int = 0o640) -> None:
-    target = Path(path)
-    prev_stat = target.stat() if target.exists() else None
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            fd = -1
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            if prev_stat is not None and hasattr(os, "fchown"):
-                os.fchown(handle.fileno(), prev_stat.st_uid, prev_stat.st_gid)
-            if hasattr(os, "fchmod"):
-                os.fchmod(handle.fileno(), mode)
-        os.replace(tmp_path, target)
-    except Exception:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
 
 env_path = Path(sys.argv[1])
 client_id = sys.argv[2]
@@ -751,45 +723,9 @@ fi
 
 # 5. Render, enable, and restart systemd unit
 log "Installing systemd unit ${UNIT_PATH}..."
-"${PYTHON_BIN}" - "${UNIT_TEMPLATE}" "${UNIT_PATH}" "${SERVICE_USER}" "${SERVICE_GROUP}" "${VENV_DIR}" "${ENV_FILE}" "${DATA_DIR}" <<'PY'
-import os
+run_py_atomic "${UNIT_TEMPLATE}" "${UNIT_PATH}" "${SERVICE_USER}" "${SERVICE_GROUP}" "${VENV_DIR}" "${ENV_FILE}" "${DATA_DIR}" <<'PY'
 import posixpath
 import sys
-import tempfile
-from pathlib import Path
-
-
-def atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
-    target = Path(path)
-    prev_stat = target.stat() if target.exists() else None
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            fd = -1
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            if prev_stat is not None and hasattr(os, "fchown"):
-                os.fchown(handle.fileno(), prev_stat.st_uid, prev_stat.st_gid)
-            if hasattr(os, "fchmod"):
-                os.fchmod(handle.fileno(), mode)
-        os.replace(tmp_path, target)
-    except Exception:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 def esc_quoted(val: str) -> str:

@@ -28,7 +28,6 @@ from local_artifacts.server.db.media_repo import MediaRepoMixin
 from local_artifacts.server.db.outbox_repo import OutboxRepoMixin
 from local_artifacts.server.db.schema import (
     SCHEMA_V1_SQL,
-    SCHEMA_V2_MEDIA_SQL,
     VENDOR_MANIFEST_VERSION,
     WAL_CHECKPOINT_THRESHOLD_BYTES,
     AckDeliveryResult,
@@ -97,6 +96,7 @@ class ArtifactDatabase(
         self._reader: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
+        self._gc_resume_after: str | None = None
 
 
 __all__ = [
@@ -105,7 +105,6 @@ __all__ = [
     "HeartbeatResult",
     "NackDeliveryResult",
     "SCHEMA_V1_SQL",
-    "SCHEMA_V2_MEDIA_SQL",
     "VENDOR_MANIFEST_VERSION",
     "WAL_CHECKPOINT_THRESHOLD_BYTES",
 ]

@@ -208,6 +208,7 @@ def test_media_token_isolation_expiry_and_rotation() -> None:
     assert not verify_media_token("csrf-s", "art_bbb2222222222222", tok, now_sec=1200, extra_secret="bt-1")
     assert not verify_media_token("csrf-s", "art_aaa1111111111111", tok, now_sec=exp + 1, extra_secret="bt-1")
     assert not verify_media_token("csrf-s", "art_aaa1111111111111", tok, now_sec=1200, extra_secret="bt-2")
+    assert not verify_media_token("csrf-s", "art_aaa1111111111111", "².abcdef", now_sec=1200, extra_secret="bt-1")
 
 
 def test_sanitize_media_filename_and_media_row_contract() -> None:

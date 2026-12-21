@@ -550,6 +550,8 @@ def test_media_routes_range_headers_head_304_416_and_mt_ttl(
     with TestClient(app) as client:
         # Cross-artifact ?mt= rejected
         assert client.get(f"/media/art_1/{media_id}?mt={mt_other}").status_code == 401
+        # Unicode-digit ?mt= rejected with 401 (never 500)
+        assert client.get(f"/media/art_1/{media_id}?mt=².abc").status_code == 401
         # Agent and bridge tokens rejected
         assert (
             client.get(
@@ -787,7 +789,7 @@ async def test_api_media_upload_prechecks_body_limits_and_revoke_validation(
         assert r_up.json()["size_bytes"] == len(big_png)
         mid = r_up.json()["media_id"]
 
-        # Idempotent replay returns 200 + X-Idempotency-Replayed: true and cleans up tmp_path
+        # Idempotent replay returns 200 + X-Idempotency-Replayed: true (DB owns .tmp cleanup)
         db.replay_next = True
         r_rep = await client.post(
             "/api/v1/artifacts/art_1/media?filename=query.png",
@@ -796,7 +798,7 @@ async def test_api_media_upload_prechecks_body_limits_and_revoke_validation(
         )
         assert r_rep.status_code == 200
         assert r_rep.headers.get("X-Idempotency-Replayed") == "true"
-        assert store.coordinator.removed_paths
+        assert store.coordinator.removed_paths == []
 
         # List + Delete media with replay header
         r_list = await client.get("/api/v1/artifacts/art_1/media", headers=hdr_a)
@@ -870,3 +872,102 @@ async def test_e2e_real_streaming_upload_over_5mib_and_range_download(
             assert r_206.status_code == 206
             assert r_206.content == big_png[:16]
             assert r_206.headers["Content-Range"] == f"bytes 0-15/{len(big_png)}"
+
+
+async def test_reservation_publish_global_and_scoped_isolation(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+    agent_headers: dict[str, str],
+) -> None:
+    """Global reservation publishes with origin_client_id; scoped tokens cannot hijack reservations."""
+    cfg = server_config.model_copy(
+        update={
+            "client_agent_tokens": {
+                "workstation-a": "scoped-a",
+                "workstation-b": "scoped-b",
+            }
+        }
+    )
+    app = create_app(cfg, clock=fake_clock, extra_allowed_hosts=["testserver"])
+    hdr_a = {"Authorization": "Bearer scoped-a", "Content-Type": "application/json"}
+    hdr_b = {"Authorization": "Bearer scoped-b", "Content-Type": "application/json"}
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="https://artifacts.example.ts.net",
+        ) as client:
+            # (a) Global agent token reserves -> publishes with non-empty origin_client_id="ws-pc" -> 201 v1
+            r_global_res = await client.post("/api/v1/artifacts/reserve", headers=agent_headers)
+            assert r_global_res.status_code == 201
+            global_res_id = r_global_res.json()["artifact_id"]
+
+            r_global_pub = await client.post(
+                "/api/v1/artifacts",
+                headers=agent_headers,
+                json={
+                    "title": "Global Reserved",
+                    "html": "<p>ok</p>",
+                    "harness": "standalone",
+                    "origin_client_id": "ws-pc",
+                    "reserved_artifact_id": global_res_id,
+                },
+            )
+            assert r_global_pub.status_code == 201
+            assert r_global_pub.json()["artifact_id"] == global_res_id
+            assert r_global_pub.json()["version"] == 1
+            assert r_global_pub.json()["origin_client_id"] == "ws-pc"
+
+            # (b1) Client-scoped token cannot publish a global (owner_client_id="") reservation -> 403
+            r_global_res2 = await client.post("/api/v1/artifacts/reserve", headers=agent_headers)
+            assert r_global_res2.status_code == 201
+            global_res_id2 = r_global_res2.json()["artifact_id"]
+
+            r_hijack_global = await client.post(
+                "/api/v1/artifacts",
+                headers=hdr_a,
+                json={
+                    "title": "Hijack Global",
+                    "html": "<p>no</p>",
+                    "harness": "standalone",
+                    "origin_client_id": "workstation-a",
+                    "reserved_artifact_id": global_res_id2,
+                },
+            )
+            assert r_hijack_global.status_code == 403
+            assert r_hijack_global.json()["error"]["code"] == ErrorCode.FORBIDDEN_USER.value
+
+            # (b2) Client-scoped token cannot publish another client's reservation -> 403
+            r_b_res = await client.post("/api/v1/artifacts/reserve", headers=hdr_b)
+            assert r_b_res.status_code == 201
+            b_res_id = r_b_res.json()["artifact_id"]
+
+            r_hijack_b = await client.post(
+                "/api/v1/artifacts",
+                headers=hdr_a,
+                json={
+                    "title": "Hijack B",
+                    "html": "<p>no</p>",
+                    "harness": "standalone",
+                    "origin_client_id": "workstation-a",
+                    "reserved_artifact_id": b_res_id,
+                },
+            )
+            assert r_hijack_b.status_code == 403
+            assert r_hijack_b.json()["error"]["code"] == ErrorCode.FORBIDDEN_USER.value
+
+            # Owning client-scoped token can still publish its own reservation
+            r_b_pub = await client.post(
+                "/api/v1/artifacts",
+                headers=hdr_b,
+                json={
+                    "title": "Own B",
+                    "html": "<p>ok</p>",
+                    "harness": "standalone",
+                    "origin_client_id": "workstation-b",
+                    "reserved_artifact_id": b_res_id,
+                },
+            )
+            assert r_b_pub.status_code == 201
+            assert r_b_pub.json()["artifact_id"] == b_res_id

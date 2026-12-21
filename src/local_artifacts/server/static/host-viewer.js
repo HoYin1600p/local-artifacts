@@ -1130,11 +1130,6 @@
       lightbox.destroy();
     }
   });
-  window.addEventListener("beforeunload", function () {
-    if (lightbox) {
-      lightbox.destroy();
-    }
-  });
 
   loadArtifactFrame("latest");
 })();

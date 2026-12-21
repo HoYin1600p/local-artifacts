@@ -236,8 +236,6 @@ SCHEMA_V2_MEDIA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
-SCHEMA_V2_MEDIA_SQL = ";\n".join(stmt.strip() for stmt in SCHEMA_V2_MEDIA_STATEMENTS) + ";\n"
-
 
 @dataclass
 class HeartbeatResult:

@@ -464,7 +464,8 @@ def test_install_server_sh_safety_and_syntax() -> None:
     assert "su -s /bin/sh \"${SERVICE_USER}\" -c 'test -x \"$1\"' -- _ \"${VENV_DIR}/bin/local-artifacts-server\"" in text
     assert "env_path.write_text(" not in text
     assert "Path(out_path).write_text(" not in text
-    assert text.count("def atomic_write_text(") == 3
+    assert text.count("def atomic_write_text(") == 1
+    assert text.count("run_py_atomic ") == 3
     assert "tempfile.mkstemp(" in text
     assert "os.fsync(" in text
     assert "os.fchown(" in text
@@ -665,6 +666,16 @@ def test_skills_and_docs_media_workflow_contract() -> None:
         "LOCAL_ARTIFACTS_MEDIA_TOKEN_TTL_SEC",
     ):
         assert key in readme
+
+    authoring_ref = (skills_root / "common" / "authoring-reference.md").read_text(encoding="utf-8")
+    assert "{ type, src, alt?, caption?, poster? }" in authoring_ref
+    assert "bare URL strings are ignored" in authoring_ref
+    assert "Does **not** resolve `media:<alias>` placeholders" in authoring_ref
+    assert "refreshMediaToken()" in authoring_ref
+    assert 'role="button"' in authoring_ref
+    assert "onclick" in authoring_ref
+    assert 'tabindex="-1"' in authoring_ref
+    assert "data-lightbox" in authoring_ref
 
 
 def test_windows_wait_bridge_process_exit_helper_behavior() -> None:

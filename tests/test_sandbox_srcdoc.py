@@ -947,14 +947,26 @@ const fireClick = (target, defaultPrevented) => {
   for (const fn of clickHandlers) fn({ target, defaultPrevented: Boolean(defaultPrevented) });
 };
 
-// Skipped cases
+// Skipped cases (data-no-lightbox, link, defaultPrevented, onclick, role="button", tabindex, label/input/etc.)
 posted.length = 0;
 fireClick(makeImg({ src: `/media/${aid}/${mid}.png`, "data-no-lightbox": "" }), false);
 fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }, { closestMatch: "a" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png`, onclick: "doThing()" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png`, role: "button" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png`, tabindex: "0" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }, { closestMatch: '[role="button"]' }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }, { closestMatch: "[onclick]" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }, { closestMatch: "label" }), false);
 fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }), true);
 assert.equal(posted.length, 0);
 
+// Opt-in tabindex="-1" is NOT skipped
+posted.length = 0;
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png`, tabindex: "-1" }), false);
+assert.equal(posted.length, 1);
+
 // Opt-in inside link with data-lightbox works and uses currentSrc
+posted.length = 0;
 fireClick(
   makeImg({ src: "/fallback.png", "data-lightbox": "", alt: "Hero" }, { currentSrc: `/media/${aid}/${mid}.webp`, closestMatch: "a" }),
   false
@@ -972,28 +984,40 @@ assert.equal(posted.length, 1);
 assert.equal(posted[0].msg.items.length, 2);
 assert.equal(posted[0].msg.index, 1);
 
-// Host token refresh updates private closure without exposing on getMeta()
-const msgListeners = sdkWinListeners.get("message");
-for (const fn of msgListeners) {
-  fn({
-    source: sdkWin.parent,
-    origin,
-    data: {
-      channel: "local-artifacts:v1",
-      hostNonce: "hn_1",
-      type: "host.media_token",
-      ok: true,
-      mediaToken: "1700007200.rotated",
-    },
-  });
-}
-assert.equal("mediaToken" in bridge.getMeta(), false);
-assert.equal(
-  bridge.mediaUrl(`${mid}.png`),
-  `${origin}/media/${aid}/${mid}.png?mt=1700007200.rotated`
-);
-
-console.log("ALL_NODE_VM_TESTS_OK");
+// Host token refresh via refreshMediaToken() sends media.refresh_token,
+// resolves to refreshed token string, updates mediaUrl(), and keeps getMeta() clean.
+(async () => {
+  posted.length = 0;
+  const refreshPromise = bridge.refreshMediaToken();
+  const refreshReq = posted.find((p) => p.msg.type === "media.refresh_token");
+  assert.ok(refreshReq && refreshReq.msg.reqId);
+  const msgListeners = sdkWinListeners.get("message");
+  for (const fn of msgListeners) {
+    fn({
+      source: sdkWin.parent,
+      origin,
+      data: {
+        channel: "local-artifacts:v1",
+        hostNonce: "hn_1",
+        type: "host.media_token",
+        reqId: refreshReq.msg.reqId,
+        ok: true,
+        mediaToken: "1700007200.rotated",
+      },
+    });
+  }
+  const refreshed = await refreshPromise;
+  assert.equal(refreshed, "1700007200.rotated");
+  assert.equal("mediaToken" in bridge.getMeta(), false);
+  assert.equal(
+    bridge.mediaUrl(`${mid}.png`),
+    `${origin}/media/${aid}/${mid}.png?mt=1700007200.rotated`
+  );
+  console.log("ALL_NODE_VM_TESTS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 """
     proc = subprocess.run(
         [node, "-e", js_harness],

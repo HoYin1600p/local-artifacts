@@ -327,10 +327,11 @@ def _sniff_ftyp(prefix: bytes) -> str | None:
         compat_brands.append(prefix[pos : pos + 4])
         pos += 4
 
-    has_mp4_brand = major in _MP4_BRANDS or any(b in _MP4_BRANDS for b in compat_brands)
-    if major == b"qt  " and not has_mp4_brand:
+    if major == b"qt  ":
         return "video/quicktime"
-    if has_mp4_brand:
+    if major in _MP4_BRANDS:
+        return "video/mp4"
+    if any(b in _MP4_BRANDS for b in compat_brands):
         return "video/mp4"
     if b"qt  " in compat_brands:
         return "video/quicktime"
@@ -344,8 +345,14 @@ def _sniff_mp3(prefix: bytes) -> bool:
             return False
         ver_major = prefix[3]
         ver_minor = prefix[4]
+        flags = prefix[5]
         size_bytes = prefix[6:10]
-        return ver_major < 0xFF and ver_minor < 0xFF and all(b < 0x80 for b in size_bytes)
+        return (
+            ver_major in {2, 3, 4}
+            and ver_minor < 0xFF
+            and (flags & 0x0F) == 0
+            and all(b < 0x80 for b in size_bytes)
+        )
     if len(prefix) >= 3 and prefix[0] == 0xFF and (prefix[1] & 0xE0) == 0xE0:
         mpeg_ver = (prefix[1] >> 3) & 0x03
         layer = (prefix[1] >> 1) & 0x03
@@ -436,15 +443,15 @@ def sniff_media_header(
 
 
 async def _wait_task_settled(task: asyncio.Task[Any]) -> tuple[Any, BaseException | None, asyncio.CancelledError | None]:
-    """Wait until a thread-backed task finishes even if repeated CancelledError arrives."""
+    """Wait until a thread-backed task finishes without cancelling the worker."""
     cancelled: asyncio.CancelledError | None = None
     while not task.done():
         try:
-            await asyncio.shield(task)
+            await asyncio.wait({task})
         except asyncio.CancelledError as exc:
             cancelled = exc
-        except BaseException:  # noqa: BLE001 - task.exception() is returned to caller below
-            break
+            if task.done():
+                break
     if task.cancelled():
         return None, None, cancelled or asyncio.CancelledError()
     exc = task.exception()
@@ -847,18 +854,27 @@ class MediaStore:
             created_tmp = False
 
             def _ensure_dirs_and_open(target: Path) -> Any:
-                self.media_dir.mkdir(parents=True, exist_ok=True)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if _IS_POSIX:
-                    with contextlib.suppress(OSError):
-                        os.chmod(self.media_dir, 0o750)
-                        os.chmod(target.parent, 0o750)
-                return open(target, "wb")  # noqa: SIM115
+                # Retry once on FileNotFoundError if empty-dir cleanup raced between mkdir and open.
+                for attempt in range(2):
+                    self.media_dir.mkdir(parents=True, exist_ok=True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if _IS_POSIX:
+                        with contextlib.suppress(OSError):
+                            os.chmod(self.media_dir, 0o750)
+                            os.chmod(target.parent, 0o750)
+                    try:
+                        return open(target, "wb")  # noqa: SIM115
+                    except FileNotFoundError:
+                        if attempt == 1:
+                            raise
+                raise AssertionError("unreachable")
 
             def _finalize_sync(handle: Any, target: Path) -> None:
-                handle.flush()
-                os.fsync(handle.fileno())
-                handle.close()
+                try:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                finally:
+                    handle.close()
                 if _IS_POSIX:
                     os.chmod(target, 0o640)
 
@@ -873,6 +889,50 @@ class MediaStore:
                     raise cancelled
                 if exc is not None:
                     raise exc
+
+            async def _open_and_flush_prefix() -> None:
+                nonlocal sniffed, canonical_mime, canonical_ext, width, height
+                nonlocal safe_filename, media_id, tmp_file_path, final_file_path
+                nonlocal fh, inflight, size_bytes, created_tmp
+                canonical_mime, canonical_ext, width, height = sniff_media_header(
+                    bytes(prefix), declared_ext, content_type
+                )
+                sniffed = True
+                safe_filename = sanitize_media_filename(filename, canonical_ext)
+                media_id = generate_id("med")
+                tmp_file_path = self.tmp_path(clean_art, media_id)
+                final_file_path = self.media_path(clean_art, media_id, canonical_ext)
+                # Track staging before creating the file on disk (P0 #1).
+                self._enter_staging_manual(tmp_file_path)
+                open_task = asyncio.create_task(
+                    asyncio.to_thread(_ensure_dirs_and_open, tmp_file_path)
+                )
+                inflight = open_task
+                opened_fh, exc, cancelled = await _wait_task_settled(open_task)
+                inflight = None
+                if cancelled is not None:
+                    if opened_fh is not None:
+                        ct = asyncio.create_task(asyncio.to_thread(opened_fh.close))
+                        await _wait_task_settled(ct)
+                    created_tmp = await asyncio.to_thread(tmp_file_path.exists)
+                    raise cancelled
+                if exc is not None:
+                    created_tmp = await asyncio.to_thread(tmp_file_path.exists)
+                    raise exc
+                fh = opened_fh
+                created_tmp = True
+
+                # Flush prefix + any leftover from the chunk that crossed 64 KiB
+                prefix_bytes = bytes(prefix)
+                hasher.update(prefix_bytes)
+                await _write_slice(prefix_bytes)
+                size_bytes += len(prefix_bytes)
+                prefix.clear()
+                for rem in remainder_slices:
+                    hasher.update(rem)
+                    await _write_slice(rem)
+                    size_bytes += len(rem)
+                remainder_slices.clear()
 
             try:
                 async for raw_chunk in stream:
@@ -905,45 +965,7 @@ class MediaStore:
                                 prefix_bytes_seen += len(piece)
 
                             if len(prefix) >= MEDIA_STREAM_CHUNK_BYTES:
-                                canonical_mime, canonical_ext, width, height = sniff_media_header(
-                                    bytes(prefix), declared_ext, content_type
-                                )
-                                sniffed = True
-                                safe_filename = sanitize_media_filename(filename, canonical_ext)
-                                media_id = generate_id("med")
-                                tmp_file_path = self.tmp_path(clean_art, media_id)
-                                final_file_path = self.media_path(clean_art, media_id, canonical_ext)
-                                # Track staging before creating the file on disk (P0 #1).
-                                self._enter_staging_manual(tmp_file_path)
-                                open_task = asyncio.create_task(
-                                    asyncio.to_thread(_ensure_dirs_and_open, tmp_file_path)
-                                )
-                                inflight = open_task
-                                opened_fh, exc, cancelled = await _wait_task_settled(open_task)
-                                inflight = None
-                                if cancelled is not None:
-                                    if opened_fh is not None:
-                                        ct = asyncio.create_task(asyncio.to_thread(opened_fh.close))
-                                        await _wait_task_settled(ct)
-                                    created_tmp = tmp_file_path.exists()
-                                    raise cancelled
-                                if exc is not None:
-                                    created_tmp = tmp_file_path.exists()
-                                    raise exc
-                                fh = opened_fh
-                                created_tmp = True
-
-                                # Flush prefix + any leftover from the chunk that crossed 64 KiB
-                                prefix_bytes = bytes(prefix)
-                                hasher.update(prefix_bytes)
-                                await _write_slice(prefix_bytes)
-                                size_bytes += len(prefix_bytes)
-                                prefix.clear()
-                                for rem in remainder_slices:
-                                    hasher.update(rem)
-                                    await _write_slice(rem)
-                                    size_bytes += len(rem)
-                                remainder_slices.clear()
+                                await _open_and_flush_prefix()
                         else:
                             if size_bytes + len(piece) > max_bytes:
                                 raise LocalArtifactsError(
@@ -961,38 +983,7 @@ class MediaStore:
                             ErrorCode.UNSUPPORTED_MEDIA_TYPE,
                             "Empty media upload is not allowed.",
                         )
-                    canonical_mime, canonical_ext, width, height = sniff_media_header(
-                        bytes(prefix), declared_ext, content_type
-                    )
-                    sniffed = True
-                    safe_filename = sanitize_media_filename(filename, canonical_ext)
-                    media_id = generate_id("med")
-                    tmp_file_path = self.tmp_path(clean_art, media_id)
-                    final_file_path = self.media_path(clean_art, media_id, canonical_ext)
-                    self._enter_staging_manual(tmp_file_path)
-                    open_task = asyncio.create_task(
-                        asyncio.to_thread(_ensure_dirs_and_open, tmp_file_path)
-                    )
-                    inflight = open_task
-                    opened_fh, exc, cancelled = await _wait_task_settled(open_task)
-                    inflight = None
-                    if cancelled is not None:
-                        if opened_fh is not None:
-                            ct = asyncio.create_task(asyncio.to_thread(opened_fh.close))
-                            await _wait_task_settled(ct)
-                        created_tmp = tmp_file_path.exists()
-                        raise cancelled
-                    if exc is not None:
-                        created_tmp = tmp_file_path.exists()
-                        raise exc
-                    fh = opened_fh
-                    created_tmp = True
-
-                    prefix_bytes = bytes(prefix)
-                    hasher.update(prefix_bytes)
-                    await _write_slice(prefix_bytes)
-                    size_bytes += len(prefix_bytes)
-                    prefix.clear()
+                    await _open_and_flush_prefix()
 
                 assert fh is not None and tmp_file_path is not None and final_file_path is not None
                 handle_to_finalize = fh

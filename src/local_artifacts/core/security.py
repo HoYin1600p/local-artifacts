@@ -186,7 +186,7 @@ def verify_media_token(
     if not secret or not artifact_id or not token or "." not in token:
         return False
     exp_str, _, sig = token.partition(".")
-    if not exp_str.isdigit() or not sig:
+    if not exp_str.isascii() or not exp_str.isdigit() or not sig:
         return False
     exp = int(exp_str)
     current = int(time.time()) if now_sec is None else int(now_sec)

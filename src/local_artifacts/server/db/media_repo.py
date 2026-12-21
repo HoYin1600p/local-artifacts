@@ -7,7 +7,6 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any
 
 import aiosqlite
 
@@ -30,35 +29,12 @@ from local_artifacts.server.media_store import (
     MediaLifecycleCoordinator,
     _fsync_dir_best_effort,
     _validate_artifact_id_segment,
+    _wait_task_settled,
 )
 
 logger = logging.getLogger(__name__)
 
 _SQLITE_IN_BATCH_SIZE = 400
-
-
-async def _wait_commit_settled(
-    task: asyncio.Task[Any],
-) -> tuple[bool, BaseException | None, asyncio.CancelledError | None]:
-    """Wait for a SQLite COMMIT worker task to settle even if CancelledError arrives.
-
-    Returns ``(commit_succeeded, exc, cancelled)``. ``commit_succeeded`` is ``True``
-    only when the task completed normally without cancellation or exception.
-    """
-    cancelled: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-        except BaseException:  # noqa: BLE001 - task.exception() is returned to caller below
-            break
-    if task.cancelled():
-        return False, None, cancelled or asyncio.CancelledError()
-    exc = task.exception()
-    if exc is not None:
-        return False, exc, cancelled
-    return True, None, cancelled
 
 
 class MediaRepoMixin:
@@ -67,6 +43,7 @@ class MediaRepoMixin:
     clock: Clock
     media_dir: Path
     coordinator: MediaLifecycleCoordinator
+    _gc_resume_after: str | None = None
 
     def _row_to_media_row(self, row: aiosqlite.Row) -> MediaRow:
         return MediaRow(
@@ -96,19 +73,12 @@ class MediaRepoMixin:
         task = asyncio.create_task(
             self._read_fetchone("SELECT 1 FROM artifact_media WHERE media_id = ?", (media_id,))
         )
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-            except BaseException:  # noqa: BLE001 - task.exception() is re-raised below
-                break
-        if task.cancelled():
+        res, exc, cancelled = await _wait_task_settled(task)
+        if task.cancelled() or cancelled is not None:
             raise RuntimeError("Commit verification cancelled")
-        exc = task.exception()
         if exc is not None:
             raise exc
-        return task.result() is not None
+        return res is not None
 
     async def reserve_artifact_id(
         self,
@@ -305,9 +275,19 @@ class MediaRepoMixin:
                                     f"Global media byte quota exceeded ({tot_bytes + staged.size_bytes} > {max_total_bytes}).",
                                 )
 
-                            # Rename already-flushed/fsynced/closed .tmp file to final path.
-                            await asyncio.to_thread(os.replace, staged.tmp_path, staged.final_path)
-                            replaced = True
+                            # Rename already-flushed/fsynced/closed .tmp file to final path (cancel-safe).
+                            replace_task = asyncio.create_task(
+                                asyncio.to_thread(os.replace, staged.tmp_path, staged.final_path)
+                            )
+                            _rep_res, rep_exc, rep_cancelled = await _wait_task_settled(replace_task)
+                            if rep_exc is None and not replace_task.cancelled():
+                                replaced = True
+                                if rep_cancelled is not None:
+                                    raise rep_cancelled
+                            else:
+                                if rep_exc is not None:
+                                    raise rep_exc
+                                raise rep_cancelled or asyncio.CancelledError()
                             await asyncio.to_thread(_fsync_dir_best_effort, staged.final_path.parent)
 
                             await conn.execute(
@@ -357,9 +337,10 @@ class MediaRepoMixin:
                             # P0 #2: Cancellation-safe COMMIT — wait for worker task to settle so we know
                             # whether the commit landed before ever attempting filesystem compensation.
                             commit_task = asyncio.create_task(conn.execute("COMMIT"))
-                            commit_succeeded, commit_exc, commit_cancelled = await _wait_commit_settled(
+                            _commit_res, commit_exc, commit_cancelled = await _wait_task_settled(
                                 commit_task
                             )
+                            commit_succeeded = commit_exc is None and not commit_task.cancelled()
                             if commit_succeeded:
                                 begun = False
                                 committed = True
@@ -569,63 +550,85 @@ class MediaRepoMixin:
     def _scan_media_dir_sync(
         self,
         batch_limit: int,
-    ) -> tuple[list[tuple[str, Path]], list[tuple[Path, float]], list[tuple[str, str, str, Path]], list[Path]]:
-        """Enumerate media_dir off the event loop without holding any locks."""
+        resume_after: str | None = None,
+    ) -> tuple[
+        list[tuple[str, Path]],
+        list[tuple[Path, float]],
+        list[tuple[str, str, str, Path]],
+        list[Path],
+        str | None,
+    ]:
+        """Enumerate media_dir off the event loop in sorted order with resume cursor."""
         dirs: list[tuple[str, Path]] = []
         tmp_files: list[tuple[Path, float]] = []
         media_files: list[tuple[str, str, str, Path]] = []
         empty_dirs: list[Path] = []
         seen = 0
+        next_cursor: str | None = None
 
         if not self.media_dir.exists():
-            return dirs, tmp_files, media_files, empty_dirs
+            return dirs, tmp_files, media_files, empty_dirs, None
 
+        top_dirs: list[tuple[str, Path]] = []
         with os.scandir(self.media_dir) as top_it:
             for art_entry in top_it:
-                if seen >= batch_limit:
-                    break
                 try:
-                    if not art_entry.is_dir(follow_symlinks=False):
-                        continue
+                    if art_entry.is_dir(follow_symlinks=False):
+                        top_dirs.append((art_entry.name, Path(art_entry.path)))
                 except OSError:
                     continue
-                art_id = art_entry.name
-                art_path = Path(art_entry.path)
-                dirs.append((art_id, art_path))
-                seen += 1
+        top_dirs.sort(key=lambda item: item[0])
 
-                child_count = 0
-                try:
-                    with os.scandir(art_path) as child_it:
-                        for child in child_it:
-                            child_count += 1
-                            if seen >= batch_limit:
-                                break
-                            try:
-                                if child.is_dir(follow_symlinks=False):
-                                    continue
-                                st = child.stat(follow_symlinks=False)
-                            except OSError:
+        if resume_after is not None:
+            pending_dirs = [(name, path) for name, path in top_dirs if name > resume_after]
+            if not pending_dirs:
+                pending_dirs = top_dirs
+        else:
+            pending_dirs = top_dirs
+
+        for art_id, art_path in pending_dirs:
+            if seen >= batch_limit:
+                # Hit batch limit before exhausting remaining dirs; resume after last scanned dir.
+                next_cursor = dirs[-1][0] if dirs else None
+                break
+            dirs.append((art_id, art_path))
+            seen += 1
+
+            child_count = 0
+            try:
+                with os.scandir(art_path) as child_it:
+                    for child in child_it:
+                        child_count += 1
+                        if seen >= batch_limit:
+                            next_cursor = dirs[-2][0] if len(dirs) > 1 else art_id
+                            break
+                        try:
+                            if child.is_dir(follow_symlinks=False):
                                 continue
-                            child_path = Path(child.path)
-                            name = child.name
-                            if name.endswith(".tmp"):
-                                tmp_files.append((child_path, st.st_mtime))
+                            st = child.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        child_path = Path(child.path)
+                        name = child.name
+                        if name.endswith(".tmp"):
+                            tmp_files.append((child_path, st.st_mtime))
+                            seen += 1
+                        elif "." in name:
+                            stem, ext = name.rsplit(".", 1)
+                            if MEDIA_ID_RE.fullmatch(stem):
+                                media_files.append((art_id, stem, ext.lower(), child_path))
                                 seen += 1
-                            elif "." in name:
-                                stem, ext = name.rsplit(".", 1)
-                                if MEDIA_ID_RE.fullmatch(stem):
-                                    media_files.append((art_id, stem, ext.lower(), child_path))
-                                    seen += 1
-                            else:
-                                # Unexpected stray file inside artifact dir
-                                media_files.append((art_id, name, "", child_path))
-                                seen += 1
-                except OSError:
-                    continue
-                if child_count == 0:
-                    empty_dirs.append(art_path)
-        return dirs, tmp_files, media_files, empty_dirs
+                        else:
+                            # Unexpected stray file inside artifact dir
+                            media_files.append((art_id, name, "", child_path))
+                            seen += 1
+            except OSError:
+                continue
+            if child_count == 0:
+                empty_dirs.append(art_path)
+            if next_cursor is not None:
+                break
+        return dirs, tmp_files, media_files, empty_dirs, next_cursor
 
     async def prune_media_orphans(
         self,
@@ -677,9 +680,12 @@ class MediaRepoMixin:
             )
 
         # Enumerate disk outside coordinator.lock() (P0 #1 & P1 #14).
-        dirs, tmp_files, media_files, empty_dirs = await asyncio.to_thread(
-            self._scan_media_dir_sync, max(1, int(batch_limit))
+        dirs, tmp_files, media_files, empty_dirs, next_cursor = await asyncio.to_thread(
+            self._scan_media_dir_sync,
+            max(1, int(batch_limit)),
+            self._gc_resume_after,
         )
+        self._gc_resume_after = next_cursor
         if not dirs:
             return MediaPruneStats(
                 reservations_removed=reservations_removed,
@@ -768,10 +774,13 @@ class MediaRepoMixin:
                 if await self.coordinator.remove_artifact_dir_safe(aid):
                     orphan_dirs_removed += 1
 
+            orphan_dir_names = {aid for aid, _p in cand_orphan_dirs}
             for path in empty_dirs:
+                if path.name in orphan_dir_names:
+                    continue
                 if self.coordinator.has_active_staging_under(path):
                     continue
-                if path.exists() and await self.coordinator.rmdir_if_empty_safe(path):
+                if await self.coordinator.rmdir_if_empty_safe(path):
                     orphan_dirs_removed += 1
 
         return MediaPruneStats(

@@ -77,8 +77,8 @@ def _make_mp4(brand: bytes = b"isom", compat: bytes = b"isomiso2avc1mp41") -> by
     return struct.pack(">I", len(body) + 4) + body
 
 
-def _make_mov() -> bytes:
-    body = b"ftyp" + b"qt  " + b"\x20\x05\x03\x00" + b"qt  "
+def _make_mov(compat: bytes = b"qt  ") -> bytes:
+    body = b"ftyp" + b"qt  " + b"\x20\x05\x03\x00" + compat
     return struct.pack(">I", len(body) + 4) + body
 
 
@@ -158,6 +158,13 @@ def test_sniff_all_10_formats_and_dimensions() -> None:
     assert sniff_media_header(_make_webp_vp8(320, 200), "webp", "image/webp") == ("image/webp", "webp", 320, 200)
     assert sniff_media_header(_make_mp4(), "mp4", "video/mp4") == ("video/mp4", "mp4", None, None)
     assert sniff_media_header(_make_mov(), "mov", "video/quicktime") == ("video/quicktime", "mov", None, None)
+    # Real-world iPhone/FFmpeg .mov with major="qt  " and "isom" in compatible brands
+    assert sniff_media_header(_make_mov(compat=b"qt  isom"), "mov", "video/quicktime") == (
+        "video/quicktime",
+        "mov",
+        None,
+        None,
+    )
     assert sniff_media_header(_make_webm(), "webm", "video/webm") == ("video/webm", "webm", None, None)
     assert sniff_media_header(_make_mp3_id3(), "mp3", "audio/mp3") == ("audio/mpeg", "mp3", None, None)
     assert sniff_media_header(_make_mp3_frame(), "mp3", "audio/mpeg") == ("audio/mpeg", "mp3", None, None)
@@ -175,6 +182,8 @@ def test_sniff_rejects_dangerous_and_mismatched_formats() -> None:
         (b"<?xml version='1.0'?>", "xml", "application/xml"),
         (b"%PDF-1.7", "pdf", "application/pdf"),
         (b"ID3foo", "mp3", "audio/mpeg"),
+        (b"ID3v2 text", "mp3", "audio/mpeg"),
+        (b"ID3\x03\x00\x0f\x00\x00\x00\x00", "mp3", "audio/mpeg"),
         (b"\xff\xff\xff\xff", "mp3", "audio/mpeg"),
         (_make_webm(b"matroska"), "webm", "video/webm"),
         (_make_mov(), "mp4", "video/mp4"),
@@ -776,3 +785,130 @@ async def test_clean_hourly_prune_zero_sqlite_writes(media_env) -> None:
     assert stats_clean.total() == 0
     assert tx_calls == 0
     db._transaction = orig_tx  # type: ignore[method-assign]
+
+
+async def test_gc_batch_limit_resume_cursor_avoids_starvation(media_env) -> None:
+    """Orphans past batch_limit must be collected across subsequent prune_media_orphans calls."""
+    db, store, _coord, _clock = media_env
+    png = _make_png(2, 2)
+    valid_ids: list[str] = []
+    # Create 10 valid artifacts with sorted IDs before 2 orphan dirs
+    for _ in range(10):
+        aid = await _publish_art(db)
+        valid_ids.append(aid)
+        staged = await store.stage_upload_stream(aid, _chunks_from(png, 1024), filename="ok.png")
+        await db.insert_artifact_media(
+            staged,
+            public_base_url="https://artifacts.example.ts.net",
+            actor="agent",
+            scoped_client_id=None,
+            max_artifact_bytes=1024 * 1024,
+            max_artifact_count=10,
+            max_total_bytes=10 * 1024 * 1024,
+        )
+
+    # Create orphan dirs that sort strictly AFTER all valid art_* hex IDs
+    orphan1 = db.media_dir / "art_zzzz_orphan_1"
+    orphan2 = db.media_dir / "art_zzzz_orphan_2"
+    orphan1.mkdir(parents=True, exist_ok=True)
+    orphan2.mkdir(parents=True, exist_ok=True)
+    (orphan1 / "med_0000000000000001.png").write_bytes(png)
+    (orphan2 / "med_0000000000000002.png").write_bytes(png)
+
+    total_removed = 0
+    for _ in range(10):
+        stats = await db.prune_media_orphans(batch_limit=6)
+        total_removed += stats.orphan_dirs_removed
+        if db._gc_resume_after is None and not orphan1.exists() and not orphan2.exists():
+            break
+
+    assert total_removed == 2
+    assert not orphan1.exists()
+    assert not orphan2.exists()
+    assert db._gc_resume_after is None
+
+
+async def test_finalize_sync_fsync_failure_closes_handle_and_removes_tmp(
+    media_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, store, _coord, _clock = media_env
+    art_id = await _publish_art(db)
+
+    def failing_fsync(_fd: int) -> None:
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        await store.stage_upload_stream(
+            art_id, _chunks_from(_make_png(4, 4), 1024), filename="fsync_fail.png"
+        )
+
+    art_dir = db.media_dir / art_id
+    # If handle were leaked on Windows, remove_file_safe would hit PermissionError and leave .tmp.
+    assert list(art_dir.glob("*.tmp")) == []
+
+
+async def test_global_reservation_and_scoped_publish_permissions(media_env) -> None:
+    db, store, _coord, _clock = media_env
+    png = _make_png(6, 6)
+
+    # Global reservation (owner_client_id="") + non-empty origin_client_id publishes v1 OK
+    global_res = await db.reserve_artifact_id(owner_client_id="", actor="agent", ttl_sec=600)
+    staged = await store.stage_upload_stream(global_res.artifact_id, _chunks_from(png, 1024), filename="g.png")
+    await db.insert_artifact_media(
+        staged,
+        public_base_url="https://artifacts.example.ts.net",
+        actor="agent",
+        scoped_client_id=None,
+        max_artifact_bytes=1024 * 1024,
+        max_artifact_count=10,
+        max_total_bytes=10 * 1024 * 1024,
+    )
+
+    # Client-scoped token MUST NOT publish a global reservation
+    with pytest.raises(LocalArtifactsError) as exc_global:
+        await db.publish_artifact(
+            PublishArtifactRequest(
+                title="Hijack Global",
+                html="<p>no</p>",
+                harness=Harness.STANDALONE,
+                origin_client_id="client-a",
+                reserved_artifact_id=global_res.artifact_id,
+            ),
+            public_base_url="https://artifacts.example.ts.net",
+            scoped_client_id="client-a",
+        )
+    assert exc_global.value.code == ErrorCode.FORBIDDEN_USER
+
+    # Global agent publishing with non-empty origin_client_id succeeds as v1
+    summary, replayed = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Global Reserved",
+            html="<p>ok</p>",
+            harness=Harness.STANDALONE,
+            origin_client_id="ws-pc",
+            reserved_artifact_id=global_res.artifact_id,
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+        scoped_client_id=None,
+    )
+    assert replayed is False
+    assert summary.artifact_id == global_res.artifact_id
+    assert summary.version == 1
+    assert summary.origin_client_id == "ws-pc"
+
+    # Client-scoped token MUST NOT publish another client's reservation
+    other_res = await db.reserve_artifact_id(owner_client_id="client-b", actor="agent", ttl_sec=600)
+    with pytest.raises(LocalArtifactsError) as exc_other:
+        await db.publish_artifact(
+            PublishArtifactRequest(
+                title="Hijack Other",
+                html="<p>no</p>",
+                harness=Harness.STANDALONE,
+                origin_client_id="client-a",
+                reserved_artifact_id=other_res.artifact_id,
+            ),
+            public_base_url="https://artifacts.example.ts.net",
+            scoped_client_id="client-a",
+        )
+    assert exc_other.value.code == ErrorCode.FORBIDDEN_USER

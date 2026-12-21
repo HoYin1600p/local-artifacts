@@ -293,6 +293,7 @@
     }
 
     if (type === "host.media_token") {
+      var nextToken = data.ok && typeof data.mediaToken === "string" ? data.mediaToken : "";
       if (data.ok && typeof data.mediaToken === "string") {
         mediaToken = data.mediaToken;
       }
@@ -301,10 +302,7 @@
         pending.delete(data.reqId);
         clearTimeout(tokenEntry.timer);
         if (data.ok) {
-          tokenEntry.resolve({
-            mediaTokenUpdated: Boolean(data.mediaToken),
-            expiresAt: data.expiresAt || null,
-          });
+          tokenEntry.resolve(nextToken);
         } else {
           tokenEntry.reject(new Error(String(data.error || "Failed to refresh media token")));
         }
@@ -560,6 +558,29 @@
     return null;
   }
 
+  function hasInteractiveSelfAttrs(el) {
+    if (!el || !el.getAttribute) {
+      return false;
+    }
+    var role = String(el.getAttribute("role") || "").trim().toLowerCase();
+    if (role === "button") {
+      return true;
+    }
+    if (el.hasAttribute && el.hasAttribute("onclick")) {
+      return true;
+    }
+    if (el.hasAttribute && el.hasAttribute("tabindex")) {
+      var ti = String(el.getAttribute("tabindex") || "").trim();
+      if (ti !== "-1") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  var INTERACTIVE_LIGHTBOX_SKIP_SELECTOR =
+    '[onclick], [role="button"], [tabindex]:not([tabindex="-1"]), a[href], a, button, summary, label, input, select, textarea';
+
   function isEligibleLightboxImg(img) {
     if (!img || String(img.tagName || "").toUpperCase() !== "IMG") {
       return false;
@@ -571,7 +592,10 @@
       return false;
     }
     var hasOptIn = Boolean(img.hasAttribute && img.hasAttribute("data-lightbox"));
-    if (!hasOptIn && closestMatching(img, "a, button, summary")) {
+    if (
+      !hasOptIn &&
+      (hasInteractiveSelfAttrs(img) || closestMatching(img, INTERACTIVE_LIGHTBOX_SKIP_SELECTOR))
+    ) {
       return false;
     }
     var src = img.currentSrc || (img.getAttribute ? img.getAttribute("src") : "") || img.src || "";
@@ -763,6 +787,10 @@
 
     mediaUrl: function mediaUrl(idOrPath) {
       return resolveMediaUrl(idOrPath);
+    },
+
+    refreshMediaToken: function refreshMediaToken() {
+      return requestHost("media.refresh_token", {});
     },
 
     openLightbox: function openLightbox(opts) {
