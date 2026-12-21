@@ -7,7 +7,7 @@ import contextlib
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, Unpack
 
 import httpx
 
@@ -55,39 +55,18 @@ class ArtifactClient(_BaseArtifactClient):
         self,
         base_url: str,
         agent_token: str | None = None,
-        *,
-        timeout_sec: float = 30.0,
-        max_retries: int = 3,
-        retry_backoff_sec: float = 0.25,
-        transport: httpx.AsyncBaseTransport | None = None,
-        bridge_db_path: Path | None = None,
+        **options: Unpack[AsyncClientInitOptions],
     ) -> None:
-        options: AsyncClientInitOptions = {
-            "timeout_sec": timeout_sec,
-            "max_retries": max_retries,
-            "retry_backoff_sec": retry_backoff_sec,
-            "transport": transport,
-            "bridge_db_path": bridge_db_path,
-        }
         self._init_http_client(base_url, agent_token, options, httpx.AsyncClient)
 
     @classmethod
     def from_config(
         cls,
         config: ClientConfig | None = None,
-        *,
-        timeout_sec: float = 30.0,
-        max_retries: int = 3,
-        retry_backoff_sec: float = 0.25,
-        transport: httpx.AsyncBaseTransport | None = None,
+        **options: Unpack[AsyncFromConfigOptions],
     ) -> Self:
-        options: AsyncFromConfigOptions = {
-            "timeout_sec": timeout_sec,
-            "max_retries": max_retries,
-            "retry_backoff_sec": retry_backoff_sec,
-            "transport": transport,
-        }
-        return cls._build_from_config(config, options)
+        server_url, agent_token, init_kwargs = cls._resolve_from_config_args(cls.__name__, config, options)
+        return cls(server_url, agent_token, **init_kwargs)
 
     async def __aenter__(self) -> Self:
         return self
@@ -167,21 +146,10 @@ class ArtifactClient(_BaseArtifactClient):
     async def get_artifact(
         self,
         artifact_id: str,
-        *,
-        include_html: bool = False,
-        version: int | None = None,
-        include_events: bool = True,
-        events_limit: int = 20,
-        event_id: str | None = None,
+        **options: Unpack[GetArtifactOptions],
     ) -> dict[str, Any]:
-        options: GetArtifactOptions = {
-            "include_html": include_html,
-            "version": version,
-            "include_events": include_events,
-            "events_limit": events_limit,
-            "event_id": event_id,
-        }
         data = await self._send(self._spec_get_artifact(artifact_id, options))
+        event_id = options.get("event_id")
         if event_id:
             ev = self._validate_event_ownership(artifact_id, event_id, await self.get_event(event_id))
             if isinstance(data, dict):
@@ -190,22 +158,8 @@ class ArtifactClient(_BaseArtifactClient):
 
     async def list_artifacts(
         self,
-        *,
-        lifecycle_status: str | None = None,
-        workflow_status: str | None = None,
-        harness: str | None = None,
-        session_id: str | None = None,
-        limit: int = 20,
-        cursor: str | None = None,
+        **options: Unpack[ListArtifactsOptions],
     ) -> dict[str, Any]:
-        options: ListArtifactsOptions = {
-            "lifecycle_status": lifecycle_status,
-            "workflow_status": workflow_status,
-            "harness": harness,
-            "session_id": session_id,
-            "limit": limit,
-            "cursor": cursor,
-        }
         return await self._send(self._spec_list_artifacts(options))
 
     async def get_event(self, event_id: str) -> dict[str, Any]:
@@ -214,18 +168,8 @@ class ArtifactClient(_BaseArtifactClient):
     async def ack_event(
         self,
         event_id: str,
-        *,
-        note: str = "",
-        status: str = "replied",
-        artifact_id: str | None = None,
-        idempotency_key: str | None = None,
+        **options: Unpack[AckEventOptions],
     ) -> dict[str, Any]:
-        options: AckEventOptions = {
-            "note": note,
-            "status": status,
-            "artifact_id": artifact_id,
-            "idempotency_key": idempotency_key,
-        }
         res = await self._send(self._spec_ack_event(event_id, options))
         await self._sync_local_ack_async(event_id)
         return res
@@ -272,20 +216,13 @@ class ArtifactClient(_BaseArtifactClient):
         self,
         artifact_id: str,
         file_path: str | Path,
-        *,
-        filename: str | None = None,
-        content_type: str | None = None,
-        idempotency_key: str | None = None,
+        **options: Unpack[UploadMediaOptions],
     ) -> dict[str, Any]:
-        options: UploadMediaOptions = {
-            "filename": filename,
-            "content_type": content_type,
-            "idempotency_key": idempotency_key,
-        }
         resolved, path, headers = self._prepare_upload_target(artifact_id, file_path, options)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             stream = _aiter_file_chunks(resolved)
+            retry_delay: float | None = None
             try:
                 response = await self._client.request(
                     "POST",
@@ -295,20 +232,17 @@ class ArtifactClient(_BaseArtifactClient):
                 )
             except httpx.TransportError as exc:
                 last_exc = exc
-                delay = self._next_retry_delay(attempt)
-                if delay is not None:
-                    await asyncio.sleep(delay)
-                    continue
-                raise self._network_error(path, exc) from exc
+                retry_delay = self._next_retry_delay(attempt)
+                if retry_delay is None:
+                    raise self._network_error(path, exc) from exc
+            else:
+                retry_delay = self._next_retry_delay(attempt, response.status_code)
+                if retry_delay is None:
+                    return self._handle_response(response, path)
             finally:
                 await stream.aclose()
 
-            delay = self._next_retry_delay(attempt, response.status_code)
-            if delay is not None:
-                await asyncio.sleep(delay)
-                continue
-
-            return self._handle_response(response, path)
+            await asyncio.sleep(retry_delay)
 
         raise self._exhausted_error("Media upload", last_exc)
 
@@ -386,39 +320,18 @@ class SyncArtifactClient(_BaseArtifactClient):
         self,
         base_url: str,
         agent_token: str | None = None,
-        *,
-        timeout_sec: float = 30.0,
-        max_retries: int = 3,
-        retry_backoff_sec: float = 0.25,
-        transport: httpx.BaseTransport | None = None,
-        bridge_db_path: Path | None = None,
+        **options: Unpack[SyncClientInitOptions],
     ) -> None:
-        options: SyncClientInitOptions = {
-            "timeout_sec": timeout_sec,
-            "max_retries": max_retries,
-            "retry_backoff_sec": retry_backoff_sec,
-            "transport": transport,
-            "bridge_db_path": bridge_db_path,
-        }
         self._init_http_client(base_url, agent_token, options, httpx.Client)
 
     @classmethod
     def from_config(
         cls,
         config: ClientConfig | None = None,
-        *,
-        timeout_sec: float = 30.0,
-        max_retries: int = 3,
-        retry_backoff_sec: float = 0.25,
-        transport: httpx.BaseTransport | None = None,
+        **options: Unpack[SyncFromConfigOptions],
     ) -> Self:
-        options: SyncFromConfigOptions = {
-            "timeout_sec": timeout_sec,
-            "max_retries": max_retries,
-            "retry_backoff_sec": retry_backoff_sec,
-            "transport": transport,
-        }
-        return cls._build_from_config(config, options)
+        server_url, agent_token, init_kwargs = cls._resolve_from_config_args(cls.__name__, config, options)
+        return cls(server_url, agent_token, **init_kwargs)
 
     def __enter__(self) -> Self:
         return self
@@ -494,21 +407,10 @@ class SyncArtifactClient(_BaseArtifactClient):
     def get_artifact(
         self,
         artifact_id: str,
-        *,
-        include_html: bool = False,
-        version: int | None = None,
-        include_events: bool = True,
-        events_limit: int = 20,
-        event_id: str | None = None,
+        **options: Unpack[GetArtifactOptions],
     ) -> dict[str, Any]:
-        options: GetArtifactOptions = {
-            "include_html": include_html,
-            "version": version,
-            "include_events": include_events,
-            "events_limit": events_limit,
-            "event_id": event_id,
-        }
         data = self._send(self._spec_get_artifact(artifact_id, options))
+        event_id = options.get("event_id")
         if event_id:
             ev = self._validate_event_ownership(artifact_id, event_id, self.get_event(event_id))
             if isinstance(data, dict):
@@ -517,22 +419,8 @@ class SyncArtifactClient(_BaseArtifactClient):
 
     def list_artifacts(
         self,
-        *,
-        lifecycle_status: str | None = None,
-        workflow_status: str | None = None,
-        harness: str | None = None,
-        session_id: str | None = None,
-        limit: int = 20,
-        cursor: str | None = None,
+        **options: Unpack[ListArtifactsOptions],
     ) -> dict[str, Any]:
-        options: ListArtifactsOptions = {
-            "lifecycle_status": lifecycle_status,
-            "workflow_status": workflow_status,
-            "harness": harness,
-            "session_id": session_id,
-            "limit": limit,
-            "cursor": cursor,
-        }
         return self._send(self._spec_list_artifacts(options))
 
     def get_event(self, event_id: str) -> dict[str, Any]:
@@ -541,18 +429,8 @@ class SyncArtifactClient(_BaseArtifactClient):
     def ack_event(
         self,
         event_id: str,
-        *,
-        note: str = "",
-        status: str = "replied",
-        artifact_id: str | None = None,
-        idempotency_key: str | None = None,
+        **options: Unpack[AckEventOptions],
     ) -> dict[str, Any]:
-        options: AckEventOptions = {
-            "note": note,
-            "status": status,
-            "artifact_id": artifact_id,
-            "idempotency_key": idempotency_key,
-        }
         res = self._send(self._spec_ack_event(event_id, options))
         _sync_local_ack(event_id, self._bridge_db_path)
         return res
@@ -599,20 +477,13 @@ class SyncArtifactClient(_BaseArtifactClient):
         self,
         artifact_id: str,
         file_path: str | Path,
-        *,
-        filename: str | None = None,
-        content_type: str | None = None,
-        idempotency_key: str | None = None,
+        **options: Unpack[UploadMediaOptions],
     ) -> dict[str, Any]:
-        options: UploadMediaOptions = {
-            "filename": filename,
-            "content_type": content_type,
-            "idempotency_key": idempotency_key,
-        }
         resolved, path, headers = self._prepare_upload_target(artifact_id, file_path, options)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             stream = _iter_file_chunks(resolved)
+            retry_delay: float | None = None
             try:
                 response = self._client.request(
                     "POST",
@@ -622,22 +493,19 @@ class SyncArtifactClient(_BaseArtifactClient):
                 )
             except httpx.TransportError as exc:
                 last_exc = exc
-                delay = self._next_retry_delay(attempt)
-                if delay is not None:
-                    time.sleep(delay)
-                    continue
-                raise self._network_error(path, exc) from exc
+                retry_delay = self._next_retry_delay(attempt)
+                if retry_delay is None:
+                    raise self._network_error(path, exc) from exc
+            else:
+                retry_delay = self._next_retry_delay(attempt, response.status_code)
+                if retry_delay is None:
+                    return self._handle_response(response, path)
             finally:
                 close_fn = getattr(stream, "close", None)
                 if callable(close_fn):
                     close_fn()
 
-            delay = self._next_retry_delay(attempt, response.status_code)
-            if delay is not None:
-                time.sleep(delay)
-                continue
-
-            return self._handle_response(response, path)
+            time.sleep(retry_delay)
 
         raise self._exhausted_error("Media upload", last_exc)
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from local_artifacts.bridge.discovery import is_batch_shim
 from local_artifacts.bridge.prompt_builder import build_wake_prompt
-from local_artifacts.bridge.state_store import BridgeStateStore
+from local_artifacts.bridge.state_store import BridgeStateStore, LedgerEntry
 from local_artifacts.core.config import BridgePolicy
 from local_artifacts.core.constants import (
     DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS,
@@ -258,11 +258,13 @@ class DeliveryDispatcher:
             if self._active_leases.get(lease_key) is active:
                 self._active_leases.pop(lease_key, None)
 
-    async def _dispatch_locked(self, frame: DeliveryDispatchFrame) -> None:
+    async def _handle_replayed_delivery(
+        self,
+        frame: DeliveryDispatchFrame,
+        existing: LedgerEntry,
+    ) -> bool:
         delivery_id = frame.delivery_id
         lease_id = frame.lease_id
-
-        existing = await self._state.record_received(frame)
 
         # Replay of already-accepted or completed delivery -> do NOT re-invoke, re-send ACK!
         if existing.state in {LedgerState.ACCEPTED, LedgerState.COMPLETED}:
@@ -274,7 +276,7 @@ class DeliveryDispatcher:
                 resolved_session_id=existing.resolved_session_id,
                 expected_binding_revision=existing.expected_binding_revision,
             )
-            return
+            return True
 
         # Replay of invoking/unknown delivery -> reconcile with server first!
         if existing.state in {LedgerState.INVOKING, LedgerState.UNKNOWN}:
@@ -292,7 +294,7 @@ class DeliveryDispatcher:
                     lease_id,
                     outcome=WakeOutcome.COMPLETED,
                 )
-                return
+                return True
 
             user_confirmed = frame.confirm_generation > existing.last_confirm_generation
             if not user_confirmed and not self._policy.auto_retry_uncertain:
@@ -311,7 +313,17 @@ class DeliveryDispatcher:
                     uncertain=True,
                     error=err_msg,
                 )
-                return
+                return True
+
+        return False
+
+    async def _dispatch_locked(self, frame: DeliveryDispatchFrame) -> None:
+        delivery_id = frame.delivery_id
+        lease_id = frame.lease_id
+
+        existing = await self._state.record_received(frame)
+        if await self._handle_replayed_delivery(frame, existing):
+            return
 
         adapter = self._adapters.get(frame.target.harness)
         if adapter is None:

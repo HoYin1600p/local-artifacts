@@ -440,23 +440,17 @@ class _BaseArtifactClient:
             transport=options.get("transport"),
         )
 
-    @classmethod
-    def _build_from_config(
-        cls,
+    @staticmethod
+    def _resolve_from_config_args(
+        cls_name: str,
         config: ClientConfig | None,
         options: Mapping[str, Any],
-    ) -> Any:
-        _reject_unknown_kwargs(f"{cls.__name__}.from_config", options, _FROM_CONFIG_OPTION_KEYS)
+    ) -> tuple[str, str, dict[str, Any]]:
+        _reject_unknown_kwargs(f"{cls_name}.from_config", options, _FROM_CONFIG_OPTION_KEYS)
         cfg = config or ClientConfig.load()
-        return cls(
-            cfg.server_url,
-            cfg.agent_token,
-            timeout_sec=options.get("timeout_sec", 30.0),
-            max_retries=options.get("max_retries", 3),
-            retry_backoff_sec=options.get("retry_backoff_sec", 0.25),
-            transport=options.get("transport"),
-            bridge_db_path=cfg.bridge_db_path,
-        )
+        init_kwargs: dict[str, Any] = dict(options)
+        init_kwargs["bridge_db_path"] = cfg.bridge_db_path
+        return cfg.server_url, cfg.agent_token, init_kwargs
 
     def _next_retry_delay(self, attempt: int, status_code: int | None = None) -> float | None:
         """Return backoff delay in seconds (including ``0.0``), or ``None`` to stop retrying."""

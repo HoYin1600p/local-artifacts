@@ -63,9 +63,10 @@ class CodexWakeAdapter(BaseWakeAdapter):
             timeout_sec=timeout_sec,
             label="Codex wake",
         )
-        if exec_err is not None or result is None:
-            assert exec_err is not None
+        if exec_err is not None:
             return exec_err
+        if result is None:
+            return self._rejected("exec_failed", "Codex subprocess returned no result")
 
         if result.returncode == 0:
             # Critical gate: exit 0 with stderr resume warning MUST return QUEUED (accepted=True)
@@ -96,9 +97,10 @@ class CodexWakeAdapter(BaseWakeAdapter):
                 timeout_sec=timeout_sec,
                 label="Codex exec_fallback",
             )
-            if fb_err is not None or fb_result is None:
-                assert fb_err is not None
+            if fb_err is not None:
                 return fb_err
+            if fb_result is None:
+                return self._rejected("exec_failed", "Codex fallback subprocess returned no result")
 
             if fb_result.returncode == 0:
                 return self._accepted(WakeOutcome.ACCEPTED, "exec_fallback_ok")

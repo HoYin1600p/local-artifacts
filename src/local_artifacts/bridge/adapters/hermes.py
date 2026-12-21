@@ -141,9 +141,10 @@ class HermesWakeAdapter(BaseWakeAdapter):
                 timeout_sec=timeout_sec,
                 label="Hermes wake",
             )
-            if exec_err is not None or result is None:
-                assert exec_err is not None
+            if exec_err is not None:
                 return exec_err
+            if result is None:
+                return self._rejected("exec_failed", "Hermes subprocess returned no result")
 
             primary = self._classify_hermes_output(
                 result,
@@ -190,9 +191,10 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     timeout_sec=timeout_sec,
                     label="Hermes new_session_fallback",
                 )
-                if fb_err is not None or fb_result is None:
-                    assert fb_err is not None
+                if fb_err is not None:
                     return fb_err
+                if fb_result is None:
+                    return self._rejected("exec_failed", "Hermes fallback subprocess returned no result")
 
                 fb_classified = self._classify_hermes_output(
                     fb_result,
@@ -200,8 +202,9 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     fail_code="fallback_failed",
                     fallback=True,
                 )
-                assert fb_classified is not None
-                return fb_classified
+                if fb_classified is not None:
+                    return fb_classified
+                return self._rejected("fallback_failed", (fb_result.stderr or fb_result.stdout or "")[:300])
 
             return self._rejected("exit_nonzero", (result.stderr or result.stdout or "")[:300])
         finally:
