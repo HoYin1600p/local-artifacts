@@ -405,8 +405,13 @@
         return false;
       }
       var cursor = typeof meta.streamCursor === "number" ? meta.streamCursor : 0;
-      if (cursor > 0 && lastAppliedStreamCursor > 0 && cursor < lastAppliedStreamCursor) {
-        return true;
+      if (cursor > 0 && lastAppliedStreamCursor > 0) {
+        if (cursor < lastAppliedStreamCursor) {
+          return true;
+        }
+        if (cursor > lastAppliedStreamCursor) {
+          return false;
+        }
       }
       var req = typeof meta.reqSeq === "number" ? meta.reqSeq : 0;
       if (req > 0 && lastAppliedMediaReqSeq > 0 && req < lastAppliedMediaReqSeq) {
@@ -705,6 +710,8 @@
       if (typeof fetchMetaFn !== "function") {
         return;
       }
+      // Callers must always pair getGeneration() increments with onNewGeneration()
+      // so wakeInFlight/wakeQueued reset cleanly across iframe reloads.
       if (wakeInFlight) {
         wakeQueued = true;
         return;

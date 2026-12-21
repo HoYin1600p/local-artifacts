@@ -212,10 +212,15 @@ async def sync_superseded_workflow_in_tx(
 
     Returns the new ``workflow_status`` string when updated, or ``None`` if unchanged.
     """
-    if not art_row["latest_delivery_id"]:
+    latest_dlv_id = art_row["latest_delivery_id"]
+    if not latest_dlv_id:
         return None
-    latest_status = await read_latest_delivery_status(conn, art_row)
-    if latest_status != DeliveryStatus.SUPERSEDED.value:
+    cur = await conn.execute(
+        "SELECT status FROM deliveries WHERE delivery_id = ?",
+        (latest_dlv_id,),
+    )
+    drow = await cur.fetchone()
+    if drow is None or str(drow["status"]) != DeliveryStatus.SUPERSEDED.value:
         return None
     prev_wf = str(art_row["workflow_status"])
     if prev_wf == WorkflowStatus.PENDING_AGENT.value:

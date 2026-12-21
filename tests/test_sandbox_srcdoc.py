@@ -507,6 +507,7 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
         static_dir / "host-hub.js",
         static_dir / "host-lightbox.js",
         static_dir / "host-viewer-sync.js",
+        static_dir / "host-viewer-ui.js",
         static_dir / "host-viewer.js",
         static_dir / "login.js",
         static_dir / "sdk" / "artifact-bridge-activity.js",

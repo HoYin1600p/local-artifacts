@@ -414,8 +414,12 @@ def _update_json_mcp_config(
 
     data["mcpServers"] = updated_servers
     bak, note = _save_json_object(config_path, data, dry_run=opts.dry_run)
-    action = "Removed" if opts.uninstall else "Configured"
-    return True, bak, f"{action} '{SERVER_ENTRY_NAME}' in {config_path}", note
+    action_msg = (
+        f"Removed '{SERVER_ENTRY_NAME}' from {config_path}"
+        if opts.uninstall
+        else f"Configured '{SERVER_ENTRY_NAME}' in {config_path}"
+    )
+    return True, bak, action_msg, note
 
 
 def _update_toml_mcp_config(
@@ -450,11 +454,15 @@ def _update_toml_mcp_config(
         data["mcp_servers"] = updated_servers
     new_text = tomli_w.dumps(data) if data else ""
     bak, symlink_note = _backup_and_write_text(config_path, new_text, dry_run=opts.dry_run)
-    action = "Removed" if opts.uninstall else "Configured"
+    action_msg = (
+        f"Removed '{SERVER_ENTRY_NAME}' from {config_path}"
+        if opts.uninstall
+        else f"Configured '{SERVER_ENTRY_NAME}' in {config_path}"
+    )
     return (
         True,
         bak,
-        f"{action} '{SERVER_ENTRY_NAME}' in {config_path}",
+        action_msg,
         _join_warnings(symlink_note, comment_note),
     )
 
