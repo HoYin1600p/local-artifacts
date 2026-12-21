@@ -623,7 +623,8 @@ async def test_dispatcher_inject_source_provenance_retries_and_hook_dedup(
     )
 
     try:
-        # (a) Retryable rejection keeps hook empty during backoff, and Attempt 2 actually wakes
+        # (a) Retryable rejection resets row to pending so hooks pick it up in busy sessions;
+        #     if no hook claims it before retry, Attempt 2 still wakes normally.
         outcomes["evt_r1"] = [
             WakeResult(outcome=WakeOutcome.REJECTED, retryable=True, diagnostic_code="paused_behind_turn"),
             WakeResult(outcome=WakeOutcome.ACCEPTED, accepted=True, diagnostic_code="ok"),
@@ -633,15 +634,30 @@ async def test_dispatcher_inject_source_provenance_retries_and_hook_dedup(
         )
         assert wake_calls["evt_r1"] == 1
         assert nacks[0]["retryable"] is True
-        hook_ev, _ = claim_pending_inbox_events("hermes", "hm-r", db_path=db_path)
-        assert hook_ev == []
-
         await dispatcher.dispatch(
             _make_frame(Harness.HERMES, delivery_id="dlv_r2", event_id="evt_r1", session_id="hm-r", attempt=2)
         )
         assert wake_calls["evt_r1"] == 2
         assert acks[-1]["delivery_id"] == "dlv_r2"
         assert acks[-1]["outcome"] == WakeOutcome.ACCEPTED
+
+        # (a2) Retryable rejection -> hook claims while busy -> Attempt 2 skips wake with ACK(QUEUED)
+        outcomes["evt_r_hook"] = [
+            WakeResult(outcome=WakeOutcome.REJECTED, retryable=True, diagnostic_code="paused_behind_turn"),
+        ]
+        await dispatcher.dispatch(
+            _make_frame(Harness.HERMES, delivery_id="dlv_rh1", event_id="evt_r_hook", session_id="hm-rh", attempt=1)
+        )
+        assert wake_calls["evt_r_hook"] == 1
+        hook_ev, _ = claim_pending_inbox_events("hermes", "hm-rh", db_path=db_path)
+        assert [e["event_id"] for e in hook_ev] == ["evt_r_hook"]
+        assert hook_ev[0]["inject_source"] == "hook"
+        await dispatcher.dispatch(
+            _make_frame(Harness.HERMES, delivery_id="dlv_rh2", event_id="evt_r_hook", session_id="hm-rh", attempt=2)
+        )
+        assert wake_calls["evt_r_hook"] == 1
+        assert acks[-1]["delivery_id"] == "dlv_rh2"
+        assert acks[-1]["outcome"] == WakeOutcome.QUEUED
 
         # (b) Real hook claim (inject_source='hook') skips wake on both attempt=1 and attempt=2
         for attempt_num, dlv_id, evt_id in ((1, "dlv_h1", "evt_h1"), (2, "dlv_h2", "evt_h2")):

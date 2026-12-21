@@ -222,6 +222,15 @@ class BridgeStateStore:
             inbox_cols = {row["name"] for row in await cur.fetchall()}
         if "inject_source" not in inbox_cols:
             await conn.execute("ALTER TABLE session_inbox ADD COLUMN inject_source TEXT")
+            await conn.execute(
+                """
+                UPDATE session_inbox
+                SET inject_source = 'hook'
+                WHERE injected_at_ms IS NOT NULL
+                  AND acked_at_ms IS NULL
+                  AND inject_source IS NULL
+                """
+            )
         now_ms = self._clock.now_ms()
         await conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)",

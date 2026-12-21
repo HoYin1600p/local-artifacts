@@ -476,8 +476,7 @@ class DeliveryDispatcher:
             )
             on_closed = str((frame.target.fallback_target or {}).get("on_closed", "notify_only"))
             if (
-                not result.retryable
-                and on_closed == "notify_only"
+                on_closed == "notify_only"
                 and reset_expected_ts is not None
                 and result.diagnostic_code
                 not in {
