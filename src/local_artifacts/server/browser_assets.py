@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import mimetypes
 import re
@@ -41,6 +42,32 @@ _FAVICON_SVG = (
     '<path d="M9 11h14v3H9zm0 6h10v3H9z" fill="#ffffff"/>'
     "</svg>"
 )
+
+_ASSET_VERSION_SUFFIXES = frozenset({".css", ".js", ".mjs"})
+
+
+def _compute_static_asset_version() -> str:
+    """Compute a deterministic short SHA-256 hash over static CSS/JS files."""
+    digest = hashlib.sha256()
+    if _STATIC_DIR.is_dir():
+        assets = sorted(
+            (p for p in _STATIC_DIR.rglob("*") if p.is_file() and p.suffix.lower() in _ASSET_VERSION_SUFFIXES),
+            key=lambda p: p.relative_to(_STATIC_DIR).as_posix(),
+        )
+        for asset in assets:
+            rel = asset.relative_to(_STATIC_DIR).as_posix().encode("utf-8")
+            digest.update(rel)
+            digest.update(b"\0")
+            digest.update(asset.read_bytes())
+            digest.update(b"\0")
+    return digest.hexdigest()[:10]
+
+
+def _get_asset_version() -> str:
+    return _compute_static_asset_version()
+
+
+ASSET_V = _compute_static_asset_version()
 
 
 def _read_template(name: str) -> str:
@@ -198,6 +225,7 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
                 "USER_LABEL": html.escape(subject),
                 "HOST_CONFIG_JSON": escape_script_json(host_cfg),
                 "THEME": _resolve_theme_cookie(request),
+                "ASSET_V": ASSET_V,
             },
         )
         return HTMLResponse(rendered, headers=_security_headers_for_strict_html(public_origin))
@@ -231,6 +259,7 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
                 "ARTIFACT_TITLE": html.escape(full.artifact.title),
                 "HOST_CONFIG_JSON": escape_script_json(host_cfg),
                 "THEME": _resolve_theme_cookie(request),
+                "ASSET_V": ASSET_V,
             },
         )
         return HTMLResponse(

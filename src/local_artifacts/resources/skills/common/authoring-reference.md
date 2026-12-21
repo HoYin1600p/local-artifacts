@@ -77,6 +77,17 @@ Subscribes to authoritative state updates (for example after an agent `state_pat
 - Handler receives `{ state, stateRevision, source }`.
 - Returns an unsubscribe function.
 
+### `getMedia() -> MediaItem[]`
+Returns a synchronous deep clone of the artifact's current media attachments (seeded from bootstrap and updated live on `artifact.media_changed` events).
+- Each item exposes `{ media_id, artifact_id, filename, mime_type, size_bytes, sha256, src, url, width, height, duration_ms, created_at_ms }`.
+- **`src` vs `url` semantics:** `src` is the canonical tokenless path (`/media/<artifact_id>/<media_id>`) and is safe to persist in artifact state. `url` is an ephemeral resolved capability URL (with `?mt=` in `bearer_only` mode) for immediate rendering only. **Always persist `media_id` or `src` — never persist full resolved objects or URLs containing `?mt=`.**
+
+### `onMediaChanged(handler) -> unsubscribeFn`
+Subscribes to live media uploads, deletions, and sync snapshots without reloading the iframe HTML.
+- Handler receives a deep-cloned `{ media, action, mediaId, timestamp }` payload (`action` is `"uploaded"`, `"deleted"`, or `"sync"`).
+- When the host rotates the capability token alongside a media update, the SDK updates its private `mediaToken` and re-normalizes `currentMedia` **before** invoking subscribers (without mutating existing playing `<video>` DOM URLs).
+- Returns an unsubscribe function.
+
 ### `onBeforeReload(handler) -> unsubscribeFn`
 Called before the host reloads the iframe for a new HTML version, giving you a chance to flush pending UI state or clean up timers.
 - Returns an unsubscribe function.
@@ -100,7 +111,13 @@ Opens the trusted host-owned fullscreen lightbox viewer (zoom/pan, keyboard/swip
 Resolves a same-artifact media target (`<media_id>`, `<media_id>.<ext>`, `/media/<artifact_id>/...`, or `<public_origin>/media/<artifact_id>/...`) to a capability URL carrying the current `?mt=` token when applicable. Does **not** resolve `media:<alias>` placeholders — those are substituted server-side during publish/update.
 
 ### `refreshMediaToken() -> Promise<string>`
-Requests a fresh `?mt=` capability token from the host (`POST /api/v1/browser/artifacts/{artifact_id}/media-token`) for long-lived `bearer_only` tabs, updates the private token used by `mediaUrl(...)` and `openLightbox(...)`, and resolves with the refreshed token string.
+Requests a fresh `?mt=` capability token from the host (`POST /api/v1/browser/artifacts/{artifact_id}/media-token`) for long-lived `bearer_only` tabs, updates the private token used by `mediaUrl(...)`, `getMedia()`, and `openLightbox(...)`, and resolves with the refreshed token string. Token rotation is monotonic — older expiring tokens never overwrite a newer active token, and `mediaToken` is never exposed on `getMeta()`.
+
+### Smart HTML Auto-Reload Guard
+When a newer HTML version is published while an artifact is open, the host automatically checks whether it is safe to reload without disrupting the user:
+- Auto-reload proceeds **only** when the artifact is `CLEAN` (no unsaved edits, not saving, not in conflict), viewing `"latest"`, no submit confirmation or submit request is in flight, the lightbox is closed, no editable host or iframe input is focused, no `<video>`/`<audio>` element is actively playing, and both host and iframe have been idle for at least `1500ms`.
+- Immediately before auto-reloading, the host sends an on-demand activity check (`host.query_activity` -> `bridge.activity_reply`) to confirm live focus, media playback, and recent interaction age inside the iframe.
+- If any guard condition blocks auto-reload, the host leaves the current frame untouched and displays a non-destructive **"Update available — Reload"** banner.
 
 ## Disk-Backed Media Workflow (Zero-Base64)
 
@@ -126,6 +143,104 @@ Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact
   - Auto-lightbox automatically skips images with `data-no-lightbox`, `onclick`, `role="button"`, or `tabindex` (other than `tabindex="-1"`), as well as images inside `[onclick]`, `[role="button"]`, `[tabindex]:not([tabindex="-1"])`, `a[href]`, `button`, `summary`, `label`, `input`, `select`, or `textarea` — unless `data-lightbox` is explicitly set.
   - Add `data-lightbox-group="<group-name>"` to group related images into a navigable gallery.
   - Call `ArtifactBridge.openLightbox({ items, index })` to launch the lightbox programmatically.
+
+### Live-Appending Media Gallery + Feedback Pattern
+For streaming image/video generation or review galleries where new clips arrive while the user is watching or commenting, reconcile DOM nodes by `media_id` instead of re-rendering the entire container or replacing HTML. That keeps existing `<video controls playsinline>` elements playing smoothly and preserves scroll position:
+
+```js
+(function () {
+  const bridge = window.ArtifactBridge;
+  const gallery = document.getElementById("gallery");
+  const cardsById = new Map();
+  let feedback = (bridge.getState().feedback && typeof bridge.getState().feedback === "object")
+    ? bridge.getState().feedback
+    : {};
+
+  function applyFeedbackToCard(mediaId, card) {
+    const note = card.querySelector("textarea");
+    const entry = feedback[mediaId] || {};
+    if (note && document.activeElement !== note) {
+      note.value = typeof entry.note === "string" ? entry.note : "";
+    }
+  }
+
+  function reconcileGallery(items) {
+    const seen = new Set();
+    for (const item of items) {
+      const id = item.media_id;
+      if (!id) continue;
+      seen.add(id);
+      let card = cardsById.get(id);
+      if (!card) {
+        card = document.createElement("article");
+        card.dataset.mediaId = id;
+        const isVideo = item.mime_type.indexOf("video/") === 0;
+        const mediaEl = document.createElement(isVideo ? "video" : "img");
+        if (isVideo) {
+          mediaEl.controls = true;
+          mediaEl.playsInline = true;
+        } else {
+          mediaEl.setAttribute("data-lightbox-group", "live-gallery");
+          mediaEl.alt = item.filename || id;
+        }
+        // Render from ephemeral item.url; persist only item.media_id / item.src in state.
+        mediaEl.src = item.url || bridge.mediaUrl(item.src);
+
+        const note = document.createElement("textarea");
+        note.placeholder = "Notes for " + (item.filename || id) + "...";
+        note.addEventListener("input", () => {
+          const nextEntry = { src: item.src, note: note.value };
+          feedback[id] = nextEntry;
+          bridge.setDirty(true);
+          bridge.saveState({ feedback: { [id]: nextEntry } }, { merge: true }).then(() => {
+            bridge.setDirty(false);
+          }).catch(() => {});
+        });
+
+        card.appendChild(mediaEl);
+        card.appendChild(note);
+        cardsById.set(id, card);
+        gallery.appendChild(card);
+      }
+      applyFeedbackToCard(id, card);
+    }
+
+    for (const [id, card] of cardsById.entries()) {
+      if (!seen.has(id)) {
+        const video = card.querySelector("video");
+        if (video) {
+          video.pause();
+          video.removeAttribute("src");
+          video.load();
+        }
+        card.remove();
+        cardsById.delete(id);
+      }
+    }
+  }
+
+  reconcileGallery(bridge.getMedia());
+
+  bridge.onMediaChanged((evt) => {
+    if (evt && Array.isArray(evt.media)) {
+      reconcileGallery(evt.media);
+    }
+  });
+
+  bridge.onStateChanged((evt) => {
+    if (evt && evt.state && typeof evt.state.feedback === "object" && evt.state.feedback) {
+      feedback = evt.state.feedback;
+      for (const [id, card] of cardsById.entries()) {
+        applyFeedbackToCard(id, card);
+      }
+    }
+  });
+
+  bridge.ready();
+})();
+```
+
+Pair live media uploads with `update_artifact(..., state_patch=...)` on the agent side: the gallery appends new clips cleanly through `onMediaChanged`, updates notes/status metadata through `onStateChanged`, and preserves user drafts through `saveState(..., { merge: true })`.
 
 ## Push Modes: `explicit_submit` vs `debounced_live`
 

@@ -29,6 +29,7 @@ from local_artifacts.core.errors import LocalArtifactsError
 from local_artifacts.core.models import (
     ArtifactFullResponse,
     ArtifactListResponse,
+    ArtifactMediaRecord,
     ArtifactSummary,
     BrowserEventCreateRequest,
     BrowserEventResponse,
@@ -37,6 +38,7 @@ from local_artifacts.core.models import (
     DeliveryRecord,
     FallbackTarget,
 )
+from local_artifacts.core.protocol import SSE_MEDIA_CHANGED
 from local_artifacts.core.security import (
     rfc7396_merge_patch,
     sign_csrf_token,
@@ -139,6 +141,7 @@ class FakeArtifactRepo:
         self.last_mutation_id: str | None = None
         self.deleted_ids: list[str] = []
         self.include_events_calls: list[bool] = []
+        self.media: list[ArtifactMediaRecord] = []
         self.stream_cursor: int = 0
         self.latest_delivery: DeliveryRecord | None = DeliveryRecord(
             delivery_id="del_secret_check",
@@ -192,6 +195,7 @@ class FakeArtifactRepo:
             state_revision=self.state_revision,
             latest_delivery=self.latest_delivery,
             versions=[self.summary.version],
+            media=list(self.media),
             stream_cursor=self.stream_cursor,
         )
 
@@ -1106,3 +1110,221 @@ async def test_sse_overflow_emits_single_reset_and_caps_streams(
         for t in tasks:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(t, timeout=1.0)
+
+
+def _sample_media_record(
+    artifact_id: str = "art_demo",
+    media_id: str = "med_0123456789abcdef",
+    filename: str = "clip.png",
+    size_bytes: int = 1234,
+    created_at_ms: int = 1000,
+) -> ArtifactMediaRecord:
+    src = f"/media/{artifact_id}/{media_id}"
+    return ArtifactMediaRecord(
+        media_id=media_id,
+        artifact_id=artifact_id,
+        filename=filename,
+        mime_type="image/png",
+        size_bytes=size_bytes,
+        sha256="a" * 64,
+        src=src,
+        url=f"https://artifacts.example.ts.net{src}",
+        width=64,
+        height=48,
+        created_at_ms=created_at_ms,
+    )
+
+
+def _extract_bootstrap_json(srcdoc: str) -> dict[str, Any]:
+    marker = '<script id="la-bootstrap" type="application/json">'
+    start = srcdoc.index(marker) + len(marker)
+    end = srcdoc.index("</script>", start)
+    return json.loads(srcdoc[start:end])
+
+
+async def test_browser_media_meta_render_tailscale_and_auth(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+) -> None:
+    app, repo, *_ = _make_app(server_config, fake_clock)
+    repo.stream_cursor = 55
+    repo.media = [
+        _sample_media_record(filename="</script><img src=x>.png", size_bytes=100),
+        _sample_media_record(media_id="med_fedcba9876543210", filename="second.png", size_bytes=250),
+    ]
+    auth_hdr = {"Tailscale-User-Login": "alice@example.com"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=server_config.public_base_url) as client:
+        # Unauthenticated -> 401
+        r_unauth = await client.get("/api/v1/browser/artifacts/art_demo/media")
+        assert r_unauth.status_code == 401
+
+        # Missing / unpublished reservation -> 404
+        r_missing = await client.get("/api/v1/browser/artifacts/art_unpublished/media", headers=auth_hdr)
+        assert r_missing.status_code == 404
+
+        # GET /media returns security headers, tokenless items, and omits media_token in tailscale_header mode.
+        r_med = await client.get("/api/v1/browser/artifacts/art_demo/media", headers=auth_hdr)
+        assert r_med.status_code == 200
+        assert r_med.headers["cache-control"] == "no-store"
+        assert r_med.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in r_med.headers["content-security-policy"]
+        assert r_med.headers["x-content-type-options"] == "nosniff"
+        med_body = r_med.json()
+        assert med_body["artifact_id"] == "art_demo"
+        assert med_body["total_bytes"] == 350
+        assert med_body["stream_cursor"] == 55
+        assert len(med_body["items"]) == 2
+        assert "media_token" not in med_body
+        assert "media_token_expires_at" not in med_body
+        for item in med_body["items"]:
+            assert "?mt=" not in item["src"]
+            assert "?mt=" not in item["url"]
+
+        # GET /meta includes media and omits media_token in tailscale_header mode.
+        r_meta = await client.get("/api/v1/browser/artifacts/art_demo/meta", headers=auth_hdr)
+        assert r_meta.status_code == 200
+        meta_body = r_meta.json()
+        assert meta_body["media"] == med_body["items"]
+        assert "media_token" not in meta_body
+        assert "media_token_expires_at" not in meta_body
+
+        # GET /render includes media in JSON body and safely escaped in la-bootstrap.
+        r_ren = await client.get("/api/v1/browser/artifacts/art_demo/render", headers=auth_hdr)
+        assert r_ren.status_code == 200
+        ren_body = r_ren.json()
+        assert ren_body["media"] == med_body["items"]
+        bootstrap = _extract_bootstrap_json(ren_body["srcdoc"])
+        assert bootstrap["media"] == med_body["items"]
+        assert "</script><img src=x>" not in ren_body["srcdoc"]
+
+
+async def test_browser_media_meta_bearer_only_and_rejects_agent_token(
+    fake_clock: FakeClock,
+    tmp_path: Any,
+) -> None:
+    cfg = ServerConfig(
+        public_base_url="https://artifacts.example.ts.net",
+        db_path=tmp_path / "artifacts.db",
+        auth_mode=AuthMode.BEARER_ONLY,
+        browser_token="super-secret-browser-tok",
+        agent_token="super-secret-agent-tok",
+        csrf_secret="csrf-secret-value-0123456789abcdef",
+    )
+    app, repo, *_ = _make_app(cfg, fake_clock)
+    repo.media = [_sample_media_record()]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cfg.public_base_url) as client:
+        # Unauthenticated and agent-token calls rejected with 401.
+        assert (await client.get("/api/v1/browser/artifacts/art_demo/media")).status_code == 401
+        r_agent = await client.get(
+            "/api/v1/browser/artifacts/art_demo/media",
+            headers={"Authorization": f"Bearer {cfg.agent_token}"},
+        )
+        assert r_agent.status_code == 401
+
+        r_login = await client.post(
+            "/api/v1/browser/auth/session",
+            headers={"Origin": cfg.public_origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+            json={"token": cfg.browser_token},
+        )
+        assert r_login.status_code == 200
+
+        r_med = await client.get("/api/v1/browser/artifacts/art_demo/media")
+        assert r_med.status_code == 200
+        med_body = r_med.json()
+        tok = med_body["media_token"]
+        exp = med_body["media_token_expires_at"]
+        assert isinstance(exp, int)
+        assert verify_media_token(
+            cfg.csrf_secret,
+            "art_demo",
+            tok,
+            now_sec=fake_clock.now_ms() // 1000,
+            extra_secret=cfg.browser_token,
+        )
+        assert "?mt=" not in med_body["items"][0]["src"]
+        assert "?mt=" not in med_body["items"][0]["url"]
+
+        r_meta = await client.get("/api/v1/browser/artifacts/art_demo/meta")
+        assert r_meta.status_code == 200
+        meta_body = r_meta.json()
+        assert meta_body["media"] == med_body["items"]
+        assert meta_body["media_token"] == tok
+        assert meta_body["media_token_expires_at"] == exp
+
+        r_ren = await client.get("/api/v1/browser/artifacts/art_demo/render")
+        assert r_ren.status_code == 200
+        ren_body = r_ren.json()
+        assert ren_body["media"] == med_body["items"]
+        assert ren_body["media_token"] == tok
+        assert _extract_bootstrap_json(ren_body["srcdoc"])["media"] == med_body["items"]
+
+
+async def test_sse_emits_media_changed_live_catchup_and_artifact_filter(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+) -> None:
+    cfg = server_config.model_copy(update={"sse_heartbeat_interval_sec": 0.08})
+    app, _, changelog, pubsub, _ = _make_app(cfg, fake_clock)
+    changelog.entries.extend(
+        [
+            ChangeLogEntry(
+                change_seq=1,
+                artifact_id="art_demo",
+                change_type=SSE_MEDIA_CHANGED,
+                payload={"artifact_id": "art_demo", "action": "uploaded", "media_id": "med_0000000000000001"},
+                created_at_ms=10,
+            ),
+            ChangeLogEntry(
+                change_seq=2,
+                artifact_id="art_other",
+                change_type=SSE_MEDIA_CHANGED,
+                payload={"artifact_id": "art_other", "action": "uploaded", "media_id": "med_0000000000000002"},
+                created_at_ms=20,
+            ),
+        ]
+    )
+
+    def _inject_live_media() -> None:
+        changelog.on_read_hook = None
+        pubsub.publish(
+            ChangeLogEntry(
+                change_seq=3,
+                artifact_id="art_other",
+                change_type=SSE_MEDIA_CHANGED,
+                payload={"artifact_id": "art_other", "action": "deleted", "media_id": "med_0000000000000002"},
+                created_at_ms=30,
+            )
+        )
+        pubsub.publish(
+            ChangeLogEntry(
+                change_seq=4,
+                artifact_id="art_demo",
+                change_type=SSE_MEDIA_CHANGED,
+                payload={"artifact_id": "art_demo", "action": "deleted", "media_id": "med_0000000000000001"},
+                created_at_ms=40,
+            )
+        )
+
+    changelog.on_read_hook = _inject_live_media
+    received = await _collect_sse_events(
+        app,
+        "/api/v1/browser/stream",
+        query_string="after=0&artifact_id=art_demo",
+        headers={"Tailscale-User-Login": "alice@example.com"},
+        stop_when=lambda evs: any(ev == SSE_MEDIA_CHANGED and d.get("change_seq") == 4 for ev, d in evs),
+    )
+
+    media_evs = [(ev, d) for ev, d in received if ev == SSE_MEDIA_CHANGED]
+    assert [d["change_seq"] for _, d in media_evs] == [1, 4]
+    assert media_evs[0][1]["payload"] == {
+        "artifact_id": "art_demo",
+        "action": "uploaded",
+        "media_id": "med_0000000000000001",
+    }
+    assert media_evs[1][1]["payload"] == {
+        "artifact_id": "art_demo",
+        "action": "deleted",
+        "media_id": "med_0000000000000001",
+    }

@@ -203,9 +203,15 @@
     var source = null;
     var lastCursor = Number(handlers.initialCursor || 0);
     var lastHeartbeatAt = Date.now();
+    var staleHeartbeatMs =
+      typeof handlers.staleHeartbeatMs === "number" && handlers.staleHeartbeatMs > 0
+        ? handlers.staleHeartbeatMs
+        : STALE_HEARTBEAT_MS;
     var watchdogTimer = null;
     var closed = false;
     var paused = false;
+    var hasOpenedOnce = false;
+    var catchUpFiredForReconnect = false;
 
     function clearSource() {
       if (source) {
@@ -285,6 +291,7 @@
         "artifact.archived",
         "artifact.deleted",
         "artifact.state_changed",
+        "artifact.media_changed",
         "delivery.status",
       ].forEach(function (evName) {
         bindEvent(evName, function (data) {
@@ -295,13 +302,20 @@
       });
 
       source.onopen = function () {
+        var isNativeReconnect = hasOpenedOnce && !catchUpFiredForReconnect;
+        hasOpenedOnce = true;
+        catchUpFiredForReconnect = false;
         lastHeartbeatAt = Date.now();
         if (typeof handlers.onOpen === "function") {
           handlers.onOpen();
         }
+        if (isNativeReconnect && typeof handlers.onCatchUp === "function") {
+          handlers.onCatchUp(lastCursor);
+        }
       };
 
       source.onerror = function () {
+        catchUpFiredForReconnect = false;
         if (typeof handlers.onError === "function") {
           handlers.onError();
         }
@@ -313,6 +327,7 @@
         return;
       }
       paused = false;
+      catchUpFiredForReconnect = true;
       if (typeof handlers.onCatchUp === "function") {
         handlers.onCatchUp(lastCursor);
       }
@@ -327,26 +342,32 @@
         if (closed || paused || document.visibilityState === "hidden") {
           return;
         }
-        if (Date.now() - lastHeartbeatAt > STALE_HEARTBEAT_MS) {
+        if (Date.now() - lastHeartbeatAt > staleHeartbeatMs) {
           lastHeartbeatAt = Date.now();
           reconnectFresh();
         }
       }, 5000);
     }
 
+    function needsReconnect() {
+      if (paused || !source) {
+        return true;
+      }
+      if (source.readyState === EventSource.CLOSED) {
+        return true;
+      }
+      if (hasOpenedOnce && source.readyState === EventSource.CONNECTING) {
+        return true;
+      }
+      return Date.now() - lastHeartbeatAt > staleHeartbeatMs;
+    }
+
     function onVisibilityChange() {
       if (closed) {
         return;
       }
-      if (document.visibilityState === "visible") {
-        if (
-          paused ||
-          !source ||
-          source.readyState === EventSource.CLOSED ||
-          Date.now() - lastHeartbeatAt > STALE_HEARTBEAT_MS
-        ) {
-          reconnectFresh();
-        }
+      if (document.visibilityState === "visible" && needsReconnect()) {
+        reconnectFresh();
       }
     }
 
@@ -359,7 +380,7 @@
       if (closed) {
         return;
       }
-      if (paused || !source || source.readyState === EventSource.CLOSED) {
+      if (needsReconnect()) {
         reconnectFresh();
       }
     }

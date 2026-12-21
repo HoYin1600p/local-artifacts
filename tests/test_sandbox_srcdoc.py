@@ -14,6 +14,7 @@ import pytest
 from local_artifacts.server.sandbox import (
     FRAME_NONCE_PLACEHOLDER,
     HOST_NONCE_PLACEHOLDER,
+    SrcdocOptions,
     _StructuralArtifactParser,
     assemble_srcdoc,
     build_srcdoc_template,
@@ -505,6 +506,7 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
         static_dir / "host-common.js",
         static_dir / "host-hub.js",
         static_dir / "host-lightbox.js",
+        static_dir / "host-viewer-sync.js",
         static_dir / "host-viewer.js",
         static_dir / "login.js",
         static_dir / "sdk" / "artifact-bridge.js",
@@ -1056,3 +1058,547 @@ def test_python314_set_cdata_mode_kwargs_and_plaintext_guard(monkeypatch: pytest
     parser.set_cdata_mode("style", escapable=False)
     assert parser.cdata_elem == "style"
     assert captured == [("style", {"escapable": False})]
+
+
+def test_srcdoc_initial_media_escaped_and_options_typed() -> None:
+    origin = "https://artifacts.example.ts.net"
+    aid = "art_med_boot"
+    evil_name = "</script><script>alert(1)</script>.mp4"
+    media_items = [
+        {
+            "media_id": "med_0123456789abcdef",
+            "artifact_id": aid,
+            "filename": evil_name,
+            "mime_type": "video/mp4",
+            "size_bytes": 1024,
+            "sha256": "a" * 64,
+            "src": f"/media/{aid}/med_0123456789abcdef",
+            "url": f"/media/{aid}/med_0123456789abcdef",
+            "width": 1280,
+            "height": 720,
+            "duration_ms": 4000,
+            "created_at_ms": 1700000000000,
+        }
+    ]
+    opts: SrcdocOptions = {
+        "title": "Gallery",
+        "initial_media": media_items,
+        "media_token": None,
+    }
+    srcdoc = assemble_srcdoc(
+        "<p>Gallery</p>",
+        public_origin=origin,
+        artifact_id=aid,
+        version=1,
+        frame_nonce="fn_m",
+        host_nonce="hn_m",
+        **opts,
+    )
+    assert "</script><script>alert(1)" not in srcdoc
+    inspector = _HeadInspector()
+    inspector.feed(srcdoc)
+    assert inspector.bootstrap_json is not None
+    boot = json.loads(inspector.bootstrap_json)
+    assert boot["mediaToken"] == ""
+    assert boot["media"] == media_items
+
+    # Default omitted initial_media yields empty list.
+    default_srcdoc = assemble_srcdoc(
+        "<p>Empty</p>",
+        public_origin=origin,
+        artifact_id=aid,
+        version=1,
+        frame_nonce="fn_e",
+        host_nonce="hn_e",
+    )
+    inspector2 = _HeadInspector()
+    inspector2.feed(default_srcdoc)
+    assert inspector2.bootstrap_json is not None
+    assert json.loads(inspector2.bootstrap_json)["media"] == []
+
+
+def test_node_vm_sdk_media_revision_and_activity() -> None:
+    node = shutil.which("node")
+    assert node, "node is required for SDK VM tests"
+    static_dir = Path(__file__).resolve().parent.parent / "src" / "local_artifacts" / "server" / "static"
+    sdk_path = (static_dir / "sdk" / "artifact-bridge.js").as_posix()
+
+    js_harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const sdkCode = fs.readFileSync(process.env.LA_SDK_JS, "utf8");
+const origin = "https://artifacts.example.ts.net";
+const aid = "art_sdk2";
+const mid1 = "med_0123456789abcdef";
+const mid2 = "med_fedcba9876543210";
+
+// Fake controllable clock & timers
+let nowMs = 10000;
+let nextTimerId = 1;
+const timers = new Map();
+function FakeDate() {}
+FakeDate.now = () => nowMs;
+function fakeSetTimeout(fn, delay) {
+  const id = nextTimerId++;
+  timers.set(id, { id, fn, at: nowMs + Math.max(0, Number(delay || 0)) });
+  return id;
+}
+function fakeClearTimeout(id) {
+  timers.delete(id);
+}
+function advanceBy(ms) {
+  const target = nowMs + ms;
+  while (true) {
+    let soonest = null;
+    for (const entry of timers.values()) {
+      if (entry.at <= target && (!soonest || entry.at < soonest.at || (entry.at === soonest.at && entry.id < soonest.id))) {
+        soonest = entry;
+      }
+    }
+    if (!soonest) break;
+    timers.delete(soonest.id);
+    nowMs = soonest.at;
+    soonest.fn();
+  }
+  nowMs = target;
+}
+
+// Fake MutationObserver tracking active observers
+const observers = [];
+class FakeMutationObserver {
+  constructor(cb) {
+    this.cb = cb;
+    this.connected = false;
+    this.observedTarget = null;
+    this.disconnectCount = 0;
+    observers.push(this);
+  }
+  observe(target) {
+    this.connected = true;
+    this.observedTarget = target;
+  }
+  disconnect() {
+    this.connected = false;
+    this.disconnectCount += 1;
+  }
+  trigger() {
+    if (this.connected) this.cb([]);
+  }
+}
+
+const posted = [];
+const docListeners = { capture: new Map(), bubble: new Map() };
+const winListeners = new Map();
+let hasFocusFlag = true;
+const bootData = {
+  frameNonce: "fn_s2",
+  hostNonce: "hn_s2",
+  parentOrigin: origin,
+  mediaToken: "1000.tok1",
+  mediaTokenExpiresAt: 1000,
+  meta: {
+    artifactId: aid,
+    version: 3,
+    title: "Live Gallery",
+    pushMode: "explicit_submit",
+    debounceMs: 2000,
+    stateSchemaVersion: 1,
+    stateRevision: 5,
+    theme: "dark",
+  },
+  state: { step: 1, note: "initial" },
+  media: [
+    {
+      media_id: mid1,
+      artifact_id: aid,
+      filename: "clip1.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 2048,
+      sha256: "b".repeat(64),
+      src: `/media/${aid}/${mid1}?mt=stale_query`,
+      url: `${origin}/media/${aid}/${mid1}?mt=stale_query`,
+      width: 1920,
+      height: 1080,
+      duration_ms: 5000,
+      created_at_ms: 1700000000001,
+    },
+  ],
+};
+const bootEl = {
+  textContent: JSON.stringify(bootData),
+  parentNode: { removeChild() {} },
+};
+const docRoot = { tagName: "HTML", setAttribute() {} };
+const fakeDoc = {
+  readyState: "complete",
+  documentElement: docRoot,
+  activeElement: null,
+  hasFocus() { return hasFocusFlag; },
+  querySelector(sel) { return sel.includes("la-bootstrap") ? bootEl : null; },
+  querySelectorAll() { return []; },
+  addEventListener(ev, fn, useCapture) {
+    const bucket = useCapture ? docListeners.capture : docListeners.bubble;
+    if (!bucket.has(ev)) bucket.set(ev, []);
+    bucket.get(ev).push(fn);
+  },
+};
+const fakeWin = {
+  parent: { postMessage(msg, targetOrigin) { posted.push({ msg, targetOrigin }); } },
+  addEventListener(ev, fn) {
+    if (!winListeners.has(ev)) winListeners.set(ev, []);
+    winListeners.get(ev).push(fn);
+  },
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
+};
+fakeWin.window = fakeWin;
+
+function dispatchHost(data) {
+  for (const fn of winListeners.get("message") || []) {
+    fn({ source: fakeWin.parent, origin, data: { channel: "local-artifacts:v1", hostNonce: "hn_s2", ...data } });
+  }
+}
+function dispatchDocCapture(ev, target) {
+  for (const fn of docListeners.capture.get(ev) || []) {
+    fn({ type: ev, target, defaultPrevented: false });
+  }
+}
+function dispatchWin(ev) {
+  for (const fn of winListeners.get(ev) || []) {
+    fn({ type: ev });
+  }
+}
+
+vm.runInNewContext(sdkCode, {
+  window: fakeWin,
+  document: fakeDoc,
+  MutationObserver: FakeMutationObserver,
+  TextEncoder,
+  console,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
+  Promise,
+  Map,
+  Set,
+  Object,
+  JSON,
+  Date: FakeDate,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Error,
+  TypeError,
+});
+
+const bridge = sdkWinRef();
+function sdkWinRef() { return fakeWin.ArtifactBridge; }
+
+// 1. getMedia() initial bootstrap: canonical tokenless src, resolved url, fields preserved, deep clone isolation
+const m0 = bridge.getMedia();
+assert.equal(m0.length, 1);
+assert.equal(m0[0].media_id, mid1);
+assert.equal(m0[0].src, `/media/${aid}/${mid1}`);
+assert.equal(m0[0].url, `${origin}/media/${aid}/${mid1}?mt=1000.tok1`);
+assert.equal(m0[0].filename, "clip1.mp4");
+assert.equal(m0[0].mime_type, "video/mp4");
+assert.equal(m0[0].size_bytes, 2048);
+assert.equal(m0[0].width, 1920);
+assert.equal(m0[0].height, 1080);
+assert.equal(m0[0].duration_ms, 5000);
+assert.equal(m0[0].created_at_ms, 1700000000001);
+m0[0].filename = "MUTATED";
+assert.equal(bridge.getMedia()[0].filename, "clip1.mp4");
+assert.equal("mediaToken" in bridge.getMeta(), false);
+
+// 2. onMediaChanged() isolation, unsubscribe, and token applied FIRST before firing
+const received = [];
+const unsubThrow = bridge.onMediaChanged(() => { throw new Error("boom"); });
+const unsubOk = bridge.onMediaChanged((evt) => {
+  received.push(JSON.parse(JSON.stringify(evt)));
+  evt.media[0].filename = "HACKED";
+});
+const fakeVideoDom = { tagName: "VIDEO", src: m0[0].url, isConnected: true };
+dispatchHost({
+  type: "host.media_updated",
+  mediaToken: "2000.tok2",
+  mediaTokenExpiresAt: 2000,
+  action: "uploaded",
+  mediaId: mid2,
+  timestamp: 12345,
+  media: [
+    bootData.media[0],
+    { media_id: mid2, artifact_id: aid, filename: "clip2.png", mime_type: "image/png", size_bytes: 512, sha256: "c".repeat(64), src: `/media/${aid}/${mid2}?mt=old`, created_at_ms: 1700000000002 },
+  ],
+});
+assert.equal(received.length, 1);
+assert.equal(received[0].action, "uploaded");
+assert.equal(received[0].mediaId, mid2);
+assert.equal(received[0].timestamp, 12345);
+assert.equal(received[0].media.length, 2);
+// Token rotated BEFORE normalizing media!
+assert.equal(received[0].media[0].url, `${origin}/media/${aid}/${mid1}?mt=2000.tok2`);
+assert.equal(received[0].media[1].src, `/media/${aid}/${mid2}`);
+assert.equal(received[0].media[1].url, `${origin}/media/${aid}/${mid2}?mt=2000.tok2`);
+// Existing DOM video element URL must NOT be mutated
+assert.equal(fakeVideoDom.src, `${origin}/media/${aid}/${mid1}?mt=1000.tok1`);
+// Subscriber mutation did not leak
+assert.equal(bridge.getMedia()[0].filename, "clip1.mp4");
+unsubThrow();
+unsubOk();
+
+// 3. Monotonic mediaToken expiry: older expiresAt ignored on both host.media_token and host.media_updated
+dispatchHost({
+  type: "host.media_token",
+  ok: true,
+  mediaToken: "1500.older",
+  expiresAt: 1500,
+});
+assert.equal(bridge.mediaUrl(`${mid1}.mp4`), `${origin}/media/${aid}/${mid1}.mp4?mt=2000.tok2`);
+assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=2000.tok2`);
+
+dispatchHost({
+  type: "host.media_updated",
+  mediaToken: "1200.stale",
+  mediaTokenExpiresAt: 1200,
+  action: "sync",
+  media: [bootData.media[0]],
+});
+assert.equal(bridge.mediaUrl(`${mid1}.mp4`), `${origin}/media/${aid}/${mid1}.mp4?mt=2000.tok2`);
+assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=2000.tok2`);
+assert.equal("mediaToken" in bridge.getMeta(), false);
+
+// Newer expiresAt IS accepted
+dispatchHost({
+  type: "host.media_token",
+  ok: true,
+  mediaToken: "3000.newer",
+  expiresAt: 3000,
+});
+assert.equal(bridge.mediaUrl(`${mid1}.mp4`), `${origin}/media/${aid}/${mid1}.mp4?mt=3000.newer`);
+assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=3000.newer`);
+
+// 4. Monotonic stateRevision + conflict latch preservation
+(async () => {
+  posted.length = 0;
+  const stateEvents = [];
+  bridge.onStateChanged((e) => stateEvents.push(e));
+
+  // Start a save at revision 5
+  const savePromise = bridge.saveState({ step: 2 }, { merge: true });
+  await Promise.resolve();
+  const saveReq = posted.find((p) => p.msg.type === "bridge.save_state");
+  assert.ok(saveReq);
+  assert.equal(saveReq.msg.expectedRevision, 5);
+
+  // Authoritative state_updated rev 8 arrives BEFORE delayed save response rev 6
+  dispatchHost({
+    type: "host.state_updated",
+    stateRevision: 8,
+    state: { step: 8, authoritative: true },
+    source: "agent",
+  });
+  assert.equal(bridge.getState().step, 8);
+  assert.equal(bridge.getState().authoritative, true);
+  assert.equal(stateEvents.length, 1);
+
+  // Delayed save response arrives with older rev 6 and stale state
+  dispatchHost({
+    type: "host.response",
+    reqId: saveReq.msg.reqId,
+    ok: true,
+    stateRevision: 6,
+    state: { step: 2, stale: true },
+    result: { stateRevision: 6 },
+  });
+  const saveRes = await savePromise;
+  assert.equal(saveRes.stateRevision, 8);
+  assert.equal(bridge.getState().step, 8);
+  assert.equal(bridge.getState().authoritative, true);
+  assert.equal(bridge.getState().stale, undefined);
+
+  // Trigger conflict latch at rev 8
+  posted.length = 0;
+  const conflictSave = bridge.saveState({ step: 9 }, { merge: true });
+  await Promise.resolve();
+  const conflictReq = posted.find((p) => p.msg.type === "bridge.save_state");
+  dispatchHost({
+    type: "host.response",
+    reqId: conflictReq.msg.reqId,
+    ok: false,
+    code: "STATE_CONFLICT",
+    error: "Conflict",
+  });
+  await assert.rejects(conflictSave, /Conflict/);
+
+  // Older state_updated rev 7 must NOT clear conflict latch or regress state
+  dispatchHost({
+    type: "host.state_updated",
+    stateRevision: 7,
+    state: { step: 7 },
+    source: "stale",
+  });
+  assert.equal(bridge.getState().step, 8);
+  assert.equal(stateEvents.length, 1);
+  await assert.rejects(bridge.saveState({ step: 10 }, { merge: true }), /Conflict/);
+
+  // Authoritative rev 9 clears conflict latch
+  dispatchHost({
+    type: "host.state_updated",
+    stateRevision: 9,
+    state: { step: 9 },
+    source: "host",
+  });
+  assert.equal(bridge.getState().step, 9);
+  assert.equal(stateEvents.length, 2);
+
+  // 5. Activity tracking: editing elements (ignoring buttons/checkboxes/disabled/readOnly, focusout timeout, blur/focus)
+  const makeInput = (tag, props, attrs) => ({
+    tagName: tag,
+    ...props,
+    getAttribute(k) { return attrs && Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+  });
+  const activityMsgs = () => posted.filter((p) => p.msg.type === "bridge.activity").map((p) => p.msg);
+
+  posted.length = 0;
+  // Non-editable inputs must NOT set editing: true
+  for (const el of [
+    makeInput("INPUT", { type: "button" }),
+    makeInput("INPUT", { type: "submit" }),
+    makeInput("INPUT", { type: "reset" }),
+    makeInput("INPUT", { type: "checkbox" }),
+    makeInput("INPUT", { type: "radio" }),
+    makeInput("INPUT", { type: "image" }),
+    makeInput("INPUT", { type: "hidden" }),
+    makeInput("TEXTAREA", { disabled: true }),
+    makeInput("INPUT", { type: "text", readOnly: true }),
+    makeInput("DIV", { isContentEditable: false }, { contenteditable: "false" }),
+  ]) {
+    fakeDoc.activeElement = el;
+    dispatchDocCapture("focusin", el);
+  }
+  assert.equal(activityMsgs().length, 0);
+
+  // Editable elements DO emit editing: true immediately
+  const textarea = makeInput("TEXTAREA", {});
+  fakeDoc.activeElement = textarea;
+  dispatchDocCapture("focusin", textarea);
+  assert.equal(activityMsgs().length, 1);
+  assert.equal(activityMsgs()[0].editing, true);
+
+  // window blur transitions editing -> false immediately (when hasFocus reflects false)
+  hasFocusFlag = false;
+  dispatchWin("blur");
+  assert.equal(activityMsgs().length, 2);
+  assert.equal(activityMsgs()[1].editing, false);
+
+  // window focus restores editing -> true immediately
+  hasFocusFlag = true;
+  dispatchWin("focus");
+  assert.equal(activityMsgs().length, 3);
+  assert.equal(activityMsgs()[2].editing, true);
+
+  // focusout defers check via setTimeout(0)
+  fakeDoc.activeElement = null;
+  dispatchDocCapture("focusout", textarea);
+  assert.equal(activityMsgs().length, 3);
+  advanceBy(0);
+  assert.equal(activityMsgs().length, 4);
+  assert.equal(activityMsgs()[3].editing, false);
+
+  // contenteditable="plaintext-only" and input without type are editable
+  const cePlain = makeInput("DIV", {}, { contenteditable: "plaintext-only" });
+  fakeDoc.activeElement = cePlain;
+  dispatchDocCapture("focusin", cePlain);
+  assert.equal(activityMsgs().at(-1).editing, true);
+  fakeDoc.activeElement = null;
+  dispatchDocCapture("focusout", cePlain);
+  advanceBy(0);
+  assert.equal(activityMsgs().at(-1).editing, false);
+
+  const plainInput = makeInput("INPUT", {});
+  fakeDoc.activeElement = plainInput;
+  dispatchDocCapture("focusin", plainInput);
+  assert.equal(activityMsgs().at(-1).editing, true);
+  fakeDoc.activeElement = null;
+  dispatchDocCapture("focusout", plainInput);
+  advanceBy(0);
+  assert.equal(activityMsgs().at(-1).editing, false);
+
+  // 6. Playback tracking + MutationObserver only attached while activeMediaEls.size > 0
+  assert.equal(observers.length, 0);
+  const vid = { tagName: "VIDEO", isConnected: true };
+  dispatchDocCapture("play", vid);
+  assert.equal(observers.length, 1);
+  assert.equal(observers[0].connected, true);
+  assert.equal(observers[0].observedTarget, docRoot);
+  assert.equal(activityMsgs().at(-1).playingMedia, true);
+
+  // Pause disconnects observer immediately
+  dispatchDocCapture("pause", vid);
+  assert.equal(observers[0].connected, false);
+  assert.equal(activityMsgs().at(-1).playingMedia, false);
+
+  // Play again, detach element, MutationObserver prunes & disconnects immediately
+  dispatchDocCapture("playing", vid);
+  const activeObs = observers[observers.length - 1];
+  assert.equal(activeObs.connected, true);
+  assert.equal(activityMsgs().at(-1).playingMedia, true);
+  vid.isConnected = false;
+  activeObs.trigger();
+  assert.equal(activeObs.connected, false);
+  assert.equal(activityMsgs().at(-1).playingMedia, false);
+
+  // 7. Leading + trailing 1000ms interaction throttle
+  advanceBy(2000);
+  posted.length = 0;
+  dispatchDocCapture("pointerdown", {});
+  assert.equal(activityMsgs().length, 1);
+  assert.equal(activityMsgs()[0].lastInteractionAgeMs, 0);
+
+  advanceBy(200);
+  dispatchDocCapture("keydown", {});
+  advanceBy(400);
+  dispatchDocCapture("input", {});
+  // Still inside 1000ms window -> no mid-burst emit
+  assert.equal(activityMsgs().length, 1);
+
+  // Remaining 400ms fires trailing edge with age = 400ms from last interaction (input at +600)
+  advanceBy(400);
+  assert.equal(activityMsgs().length, 2);
+  assert.equal(activityMsgs()[1].lastInteractionAgeMs, 400);
+
+  // 8. host.query_activity -> bridge.activity_reply computed live on demand (re-prunes detached video!)
+  const aud = { tagName: "AUDIO", isConnected: true };
+  dispatchDocCapture("play", aud);
+  aud.isConnected = false; // detached BEFORE observer fires!
+  fakeDoc.activeElement = textarea;
+  hasFocusFlag = true;
+  advanceBy(250);
+  posted.length = 0;
+  dispatchHost({ type: "host.query_activity", reqId: "qa_42" });
+  const reply = posted.find((p) => p.msg.type === "bridge.activity_reply");
+  assert.ok(reply);
+  assert.equal(reply.msg.reqId, "qa_42");
+  assert.equal(reply.msg.editing, true);
+  assert.equal(reply.msg.playingMedia, false);
+  assert.equal(reply.msg.lastInteractionAgeMs, 650);
+
+  console.log("ALL_SDK_V1_1_EXT_TESTS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node, "-e", js_harness],
+        env={**dict(__import__("os").environ), "LA_SDK_JS": sdk_path},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ALL_SDK_V1_1_EXT_TESTS_OK" in proc.stdout

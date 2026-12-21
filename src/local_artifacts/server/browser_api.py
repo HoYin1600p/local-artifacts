@@ -144,6 +144,24 @@ def _dump_delivery_for_browser(delivery: Any) -> dict[str, Any] | None:
     return delivery.model_dump(mode="json", exclude={"fallback_target"})
 
 
+def _build_browser_media_payload(full: Any, config: Any, clock: Any) -> dict[str, Any]:
+    """Build browser media listing payload with bearer-only capability token."""
+    items = [m.model_dump(mode="json") for m in full.media]
+    payload: dict[str, Any] = {
+        "artifact_id": full.artifact.artifact_id,
+        "total_bytes": sum(m.size_bytes for m in full.media),
+        "items": items,
+        "stream_cursor": full.stream_cursor,
+    }
+    if config.auth_mode == AuthMode.BEARER_ONLY:
+        media_token, media_token_exp = _mint_media_token(
+            config, full.artifact.artifact_id, clock
+        )
+        payload["media_token"] = media_token
+        payload["media_token_expires_at"] = media_token_exp
+    return payload
+
+
 async def _read_bounded_bytes(request: Request, max_bytes: int = MAX_PAYLOAD_BYTES) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length and content_length.strip().isdigit() and int(content_length.strip()) > max_bytes:
@@ -282,6 +300,12 @@ def create_browser_api_router(
             }
         )
 
+    @router.get("/api/v1/browser/artifacts/{artifact_id}/media")
+    async def get_artifact_media(request: Request, artifact_id: str) -> JSONResponse:
+        _resolve_browser_user(request)
+        full = await _require_artifact(artifact_id)
+        return _json_response(_build_browser_media_payload(full, config, deps.clock))
+
     @router.get("/api/v1/browser/artifacts/{artifact_id}/meta")
     async def get_artifact_meta(request: Request, artifact_id: str) -> JSONResponse:
         _resolve_browser_user(request)
@@ -291,16 +315,22 @@ def create_browser_api_router(
             include_html=False,
             include_events=False,
         )
-        return _json_response(
-            {
-                "artifact": _enrich_summary(full.artifact, deps.bridges),
-                "state_revision": full.state_revision,
-                "draft_state": full.draft_state,
-                "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
-                "versions": full.versions,
-                "stream_cursor": full.stream_cursor,
-            }
-        )
+        meta_body: dict[str, Any] = {
+            "artifact": _enrich_summary(full.artifact, deps.bridges),
+            "state_revision": full.state_revision,
+            "draft_state": full.draft_state,
+            "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
+            "versions": full.versions,
+            "media": [m.model_dump(mode="json") for m in full.media],
+            "stream_cursor": full.stream_cursor,
+        }
+        if config.auth_mode == AuthMode.BEARER_ONLY:
+            media_token, media_token_exp = _mint_media_token(
+                config, full.artifact.artifact_id, deps.clock
+            )
+            meta_body["media_token"] = media_token
+            meta_body["media_token_expires_at"] = media_token_exp
+        return _json_response(meta_body)
 
     @router.get("/api/v1/browser/artifacts/{artifact_id}/state")
     async def get_artifact_state(request: Request, artifact_id: str) -> JSONResponse:
@@ -346,6 +376,7 @@ def create_browser_api_router(
         frame_nonce = generate_nonce(32)
         host_nonce = generate_nonce(32)
         rendered_version = parsed_version if parsed_version is not None else full.artifact.version
+        initial_media = [m.model_dump(mode="json") for m in full.media]
         media_token, media_token_exp = _mint_media_token(config, full.artifact.artifact_id, deps.clock)
         srcdoc = assemble_srcdoc(
             full.html or "",
@@ -357,6 +388,7 @@ def create_browser_api_router(
             title=full.artifact.title,
             libraries=full.libraries,
             initial_state=full.draft_state,
+            initial_media=initial_media,
             state_revision=full.state_revision,
             push_mode=full.artifact.push_mode.value,
             debounce_ms=full.artifact.debounce_ms,
@@ -375,6 +407,7 @@ def create_browser_api_router(
             "last_submitted_state": full.last_submitted_state,
             "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
             "versions": full.versions,
+            "media": initial_media,
             "stream_cursor": full.stream_cursor,
         }
         if media_token:

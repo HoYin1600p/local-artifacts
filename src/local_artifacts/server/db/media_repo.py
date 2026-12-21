@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
@@ -22,8 +23,10 @@ from local_artifacts.core.errors import LocalArtifactsError
 from local_artifacts.core.models import (
     ArtifactMediaListResponse,
     ArtifactMediaRecord,
+    ChangeLogEntry,
     ReserveArtifactResponse,
 )
+from local_artifacts.core.protocol import SSE_MEDIA_CHANGED
 from local_artifacts.core.security import MEDIA_ID_RE, generate_id, sha256_hex
 from local_artifacts.server.db.connection import _cancel_safe_rollback
 from local_artifacts.server.media_store import (
@@ -45,6 +48,8 @@ class MediaRepoMixin:
     media_dir: Path
     coordinator: MediaLifecycleCoordinator
     _gc_resume_after: str | None = None
+    _insert_change: Any
+    _emit_entries: Any
 
     def _row_to_media_row(self, row: aiosqlite.Row) -> MediaRow:
         return MediaRow(
@@ -173,6 +178,106 @@ class MediaRepoMixin:
         tot_bytes = int(tot_row["bytes"]) if tot_row is not None else 0
         return art_bytes, art_count, tot_bytes
 
+    async def _verify_media_owner_and_quotas_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        artifact_id: str,
+        size_bytes: int,
+        scoped_client_id: str | None,
+        now_ms: int,
+        max_artifact_bytes: int,
+        max_artifact_count: int,
+        max_total_bytes: int,
+    ) -> bool:
+        """Verify ownership and quotas inside a write transaction; return True if published."""
+        cur_a = await conn.execute(
+            "SELECT origin_client_id FROM artifacts WHERE artifact_id = ?",
+            (artifact_id,),
+        )
+        art_row = await cur_a.fetchone()
+        if art_row is not None:
+            is_published = True
+            owner_client_id = str(art_row["origin_client_id"] or "")
+        else:
+            cur_r = await conn.execute(
+                """
+                SELECT owner_client_id, expires_at_ms
+                FROM artifact_reservations
+                WHERE artifact_id = ?
+                """,
+                (artifact_id,),
+            )
+            res_row = await cur_r.fetchone()
+            if res_row is None or int(res_row["expires_at_ms"]) <= now_ms:
+                raise LocalArtifactsError(
+                    ErrorCode.ARTIFACT_NOT_FOUND,
+                    f"Artifact {artifact_id!r} not found.",
+                )
+            is_published = False
+            owner_client_id = str(res_row["owner_client_id"] or "")
+
+        if scoped_client_id is not None and owner_client_id != scoped_client_id:
+            raise LocalArtifactsError(
+                ErrorCode.FORBIDDEN_USER,
+                "Client-scoped agent token is not permitted to upload media to another client's artifact.",
+            )
+
+        cur_q_art = await conn.execute(
+            """
+            SELECT COALESCE(SUM(size_bytes), 0) AS bytes, COUNT(*) AS cnt
+            FROM artifact_media
+            WHERE artifact_id = ?
+            """,
+            (artifact_id,),
+        )
+        q_art = await cur_q_art.fetchone()
+        art_bytes = int(q_art["bytes"])
+        art_count = int(q_art["cnt"])
+
+        cur_q_tot = await conn.execute(
+            "SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM artifact_media"
+        )
+        q_tot = await cur_q_tot.fetchone()
+        tot_bytes = int(q_tot["bytes"])
+
+        if art_count + 1 > max_artifact_count:
+            raise LocalArtifactsError(
+                ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                f"Artifact media count limit exceeded ({art_count + 1} > {max_artifact_count}).",
+            )
+        if art_bytes + size_bytes > max_artifact_bytes:
+            raise LocalArtifactsError(
+                ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                f"Artifact media byte quota exceeded ({art_bytes + size_bytes} > {max_artifact_bytes}).",
+            )
+        if tot_bytes + size_bytes > max_total_bytes:
+            raise LocalArtifactsError(
+                ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                f"Global media byte quota exceeded ({tot_bytes + size_bytes} > {max_total_bytes}).",
+            )
+        return is_published
+
+    async def _record_media_change_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        artifact_id: str,
+        is_published: bool,
+        action: str,
+        media_id: str,
+        now_ms: int,
+    ) -> ChangeLogEntry | None:
+        if not is_published:
+            return None
+        return await self._insert_change(
+            conn,
+            artifact_id,
+            SSE_MEDIA_CHANGED,
+            {"artifact_id": artifact_id, "action": action, "media_id": media_id},
+            now_ms,
+        )
+
     async def insert_artifact_media(
         self,
         staged: StagedMediaFile,
@@ -192,6 +297,7 @@ class MediaRepoMixin:
         committed = False
         commit_uncertain = False
         replay_record: ArtifactMediaRecord | None = None
+        change_entry: ChangeLogEntry | None = None
 
         async with self.coordinator.lock():
             try:
@@ -212,69 +318,16 @@ class MediaRepoMixin:
                             begun = False
                             replay_record = ArtifactMediaRecord(**cached)
                         else:
-                            cur_a = await conn.execute(
-                                "SELECT origin_client_id FROM artifacts WHERE artifact_id = ?",
-                                (staged.artifact_id,),
+                            is_published = await self._verify_media_owner_and_quotas_in_tx(
+                                conn,
+                                artifact_id=staged.artifact_id,
+                                size_bytes=staged.size_bytes,
+                                scoped_client_id=scoped_client_id,
+                                now_ms=now_ms,
+                                max_artifact_bytes=max_artifact_bytes,
+                                max_artifact_count=max_artifact_count,
+                                max_total_bytes=max_total_bytes,
                             )
-                            art_row = await cur_a.fetchone()
-                            if art_row is not None:
-                                owner_client_id = str(art_row["origin_client_id"] or "")
-                            else:
-                                cur_r = await conn.execute(
-                                    """
-                                    SELECT owner_client_id, expires_at_ms
-                                    FROM artifact_reservations
-                                    WHERE artifact_id = ?
-                                    """,
-                                    (staged.artifact_id,),
-                                )
-                                res_row = await cur_r.fetchone()
-                                if res_row is None or int(res_row["expires_at_ms"]) <= now_ms:
-                                    raise LocalArtifactsError(
-                                        ErrorCode.ARTIFACT_NOT_FOUND,
-                                        f"Artifact {staged.artifact_id!r} not found.",
-                                    )
-                                owner_client_id = str(res_row["owner_client_id"] or "")
-
-                            if scoped_client_id is not None and owner_client_id != scoped_client_id:
-                                raise LocalArtifactsError(
-                                    ErrorCode.FORBIDDEN_USER,
-                                    "Client-scoped agent token is not permitted to upload media to another client's artifact.",
-                                )
-
-                            cur_q_art = await conn.execute(
-                                """
-                                SELECT COALESCE(SUM(size_bytes), 0) AS bytes, COUNT(*) AS cnt
-                                FROM artifact_media
-                                WHERE artifact_id = ?
-                                """,
-                                (staged.artifact_id,),
-                            )
-                            q_art = await cur_q_art.fetchone()
-                            art_bytes = int(q_art["bytes"])
-                            art_count = int(q_art["cnt"])
-
-                            cur_q_tot = await conn.execute(
-                                "SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM artifact_media"
-                            )
-                            q_tot = await cur_q_tot.fetchone()
-                            tot_bytes = int(q_tot["bytes"])
-
-                            if art_count + 1 > max_artifact_count:
-                                raise LocalArtifactsError(
-                                    ErrorCode.MEDIA_QUOTA_EXCEEDED,
-                                    f"Artifact media count limit exceeded ({art_count + 1} > {max_artifact_count}).",
-                                )
-                            if art_bytes + staged.size_bytes > max_artifact_bytes:
-                                raise LocalArtifactsError(
-                                    ErrorCode.MEDIA_QUOTA_EXCEEDED,
-                                    f"Artifact media byte quota exceeded ({art_bytes + staged.size_bytes} > {max_artifact_bytes}).",
-                                )
-                            if tot_bytes + staged.size_bytes > max_total_bytes:
-                                raise LocalArtifactsError(
-                                    ErrorCode.MEDIA_QUOTA_EXCEEDED,
-                                    f"Global media byte quota exceeded ({tot_bytes + staged.size_bytes} > {max_total_bytes}).",
-                                )
 
                             # Rename already-flushed/fsynced/closed .tmp file to final path (cancel-safe).
                             replace_task = asyncio.create_task(
@@ -334,6 +387,14 @@ class MediaRepoMixin:
                                 record.model_dump(mode="json"),
                                 now_ms,
                             )
+                            change_entry = await self._record_media_change_in_tx(
+                                conn,
+                                artifact_id=staged.artifact_id,
+                                is_published=is_published,
+                                action="uploaded",
+                                media_id=staged.media_id,
+                                now_ms=now_ms,
+                            )
 
                             # P0 #2: Cancellation-safe COMMIT — wait for worker task to settle so we know
                             # whether the commit landed before ever attempting filesystem compensation.
@@ -345,6 +406,8 @@ class MediaRepoMixin:
                             if commit_succeeded:
                                 begun = False
                                 committed = True
+                                if change_entry is not None:
+                                    self._emit_entries([change_entry])
                                 if commit_cancelled is not None:
                                     # CancelledError hit our await, NOT the SQLite COMMIT task itself,
                                     # which finished cleanly! Do NOT unlink final_path.
@@ -370,8 +433,10 @@ class MediaRepoMixin:
                         await self.coordinator.remove_file_safe(staged.tmp_path)
                     elif commit_uncertain:
                         # Favor recoverable orphan over missing committed media.
+                        verified_committed = False
                         try:
                             is_committed = await self._check_media_committed_shielded(staged.media_id)
+                            verified_committed = is_committed
                         except BaseException:  # noqa: BLE001 - P0 #2: retain file when outcome is uncertain
                             logger.warning(
                                 "Media commit outcome uncertain for %s; retaining %s for GC reconciliation.",
@@ -379,6 +444,8 @@ class MediaRepoMixin:
                                 staged.final_path,
                             )
                             is_committed = True
+                        if verified_committed and change_entry is not None:
+                            self._emit_entries([change_entry])
                         if not is_committed:
                             await self.coordinator.remove_file_safe(staged.final_path)
                     else:
@@ -444,6 +511,7 @@ class MediaRepoMixin:
 
         async with self.coordinator.lock():
             ext: str | None = None
+            change_entry: ChangeLogEntry | None = None
             async with self._transaction() as conn:
                 now_ms = self.clock.now_ms()
                 cached = await self._check_idempotency(
@@ -457,6 +525,7 @@ class MediaRepoMixin:
                     (artifact_id,),
                 )
                 art_row = await cur_a.fetchone()
+                is_published = art_row is not None
                 if art_row is not None:
                     owner_client_id = str(art_row["origin_client_id"] or "")
                 else:
@@ -501,7 +570,17 @@ class MediaRepoMixin:
                     {"ok": True, "artifact_id": artifact_id, "media_id": media_id, "deleted": True},
                     now_ms,
                 )
+                change_entry = await self._record_media_change_in_tx(
+                    conn,
+                    artifact_id=artifact_id,
+                    is_published=is_published,
+                    action="deleted",
+                    media_id=media_id,
+                    now_ms=now_ms,
+                )
 
+            if change_entry is not None:
+                self._emit_entries([change_entry])
             if ext is not None:
                 target = self._safe_media_file_path(artifact_id, media_id, ext)
                 await self.coordinator.remove_file_safe(target)

@@ -647,6 +647,8 @@ def test_skills_and_docs_media_workflow_contract() -> None:
         "data-lightbox-group",
         "openLightbox",
         "mediaUrl",
+        "getMedia",
+        "onMediaChanged",
         "404",
     )
     for path in skill_files:
@@ -658,6 +660,7 @@ def test_skills_and_docs_media_workflow_contract() -> None:
     assert "<data_dir>/media/" in readme
     assert "artifacts.db" in readme
     assert "one server process per SQLite DB + media directory" in readme
+    assert "artifact.media_changed" in readme
     for key in (
         "LOCAL_ARTIFACTS_MAX_MEDIA_BYTES",
         "LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_BYTES",
@@ -676,6 +679,9 @@ def test_skills_and_docs_media_workflow_contract() -> None:
     assert "onclick" in authoring_ref
     assert 'tabindex="-1"' in authoring_ref
     assert "data-lightbox" in authoring_ref
+    assert "Live-Appending Media Gallery + Feedback Pattern" in authoring_ref
+    assert "Smart HTML Auto-Reload Guard" in authoring_ref
+    assert "reconcile DOM nodes by `media_id`" in authoring_ref
 
 
 def test_windows_wait_bridge_process_exit_helper_behavior() -> None:

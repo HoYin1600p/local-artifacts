@@ -3,49 +3,54 @@
   "use strict";
 
   var host = window.LocalArtifactsHost;
-  if (!host || host.cfg.mode === "hub") {
-    return;
-  }
+  var sync = window.LAViewerSync;
+  if (!host || !sync || host.cfg.mode === "hub") return;
 
   var CHANNEL = host.CHANNEL;
   var MAX_MSG_BYTES = host.MAX_MSG_BYTES;
   var MAX_MSG_PER_SEC = host.MAX_MSG_PER_SEC;
+  var ACTIVITY_QUERY_TIMEOUT_MS = 150;
   var artifactId = String(host.cfg.artifactId || "");
+  var apiBase = "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId);
 
-  var iframe = document.getElementById("artifact-frame");
-  var titleEl = document.getElementById("artifact-title");
-  var statusBadgeEl = document.getElementById("artifact-status");
-  var lifeBadgeEl = document.getElementById("artifact-lifecycle");
-  var pushModeBadgeEl = document.getElementById("push-mode-badge");
-  var bridgeBadgeEl = document.getElementById("bridge-badge");
-  var versionBadgeEl = document.getElementById("version-badge");
-  var replyBanner = document.getElementById("reply-banner");
-  var replyText = document.getElementById("reply-text");
-  var dismissReplyBtn = document.getElementById("btn-dismiss-reply");
-  var updateBanner = document.getElementById("update-banner");
-  var updateText = document.getElementById("update-text");
-  var reloadBtn = document.getElementById("btn-reload-update");
-  var conflictBanner = document.getElementById("conflict-banner");
-  var conflictReloadBtn = document.getElementById("btn-conflict-reload");
-  var renderErrorBanner = document.getElementById("render-error-banner");
-  var renderErrorText = document.getElementById("render-error-text");
-  var renderRetryBtn = document.getElementById("btn-render-retry");
-  var confirmBanner = document.getElementById("confirm-banner");
-  var confirmText = document.getElementById("confirm-text");
-  var confirmSendBtn = document.getElementById("btn-confirm-send");
-  var confirmCancelBtn = document.getElementById("btn-confirm-cancel");
-  var autoConfirmToggle = document.getElementById("auto-confirm-toggle");
-  var retryBanner = document.getElementById("retry-banner");
-  var retryBtn = document.getElementById("btn-retry-delivery");
-  var archiveBtn = document.getElementById("btn-archive");
-  var deleteBtn = document.getElementById("btn-delete");
-  var moreMenuBtn = document.getElementById("btn-more-menu");
-  var mobileMenu = document.getElementById("mobile-menu");
-  var archiveBtnMobile = document.getElementById("btn-archive-mobile");
-  var deleteBtnMobile = document.getElementById("btn-delete-mobile");
-  var connStateEl = document.getElementById("viewer-conn");
+  function byId(id) { return document.getElementById(id); }
 
-  var lifecycleState = "BOOTING"; // BOOTING | READY | CLEAN | DIRTY | SAVING | UPDATE_AVAILABLE | CONFLICT
+  var els = {
+    iframe: byId("artifact-frame"),
+    title: byId("artifact-title"),
+    status: byId("artifact-status"),
+    life: byId("artifact-lifecycle"),
+    pushMode: byId("push-mode-badge"),
+    bridge: byId("bridge-badge"),
+    version: byId("version-badge"),
+    replyBanner: byId("reply-banner"),
+    replyText: byId("reply-text"),
+    dismissReply: byId("btn-dismiss-reply"),
+    updateBanner: byId("update-banner"),
+    updateText: byId("update-text"),
+    reloadBtn: byId("btn-reload-update"),
+    conflictBanner: byId("conflict-banner"),
+    conflictReload: byId("btn-conflict-reload"),
+    renderErrBanner: byId("render-error-banner"),
+    renderErrText: byId("render-error-text"),
+    renderRetry: byId("btn-render-retry"),
+    confirmBanner: byId("confirm-banner"),
+    confirmText: byId("confirm-text"),
+    confirmSend: byId("btn-confirm-send"),
+    confirmCancel: byId("btn-confirm-cancel"),
+    autoConfirm: byId("auto-confirm-toggle"),
+    retryBanner: byId("retry-banner"),
+    retryBtn: byId("btn-retry-delivery"),
+    archiveBtn: byId("btn-archive"),
+    deleteBtn: byId("btn-delete"),
+    moreMenuBtn: byId("btn-more-menu"),
+    mobileMenu: byId("mobile-menu"),
+    archiveMobile: byId("btn-archive-mobile"),
+    deleteMobile: byId("btn-delete-mobile"),
+    conn: byId("viewer-conn"),
+  };
+
+  var lifecycleState = "BOOTING";
   var frameNonce = "";
   var hostNonce = "";
   var frameBootstrapped = false;
@@ -57,28 +62,40 @@
   var pushMode = "explicit_submit";
   var originClientId = "";
   var latestDelivery = null;
+  var manualReloadRequired = false;
   var pendingUpdateVersion = null;
   var pendingSubmit = null;
+  var submitInFlight = false;
+  var deferredDuringSubmitVersion = null;
   var beforeReloadAckResolver = null;
   var lastHostInteractionAt = 0;
-  var msgTimestamps = [];
+  var hostInteractionGen = 0;
+  var frameInteractionGen = 0;
+  var frameEditing = false;
+  var framePlayingMedia = false;
+  var frameLastInteractionAt = 0;
+  var submitHostInteractionGen = 0;
+  var submitFrameInteractionGen = 0;
+  var pendingActivityQuery = null;
+  var activityQuerySeq = 0;
+  var initialMedia = [];
+  var initialTokenInfo = null;
+  var rateState = sync.createRateState();
   var dismissedReplyText = "";
   var recentMutationIds = [];
+  var viewerSse = null;
   var lightbox = window.LALightbox
-    ? window.LALightbox.create({
-        artifactId: artifactId,
-        origin: window.location.origin,
-      })
+    ? window.LALightbox.create({ artifactId: artifactId, origin: window.location.origin })
     : null;
 
+  function numOrDefault(val, fallback) {
+    return val !== undefined && val !== null ? Number(val) : fallback;
+  }
+
   function recordMutationId(id) {
-    if (!id) {
-      return;
-    }
+    if (!id) return;
     recentMutationIds.push(id);
-    if (recentMutationIds.length > 64) {
-      recentMutationIds.shift();
-    }
+    if (recentMutationIds.length > 64) recentMutationIds.shift();
   }
 
   function isSelfMutation(id) {
@@ -87,158 +104,182 @@
 
   function setHostState(next) {
     lifecycleState = next;
-    if (lifeBadgeEl) {
-      lifeBadgeEl.textContent = next;
-      lifeBadgeEl.className =
-        next === "CONFLICT"
-          ? "badge badge-err"
-          : next === "UPDATE_AVAILABLE" || next === "DIRTY"
-          ? "badge badge-warn"
-          : next === "SAVING" || next === "BOOTING"
-          ? "badge badge-info"
-          : "badge badge-ok";
-    }
+    if (!els.life) return;
+    els.life.textContent = next;
+    els.life.className = next === "CONFLICT" ? "badge badge-err"
+      : (next === "UPDATE_AVAILABLE" || next === "DIRTY") ? "badge badge-warn"
+      : (next === "SAVING" || next === "BOOTING") ? "badge badge-info" : "badge badge-ok";
   }
 
   function postToFrame(type, payload) {
-    if (!iframe || !iframe.contentWindow || !hostNonce) {
-      return;
-    }
-    var msg = Object.assign({}, payload || {}, {
-      channel: CHANNEL,
-      hostNonce: hostNonce,
-      type: type,
-    });
+    if (!els.iframe || !els.iframe.contentWindow || !hostNonce) return;
+    var msg = Object.assign({}, payload || {}, { channel: CHANNEL, hostNonce: hostNonce, type: type });
     // Opaque null-origin srcdoc iframes require "*" targetOrigin per WHATWG; per-load hostNonce authenticates messages.
-    iframe.contentWindow.postMessage(msg, "*"); // nosemgrep: javascript.browser.security.wildcard-postmessage-configuration.wildcard-postmessage-configuration
+    els.iframe.contentWindow.postMessage(msg, "*"); // nosemgrep: javascript.browser.security.wildcard-postmessage-configuration.wildcard-postmessage-configuration
   }
 
   function respondToFrame(reqId, ok, fields) {
-    if (!reqId) {
-      return;
-    }
-    postToFrame(
-      "host.response",
-      Object.assign({ reqId: reqId, ok: Boolean(ok) }, fields || {})
-    );
+    if (reqId) postToFrame("host.response", Object.assign({ reqId: reqId, ok: Boolean(ok) }, fields || {}));
   }
 
   function setRenderError(message) {
-    if (!renderErrorBanner) {
-      return;
-    }
-    if (!message) {
-      renderErrorBanner.hidden = true;
-      return;
-    }
-    if (renderErrorText) {
-      renderErrorText.textContent = message;
-    }
-    renderErrorBanner.hidden = false;
+    if (!els.renderErrBanner) return;
+    els.renderErrBanner.hidden = !message;
+    if (message && els.renderErrText) els.renderErrText.textContent = message;
   }
 
   function showReplyBanner(message) {
-    if (!message || !replyBanner || !replyText) {
-      return;
+    if (!message || !els.replyBanner || !els.replyText || message === dismissedReplyText) return;
+    els.replyText.textContent = message;
+    els.replyBanner.hidden = false;
+  }
+
+  function setManualReloadRequired(ver, customMessage) {
+    manualReloadRequired = true;
+    var parsedVer = Number(ver || latestVersion || 0);
+    if (parsedVer > 0) {
+      pendingUpdateVersion = pendingUpdateVersion === null ? parsedVer : Math.max(pendingUpdateVersion, parsedVer);
     }
-    if (message === dismissedReplyText) {
-      return;
+    if (lifecycleState === "CLEAN" || lifecycleState === "READY") setHostState("UPDATE_AVAILABLE");
+    if (els.updateBanner && els.updateText) {
+      els.updateText.textContent = customMessage || (pendingUpdateVersion
+        ? "Update available (v" + pendingUpdateVersion + ") — Reload when ready."
+        : "Update available — Reload when ready.");
+      els.updateBanner.hidden = false;
     }
-    replyText.textContent = message;
-    replyBanner.hidden = false;
   }
 
   function syncArchiveButtons(archived) {
     var label = archived ? "Unarchive" : "Archive";
     var flag = archived ? "1" : "0";
-    if (archiveBtn) {
-      archiveBtn.textContent = label;
-      archiveBtn.dataset.archived = flag;
-    }
-    if (archiveBtnMobile) {
-      archiveBtnMobile.textContent = label;
-      archiveBtnMobile.dataset.archived = flag;
-    }
+    if (els.archiveBtn) { els.archiveBtn.textContent = label; els.archiveBtn.dataset.archived = flag; }
+    if (els.archiveMobile) { els.archiveMobile.textContent = label; els.archiveMobile.dataset.archived = flag; }
   }
 
   function closeMobileMenu() {
-    if (mobileMenu) {
-      mobileMenu.hidden = true;
-    }
-    if (moreMenuBtn) {
-      moreMenuBtn.setAttribute("aria-expanded", "false");
+    if (els.mobileMenu) els.mobileMenu.hidden = true;
+    if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
+  }
+
+  function setConnBadge(ok, text) {
+    if (!els.conn) return;
+    els.conn.className = ok ? "badge badge-ok" : "badge badge-warn";
+    els.conn.textContent = text;
+  }
+
+  function extractTokenInfo(data) {
+    if (!data || !data.media_token) return null;
+    return { mediaToken: String(data.media_token), expiresAt: data.media_token_expires_at || null };
+  }
+
+  async function apiJson(suffix, opts) {
+    try {
+      var resp = await host.apiFetch(apiBase + suffix, opts);
+      var data = null;
+      try { data = await resp.json(); } catch (_j) { data = null; }
+      return { ok: resp.ok, status: resp.status, data: data, networkError: null };
+    } catch (err) {
+      return { ok: false, status: 0, data: null, networkError: err };
     }
   }
 
-  host.setupThemeButton(function (nextTheme) {
-    postToFrame("host.theme", { theme: nextTheme });
-  });
+  function errDetails(res, fallbackCode, fallbackMsg) {
+    var err = res.data && res.data.error;
+    return {
+      code: (err && err.code) || fallbackCode,
+      error: (err && err.message) || fallbackMsg,
+    };
+  }
 
-  function updateSummaryChrome(summary, delivery) {
-    if (!summary) {
+  function handleReconciledMedia(items, diff, tokenInfo) {
+    if (diff && diff.changed) {
+      var msg = { media: items, action: diff.action, mediaId: diff.mediaId, timestamp: Date.now() };
+      if (tokenInfo && tokenInfo.mediaToken) {
+        msg.mediaToken = tokenInfo.mediaToken;
+        msg.mediaTokenExpiresAt = tokenInfo.expiresAt;
+      }
+      postToFrame("host.media_updated", msg);
       return;
     }
-    if (titleEl) {
-      titleEl.textContent = summary.title || artifactId;
+    if (tokenInfo && tokenInfo.rotated) {
+      postToFrame("host.media_token", {
+        reqId: "",
+        ok: true,
+        mediaToken: tokenInfo.mediaToken,
+        expiresAt: tokenInfo.expiresAt,
+      });
+    }
+  }
+
+  var syncController = sync.createSyncController({
+    getGeneration: function () { return loadSeq; },
+    fetchMedia: async function () {
+      var res = await apiJson("/media", { method: "GET" });
+      return res.ok ? res.data : null;
+    },
+    fetchMeta: async function () {
+      var res = await apiJson("/meta", { method: "GET" });
+      return res.ok ? res.data : null;
+    },
+    onMediaSnapshot: handleReconciledMedia,
+    onMetaSnapshot: applyMetaPayload,
+  });
+
+  host.setupThemeButton(function (nextTheme) { postToFrame("host.theme", { theme: nextTheme }); });
+
+  function updateSummaryChrome(summary, delivery) {
+    if (!summary) return;
+    if (els.title) {
+      els.title.textContent = summary.title || artifactId;
       document.title = (summary.title || artifactId) + " — Local Artifacts";
     }
-    if (statusBadgeEl) {
-      statusBadgeEl.className = host.badgeClassFor(summary.display_badge);
-      statusBadgeEl.textContent = summary.display_badge;
+    if (els.status) {
+      els.status.className = host.badgeClassFor(summary.display_badge);
+      els.status.textContent = summary.display_badge;
     }
     pushMode = summary.push_mode || "explicit_submit";
-    if (pushModeBadgeEl) {
-      if (pushMode === "debounced_live") {
-        pushModeBadgeEl.className = "badge badge-warn";
-        pushModeBadgeEl.textContent = "Live auto-sync (" + (summary.debounce_ms || 2000) + "ms)";
-      } else {
-        pushModeBadgeEl.className = "badge badge-info";
-        pushModeBadgeEl.textContent = "Manual submit";
-      }
+    if (els.pushMode) {
+      var live = pushMode === "debounced_live";
+      els.pushMode.className = live ? "badge badge-warn" : "badge badge-info";
+      els.pushMode.textContent = live ? "Live auto-sync (" + (summary.debounce_ms || 2000) + "ms)" : "Manual submit";
     }
-    if (bridgeBadgeEl) {
+    if (els.bridge) {
       originClientId = String(summary.origin_client_id || "");
-      if (summary.bridge_online) {
-        bridgeBadgeEl.className = "badge badge-ok";
-        bridgeBadgeEl.textContent = "Bridge online";
-      } else {
-        bridgeBadgeEl.className = "badge";
-        bridgeBadgeEl.textContent = "Bridge offline";
-      }
+      els.bridge.className = summary.bridge_online ? "badge badge-ok" : "badge";
+      els.bridge.textContent = summary.bridge_online ? "Bridge online" : "Bridge offline";
     }
-    if (versionBadgeEl) {
-      versionBadgeEl.textContent = "v" + summary.version;
-    }
-    latestVersion = Number(summary.version || latestVersion);
-
-    if (summary.last_agent_reply) {
-      showReplyBanner(summary.last_agent_reply);
-    }
+    if (els.version) els.version.textContent = "v" + summary.version;
+    latestVersion = Math.max(latestVersion, Number(summary.version || 0));
+    if (summary.last_agent_reply) showReplyBanner(summary.last_agent_reply);
     syncArchiveButtons(summary.lifecycle_status === "archived");
 
     latestDelivery = delivery || null;
-    if (retryBanner) {
-      if (
-        latestDelivery &&
-        (latestDelivery.status === "dead_letter" || latestDelivery.status === "uncertain")
-      ) {
-        retryBanner.hidden = false;
-        if (retryBtn) {
-          retryBtn.textContent =
-            latestDelivery.status === "uncertain"
-              ? "Re-send (confirm uncertain)"
-              : "Retry delivery";
-        }
-      } else {
-        retryBanner.hidden = true;
+    if (els.retryBanner) {
+      var retryable = Boolean(latestDelivery && (latestDelivery.status === "dead_letter" || latestDelivery.status === "uncertain"));
+      els.retryBanner.hidden = !retryable;
+      if (retryable && els.retryBtn) {
+        els.retryBtn.textContent = latestDelivery.status === "uncertain" ? "Re-send (confirm uncertain)" : "Retry delivery";
       }
     }
   }
 
-  function invalidateFrame(reason) {
-    if (lightbox) {
-      lightbox.close();
+  function applyMetaPayload(data) {
+    if (!data || typeof data !== "object") return;
+    updateSummaryChrome(data.artifact, data.latest_delivery);
+    if (data.artifact && Number(data.artifact.version) > currentVersion && currentVersion > 0) {
+      handleVersionUpdate(data.artifact.version);
     }
+  }
+
+  function cancelPendingActivityQuery() {
+    if (!pendingActivityQuery) return;
+    clearTimeout(pendingActivityQuery.timer);
+    pendingActivityQuery = null;
+  }
+
+  function invalidateFrame(reason) {
+    if (lightbox) lightbox.close();
+    cancelPendingActivityQuery();
     postToFrame("host.dispose", { reason: reason || "reload" });
     if (beforeReloadAckResolver) {
       var resolveAck = beforeReloadAckResolver;
@@ -248,176 +289,205 @@
     frameNonce = "";
     hostNonce = "";
     frameBootstrapped = false;
+    frameEditing = false;
+    framePlayingMedia = false;
+    frameLastInteractionAt = 0;
+    submitInFlight = false;
+    deferredDuringSubmitVersion = null;
+    sync.resetRateState(rateState);
     if (pendingSubmit) {
       pendingSubmit = null;
-      if (confirmBanner) {
-        confirmBanner.hidden = true;
-      }
+      if (els.confirmBanner) els.confirmBanner.hidden = true;
     }
   }
 
   function notifyBeforeReload(newVersion) {
-    if (!frameBootstrapped || !hostNonce) {
-      return Promise.resolve();
-    }
+    if (!frameBootstrapped || !hostNonce) return Promise.resolve();
     return new Promise(function (resolve) {
       var done = false;
       function finish() {
-        if (done) {
-          return;
-        }
+        if (done) return;
         done = true;
-        if (beforeReloadAckResolver === finish) {
-          beforeReloadAckResolver = null;
-        }
+        if (beforeReloadAckResolver === finish) beforeReloadAckResolver = null;
         resolve();
       }
       beforeReloadAckResolver = finish;
-      postToFrame("host.before_reload", {
-        reqId: host.makeUuid(),
-        newVersion: Number(newVersion || latestVersion || currentVersion),
-      });
+      postToFrame("host.before_reload", { reqId: host.makeUuid(), newVersion: Number(newVersion || latestVersion || currentVersion) });
       setTimeout(finish, 600);
     });
   }
 
-  async function loadArtifactFrame(version) {
+  function handleRenderFailure(message) {
+    setHostState("DIRTY");
+    setRenderError(message);
+    host.showToast(message, "error");
+    if (manualReloadRequired && els.updateBanner) els.updateBanner.hidden = false;
+  }
+
+  async function loadArtifactFrame(version, opts) {
     var seq = ++loadSeq;
+    var explicit = Boolean(opts && opts.explicit);
+    cancelPendingActivityQuery();
+    syncController.onNewGeneration(seq);
     setHostState("BOOTING");
     setRenderError("");
-    if (conflictBanner) {
-      conflictBanner.hidden = true;
-    }
-    if (updateBanner) {
-      updateBanner.hidden = true;
-    }
-    var targetVer = pendingUpdateVersion || currentVersion;
-    pendingUpdateVersion = null;
-    await notifyBeforeReload(targetVer);
-    if (seq !== loadSeq) {
-      return;
-    }
+    if (els.conflictBanner) els.conflictBanner.hidden = true;
+    await notifyBeforeReload(pendingUpdateVersion || currentVersion);
+    if (seq !== loadSeq) return;
     invalidateFrame("loading_new_version");
 
-    var ver = version || "latest";
-    viewingVersion = String(ver);
-    var resp;
-    try {
-      resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" +
-          encodeURIComponent(artifactId) +
-          "/render?version=" +
-          encodeURIComponent(viewingVersion) +
-          "&theme=" +
-          encodeURIComponent(host.getTheme()),
-        { method: "GET" }
-      );
-    } catch (_err) {
-      if (seq !== loadSeq) {
-        return;
-      }
-      setHostState("DIRTY");
-      setRenderError("Network error while loading artifact.");
-      host.showToast("Failed to load artifact (network error).", "error");
-      return;
+    viewingVersion = String(version || "latest");
+    var res = await apiJson(
+      "/render?version=" + encodeURIComponent(viewingVersion) + "&theme=" + encodeURIComponent(host.getTheme()),
+      { method: "GET" }
+    );
+    if (seq !== loadSeq) return;
+    if (res.networkError) return handleRenderFailure("Network error while loading artifact.");
+    if (!res.ok) {
+      if (res.status === 401) { window.location.href = "/login"; return; }
+      return handleRenderFailure("Failed to load artifact (HTTP " + res.status + ").");
     }
-    if (seq !== loadSeq) {
-      return;
-    }
-    if (!resp.ok) {
-      if (resp.status === 401) {
-        window.location.href = "/login";
-        return;
-      }
-      setHostState("DIRTY");
-      setRenderError("Failed to load artifact (HTTP " + resp.status + ").");
-      host.showToast("Failed to load artifact (HTTP " + resp.status + ")", "error");
-      return;
-    }
-    var data;
-    try {
-      data = await resp.json();
-    } catch (_jsonErr) {
-      if (seq !== loadSeq) {
-        return;
-      }
-      setHostState("DIRTY");
-      setRenderError("Invalid server response while loading artifact.");
-      return;
-    }
-    if (seq !== loadSeq) {
-      return;
-    }
+    var data = res.data;
+    if (!data) return handleRenderFailure("Invalid server response while loading artifact.");
+
     frameNonce = String(data.frame_nonce || "");
     hostNonce = String(data.host_nonce || "");
-    currentVersion = Number(data.rendered_version || (data.artifact && data.artifact.version) || 1);
+    var installedVersion = Number(data.rendered_version || (data.artifact && data.artifact.version) || 1);
+    currentVersion = installedVersion;
     currentRevision = Number(data.state_revision || 0);
-    updateSummaryChrome(data.artifact, data.latest_delivery);
-    if (typeof data.stream_cursor === "number" && viewerSse) {
-      viewerSse.setCursor(data.stream_cursor);
+    initialMedia = Array.isArray(data.media) ? data.media : [];
+    initialTokenInfo = extractTokenInfo(data);
+
+    if ((pendingUpdateVersion !== null && installedVersion >= pendingUpdateVersion) || (pendingUpdateVersion === null && explicit)) {
+      manualReloadRequired = false;
+      pendingUpdateVersion = null;
+      if (els.updateBanner) els.updateBanner.hidden = true;
     }
 
+    updateSummaryChrome(data.artifact, data.latest_delivery);
+    if (typeof data.stream_cursor === "number" && viewerSse) viewerSse.setCursor(data.stream_cursor);
+
     frameBootstrapped = false;
-    if (iframe) {
-      iframe.setAttribute("sandbox", "allow-scripts allow-forms");
-      iframe.setAttribute("allow", "fullscreen");
-      iframe.setAttribute("allowfullscreen", "");
-      iframe.setAttribute("referrerpolicy", "no-referrer");
-      iframe.srcdoc = String(data.srcdoc || "");
+    if (els.iframe) {
+      els.iframe.setAttribute("sandbox", "allow-scripts allow-forms");
+      els.iframe.setAttribute("allow", "fullscreen");
+      els.iframe.setAttribute("allowfullscreen", "");
+      els.iframe.setAttribute("referrerpolicy", "no-referrer");
+      els.iframe.srcdoc = String(data.srcdoc || "");
     }
   }
 
-  if (iframe) {
-    iframe.addEventListener("load", function () {
-      if (!frameBootstrapped) {
-        frameBootstrapped = true;
-        return;
-      }
-      // Unexpected second load (e.g., navigation attempt inside iframe): invalidate bridge immediately!
+  if (els.iframe) {
+    els.iframe.addEventListener("load", function () {
+      if (!frameBootstrapped) { frameBootstrapped = true; return; }
       invalidateFrame("unexpected_iframe_load");
       host.showToast("Frame reloaded unexpectedly; bridge disconnected for safety.", "warn");
-      setHostState("UPDATE_AVAILABLE");
-      if (updateBanner && updateText) {
-        updateText.textContent = "Frame navigated unexpectedly — reload artifact safely.";
-        updateBanner.hidden = false;
-      }
+      setManualReloadRequired(pendingUpdateVersion, "Frame navigated unexpectedly — reload artifact safely.");
     });
   }
 
-  function isUserActivelyEditing() {
-    var active = document.activeElement;
-    if (active === iframe) {
-      return true;
+  function recordFrameActivity(data) {
+    frameEditing = Boolean(data.editing);
+    framePlayingMedia = Boolean(data.playingMedia);
+    if (typeof data.lastInteractionAgeMs === "number" && isFinite(data.lastInteractionAgeMs)) {
+      var nextAt = Date.now() - Math.max(0, data.lastInteractionAgeMs);
+      if (nextAt > frameLastInteractionAt + 5) {
+        frameLastInteractionAt = nextAt;
+        frameInteractionGen += 1;
+      }
     }
-    if (
-      active &&
-      (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")
-    ) {
-      return true;
-    }
-    return Date.now() - lastHostInteractionAt < 1500;
   }
 
-  function handleVersionUpdate(newVersion) {
-    if (currentVersion === 0) {
+  function buildReloadCtx(fromSettledSubmit) {
+    return {
+      lifecycleState: lifecycleState,
+      manualReloadRequired: manualReloadRequired,
+      viewingVersion: viewingVersion,
+      hasPendingSubmit: Boolean(pendingSubmit),
+      submitInFlight: submitInFlight,
+      isLightboxOpen: Boolean(lightbox && lightbox.isOpen()),
+      isHostEditableFocused: sync.isHostEditableElement(document.activeElement),
+      frameEditing: frameEditing,
+      framePlayingMedia: framePlayingMedia,
+      lastHostInteractionAt: lastHostInteractionAt,
+      frameLastInteractionAt: frameLastInteractionAt,
+      hostSubmitExempt: Boolean(fromSettledSubmit && hostInteractionGen === submitHostInteractionGen),
+      frameSubmitExempt: Boolean(fromSettledSubmit && frameInteractionGen === submitFrameInteractionGen),
+      now: Date.now(),
+      quietWindowMs: 1500,
+    };
+  }
+
+  function queryFrameActivityAndMaybeReload(targetVer, fromSettledSubmit) {
+    if (pendingActivityQuery && pendingActivityQuery.loadSeq === loadSeq) {
+      pendingActivityQuery.targetVer = Math.max(pendingActivityQuery.targetVer, targetVer);
+      pendingActivityQuery.fromSettledSubmit = pendingActivityQuery.fromSettledSubmit && fromSettledSubmit;
       return;
     }
-    pendingUpdateVersion = Number(newVersion || latestVersion);
-    if (
-      lifecycleState === "CLEAN" &&
-      viewingVersion === "latest" &&
-      !isUserActivelyEditing() &&
-      !pendingSubmit
-    ) {
-      host.showToast("Reloading updated version v" + pendingUpdateVersion + "...", "info");
-      loadArtifactFrame("latest");
+    cancelPendingActivityQuery();
+    var myLoadSeq = loadSeq;
+    var mySeq = ++activityQuerySeq;
+    var reqId = host.makeUuid();
+    function finalize() {
+      if (!pendingActivityQuery || pendingActivityQuery.seq !== mySeq) return;
+      var query = pendingActivityQuery;
+      pendingActivityQuery = null;
+      if (query.loadSeq !== loadSeq) return;
+      if (sync.shouldAutoReloadFrame(buildReloadCtx(query.fromSettledSubmit))) {
+        host.showToast("Reloading updated version v" + query.targetVer + "...", "info");
+        loadArtifactFrame("latest", { explicit: false });
+      } else {
+        setManualReloadRequired(query.targetVer);
+      }
+    }
+    pendingActivityQuery = {
+      seq: mySeq,
+      loadSeq: myLoadSeq,
+      reqId: reqId,
+      targetVer: targetVer,
+      fromSettledSubmit: fromSettledSubmit,
+      timer: setTimeout(finalize, ACTIVITY_QUERY_TIMEOUT_MS),
+      finalize: finalize,
+    };
+    postToFrame("host.query_activity", { reqId: reqId });
+  }
+
+  function handleVersionUpdate(newVersion, opts) {
+    if (currentVersion === 0) return;
+    var targetVer = Number(newVersion || latestVersion || currentVersion);
+    latestVersion = Math.max(latestVersion, targetVer);
+    if (submitInFlight) {
+      deferredDuringSubmitVersion = deferredDuringSubmitVersion === null ? targetVer : Math.max(deferredDuringSubmitVersion, targetVer);
       return;
     }
-    setHostState("UPDATE_AVAILABLE");
-    if (updateBanner && updateText) {
-      updateText.textContent = "Update available (v" + pendingUpdateVersion + ") — Reload when ready.";
-      updateBanner.hidden = false;
+    if (manualReloadRequired) { setManualReloadRequired(targetVer); return; }
+    var fromSettled = Boolean(opts && opts.fromSettledSubmit);
+    if (!sync.shouldAutoReloadFrame(buildReloadCtx(fromSettled))) { setManualReloadRequired(targetVer); return; }
+    queryFrameActivityAndMaybeReload(targetVer, fromSettled);
+  }
+
+  function handleWriteError(res, reqId, fallbackCode, fallbackMsg, toast) {
+    if (res.networkError) {
+      setHostState("DIRTY");
+      var netMsg = String((res.networkError && res.networkError.message) || fallbackMsg);
+      respondToFrame(reqId, false, { code: "NETWORK_ERROR", error: netMsg });
+      if (toast) host.showToast(netMsg, "error");
+      return true;
     }
+    if (res.status === 409) {
+      setHostState("CONFLICT");
+      if (els.conflictBanner) els.conflictBanner.hidden = false;
+      respondToFrame(reqId, false, errDetails(res, "STATE_CONFLICT", "State conflict"));
+      return true;
+    }
+    if (!res.ok) {
+      setHostState("DIRTY");
+      var info = errDetails(res, fallbackCode, fallbackMsg);
+      respondToFrame(reqId, false, info);
+      if (toast) host.showToast(info.error, "error");
+      return true;
+    }
+    return false;
   }
 
   async function executeSaveState(reqId, msg) {
@@ -426,711 +496,370 @@
     var isMerge = msg.merge !== false;
     var mutationId = host.makeUuid();
     recordMutationId(mutationId);
-    var endpoint =
-      "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/state";
-    var body = isMerge
-      ? {
-          expected_revision: Number(msg.expectedRevision ?? currentRevision),
-          artifact_version: currentVersion,
-          mutation_id: mutationId,
-          patch: msg.data && typeof msg.data === "object" ? msg.data : {},
-        }
-      : {
-          expected_revision: Number(msg.expectedRevision ?? currentRevision),
-          artifact_version: currentVersion,
-          mutation_id: mutationId,
-          state: msg.data && typeof msg.data === "object" ? msg.data : {},
-        };
+    var body = {
+      expected_revision: numOrDefault(msg.expectedRevision, currentRevision),
+      artifact_version: currentVersion,
+      mutation_id: mutationId,
+    };
+    var dataObj = msg.data && typeof msg.data === "object" ? msg.data : {};
+    if (isMerge) body.patch = dataObj; else body.state = dataObj;
 
-    var resp;
-    try {
-      resp = await host.apiFetch(endpoint, {
-        method: isMerge ? "PATCH" : "PUT",
-        body: JSON.stringify(body),
-      });
-    } catch (err) {
-      if (opLoadSeq !== loadSeq) {
-        return;
-      }
-      setHostState("DIRTY");
-      respondToFrame(reqId, false, {
-        code: "NETWORK_ERROR",
-        error: String((err && err.message) || "Network error while saving state"),
-      });
-      return;
-    }
-    if (opLoadSeq !== loadSeq) {
-      return;
-    }
-    var data = null;
-    try {
-      data = await resp.json();
-    } catch (_err) {
-      data = null;
-    }
-    if (opLoadSeq !== loadSeq) {
-      return;
-    }
+    var res = await apiJson("/state", { method: isMerge ? "PATCH" : "PUT", body: JSON.stringify(body) });
+    if (opLoadSeq !== loadSeq) return;
+    if (handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false)) return;
 
-    if (resp.status === 409) {
-      setHostState("CONFLICT");
-      if (conflictBanner) {
-        conflictBanner.hidden = false;
-      }
-      respondToFrame(reqId, false, {
-        code: (data && data.error && data.error.code) || "STATE_CONFLICT",
-        error: (data && data.error && data.error.message) || "State conflict",
-      });
-      return;
-    }
-
-    if (!resp.ok) {
-      setHostState("DIRTY");
-      respondToFrame(reqId, false, {
-        code: (data && data.error && data.error.code) || "SAVE_FAILED",
-        error: (data && data.error && data.error.message) || "Failed to save state",
-      });
-      return;
-    }
-
-    currentRevision = Number(data.state_revision ?? currentRevision + 1);
+    var serverRev = numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
+    currentRevision = Math.max(currentRevision, serverRev);
     setHostState("CLEAN");
-    var authoritativeState =
-      data.state && typeof data.state === "object"
-        ? data.state
-        : data.draft_state && typeof data.draft_state === "object"
-        ? data.draft_state
-        : undefined;
-    respondToFrame(reqId, true, {
-      stateRevision: currentRevision,
-      state: authoritativeState,
-      result: { stateRevision: currentRevision },
-    });
+    var authState = res.data && res.data.state && typeof res.data.state === "object" ? res.data.state
+      : (res.data && res.data.draft_state && typeof res.data.draft_state === "object" ? res.data.draft_state : undefined);
+    respondToFrame(reqId, true, { stateRevision: currentRevision, state: authState, result: { stateRevision: currentRevision } });
+  }
+
+  function settleSubmit(opLoadSeq) {
+    if (opLoadSeq !== loadSeq) return;
+    submitInFlight = false;
+    var deferred = deferredDuringSubmitVersion;
+    deferredDuringSubmitVersion = null;
+    if (deferred !== null) handleVersionUpdate(deferred, { fromSettledSubmit: true });
   }
 
   async function executeSubmitEvent(reqId, msg) {
     var opLoadSeq = loadSeq;
+    submitInFlight = true;
+    submitHostInteractionGen = hostInteractionGen;
+    submitFrameInteractionGen = frameInteractionGen;
     setHostState("SAVING");
     var clientEventId = host.makeUuid();
     recordMutationId(clientEventId);
     var body = {
-      // Explicit bridge.submit() is always tagged user_submit, even in debounced_live mode.
       event_type: "user_submit",
       action: String(msg.action || "submit"),
       payload: msg.payload && typeof msg.payload === "object" ? msg.payload : {},
       state: msg.state && typeof msg.state === "object" ? msg.state : {},
-      expected_revision: Number(msg.expectedRevision ?? currentRevision),
+      expected_revision: numOrDefault(msg.expectedRevision, currentRevision),
       artifact_version: currentVersion,
       client_event_id: clientEventId,
     };
-    var resp;
-    try {
-      resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/events",
-        {
-          method: "POST",
-          body: JSON.stringify(body),
-        }
-      );
-    } catch (err) {
-      if (opLoadSeq !== loadSeq) {
-        return;
-      }
-      setHostState("DIRTY");
-      var netMsg = String((err && err.message) || "Network error while submitting");
-      respondToFrame(reqId, false, {
-        code: "NETWORK_ERROR",
-        error: netMsg,
-      });
-      host.showToast(netMsg, "error");
+    var res = await apiJson("/events", { method: "POST", body: JSON.stringify(body) });
+    if (opLoadSeq !== loadSeq) return;
+    if (handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true)) {
+      settleSubmit(opLoadSeq);
       return;
     }
-    if (opLoadSeq !== loadSeq) {
-      return;
-    }
-    var data = null;
-    try {
-      data = await resp.json();
-    } catch (_err) {
-      data = null;
-    }
-    if (opLoadSeq !== loadSeq) {
-      return;
-    }
-    if (resp.status === 409) {
-      setHostState("CONFLICT");
-      if (conflictBanner) {
-        conflictBanner.hidden = false;
-      }
-      respondToFrame(reqId, false, {
-        code: (data && data.error && data.error.code) || "STATE_CONFLICT",
-        error: (data && data.error && data.error.message) || "Conflict submitting event",
-      });
-      return;
-    }
-    if (!resp.ok) {
-      setHostState("DIRTY");
-      respondToFrame(reqId, false, {
-        code: (data && data.error && data.error.code) || "SUBMIT_FAILED",
-        error: (data && data.error && data.error.message) || "Submission failed",
-      });
-      host.showToast((data && data.error && data.error.message) || "Submission failed", "error");
-      return;
-    }
-
-    currentRevision = Number(data.state_revision ?? currentRevision + 1);
+    var serverRev = numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
+    currentRevision = Math.max(currentRevision, serverRev);
     setHostState("CLEAN");
     host.showToast("Sent to agent.", "success");
     respondToFrame(reqId, true, {
       stateRevision: currentRevision,
       state: msg.state && typeof msg.state === "object" ? msg.state : undefined,
       result: {
-        eventId: data.event_id,
-        deliveryId: data.delivery_id,
+        eventId: res.data && res.data.event_id,
+        deliveryId: res.data && res.data.delivery_id,
         stateRevision: currentRevision,
-        workflowStatus: data.workflow_status,
+        workflowStatus: res.data && res.data.workflow_status,
       },
     });
+    settleSubmit(opLoadSeq);
     refreshMetadata();
   }
 
   function cancelPendingSubmit() {
-    if (!pendingSubmit) {
-      return;
-    }
+    if (!pendingSubmit) return;
     var cur = pendingSubmit;
     pendingSubmit = null;
-    if (confirmBanner) {
-      confirmBanner.hidden = true;
-    }
-    respondToFrame(cur.reqId, false, {
-      code: "USER_CANCELLED",
-      error: "Submission cancelled by user in host confirmation bar",
-    });
+    if (els.confirmBanner) els.confirmBanner.hidden = true;
+    respondToFrame(cur.reqId, false, { code: "USER_CANCELLED", error: "Submission cancelled by user in host confirmation bar" });
   }
 
   function requestSubmitConfirmation(reqId, msg) {
-    var autoConfirm = Boolean(autoConfirmToggle && autoConfirmToggle.checked);
-    if (pushMode === "debounced_live" || autoConfirm) {
+    if (pushMode === "debounced_live" || Boolean(els.autoConfirm && els.autoConfirm.checked)) {
       executeSubmitEvent(reqId, msg);
       return;
     }
     if (pendingSubmit) {
-      respondToFrame(reqId, false, {
-        code: "CONFIRM_PENDING",
-        error: "Another submission is awaiting host confirmation",
-      });
+      respondToFrame(reqId, false, { code: "CONFIRM_PENDING", error: "Another submission is awaiting host confirmation" });
       return;
     }
-    pendingSubmit = {
-      reqId: reqId,
-      msg: Object.assign({}, msg),
-      openedRevision: currentRevision,
-    };
-    if (confirmBanner && confirmText) {
-      confirmText.textContent =
-        "Confirm send to agent (action: " + String(msg.action || "submit") + ")?";
-      confirmBanner.hidden = false;
-      if (confirmSendBtn && typeof confirmSendBtn.focus === "function") {
-        confirmSendBtn.focus();
-      }
+    pendingSubmit = { reqId: reqId, msg: Object.assign({}, msg), openedRevision: currentRevision };
+    if (els.confirmBanner && els.confirmText) {
+      els.confirmText.textContent = "Confirm send to agent (action: " + String(msg.action || "submit") + ")?";
+      els.confirmBanner.hidden = false;
+      if (els.confirmSend && typeof els.confirmSend.focus === "function") els.confirmSend.focus();
     }
   }
 
-  if (confirmSendBtn) {
-    confirmSendBtn.addEventListener("click", async function () {
-      if (!pendingSubmit) {
-        return;
-      }
+  if (els.confirmSend) {
+    els.confirmSend.addEventListener("click", async function () {
+      if (!pendingSubmit) return;
       var cur = pendingSubmit;
-      // Detect if draft revision changed while the confirmation banner stayed open.
       if (currentRevision !== cur.openedRevision) {
-        if (confirmText) {
-          confirmText.textContent =
-            "Draft state changed (rev " +
-            cur.openedRevision +
-            " → " +
-            currentRevision +
-            "). Refreshing latest state — click Confirm send again to submit.";
+        if (els.confirmText) {
+          els.confirmText.textContent = "Draft state changed (rev " + cur.openedRevision + " → " + currentRevision + "). Refreshing latest state — click Confirm send again to submit.";
         }
         try {
           var fresh = await refreshStateFromServer();
           if (fresh && pendingSubmit === cur) {
             cur.openedRevision = fresh.stateRevision;
             cur.msg.expectedRevision = fresh.stateRevision;
-            if (fresh.state && typeof fresh.state === "object") {
-              cur.msg.state = fresh.state;
-            }
+            if (fresh.state && typeof fresh.state === "object") cur.msg.state = fresh.state;
           }
-        } catch (_err) {
-          // Keep banner open so user can retry or cancel.
-        }
+        } catch (_err) { /* Keep banner open so user can retry or cancel. */ }
         return;
       }
       pendingSubmit = null;
-      if (confirmBanner) {
-        confirmBanner.hidden = true;
-      }
+      if (els.confirmBanner) els.confirmBanner.hidden = true;
       executeSubmitEvent(cur.reqId, cur.msg);
     });
   }
 
-  if (confirmCancelBtn) {
-    confirmCancelBtn.addEventListener("click", cancelPendingSubmit);
+  if (els.confirmCancel) els.confirmCancel.addEventListener("click", cancelPendingSubmit);
+  if (els.dismissReply) {
+    els.dismissReply.addEventListener("click", function () {
+      if (els.replyText) dismissedReplyText = els.replyText.textContent || "";
+      if (els.replyBanner) els.replyBanner.hidden = true;
+    });
+  }
+  if (els.reloadBtn) els.reloadBtn.addEventListener("click", function () { loadArtifactFrame("latest", { explicit: true }); });
+  if (els.conflictReload) els.conflictReload.addEventListener("click", function () { loadArtifactFrame(viewingVersion, { explicit: true }); });
+  if (els.renderRetry) els.renderRetry.addEventListener("click", function () { loadArtifactFrame(viewingVersion, { explicit: true }); });
+
+  async function runAction(suffix, opts, label, onSuccess) {
+    var res = await apiJson(suffix, opts);
+    if (res.networkError) { host.showToast(label + " failed (network error).", "error"); return; }
+    if (!res.ok) { host.showToast(label + " failed (HTTP " + res.status + ")", "error"); return; }
+    onSuccess();
   }
 
-  if (dismissReplyBtn) {
-    dismissReplyBtn.addEventListener("click", function () {
-      if (replyText) {
-        dismissedReplyText = replyText.textContent || "";
-      }
-      if (replyBanner) {
-        replyBanner.hidden = true;
-      }
+  if (els.retryBtn) {
+    els.retryBtn.addEventListener("click", function () {
+      if (!latestDelivery || !latestDelivery.delivery_id) return;
+      runAction("/retry-delivery", {
+        method: "POST",
+        body: JSON.stringify({ delivery_id: latestDelivery.delivery_id, confirm_uncertain: latestDelivery.status === "uncertain" }),
+      }, "Retry", function () { host.showToast("Delivery re-queued.", "success"); refreshMetadata(); });
     });
   }
 
-  if (reloadBtn) {
-    reloadBtn.addEventListener("click", function () {
-      loadArtifactFrame("latest");
-    });
-  }
-
-  if (conflictReloadBtn) {
-    conflictReloadBtn.addEventListener("click", function () {
-      loadArtifactFrame(viewingVersion);
-    });
-  }
-
-  if (renderRetryBtn) {
-    renderRetryBtn.addEventListener("click", function () {
-      loadArtifactFrame(viewingVersion);
-    });
-  }
-
-  if (retryBtn) {
-    retryBtn.addEventListener("click", async function () {
-      if (!latestDelivery || !latestDelivery.delivery_id) {
-        return;
-      }
-      var confirmUncertain = latestDelivery.status === "uncertain";
-      try {
-        var resp = await host.apiFetch(
-          "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/retry-delivery",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              delivery_id: latestDelivery.delivery_id,
-              confirm_uncertain: confirmUncertain,
-            }),
-          }
-        );
-        if (resp.ok) {
-          host.showToast("Delivery re-queued.", "success");
-          refreshMetadata();
-        } else {
-          host.showToast("Retry failed (HTTP " + resp.status + ")", "error");
-        }
-      } catch (_err) {
-        host.showToast("Retry failed (network error).", "error");
-      }
-    });
-  }
-
-  async function handleArchiveClick() {
+  function handleArchiveClick() {
     closeMobileMenu();
-    var currentlyArchived = Boolean(archiveBtn && archiveBtn.dataset.archived === "1");
-    try {
-      var resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/archive",
-        {
-          method: "POST",
-          body: JSON.stringify({ archived: !currentlyArchived }),
-        }
-      );
-      if (resp.ok) {
-        host.showToast(currentlyArchived ? "Artifact unarchived." : "Artifact archived.", "info");
-        refreshMetadata();
-      } else {
-        host.showToast("Archive update failed (HTTP " + resp.status + ")", "error");
-      }
-    } catch (_err) {
-      host.showToast("Archive update failed (network error).", "error");
-    }
+    var currentlyArchived = Boolean(els.archiveBtn && els.archiveBtn.dataset.archived === "1");
+    runAction("/archive", { method: "POST", body: JSON.stringify({ archived: !currentlyArchived }) }, "Archive update", function () {
+      host.showToast(currentlyArchived ? "Artifact unarchived." : "Artifact archived.", "info");
+      refreshMetadata();
+    });
   }
 
-  async function handleDeleteClick() {
+  function handleDeleteClick() {
     closeMobileMenu();
-    if (!window.confirm("Delete this artifact permanently?")) {
-      return;
-    }
-    try {
-      var resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId),
-        { method: "DELETE" }
-      );
-      if (resp.ok) {
-        window.location.href = "/";
-      } else {
-        host.showToast("Delete failed (HTTP " + resp.status + ")", "error");
-      }
-    } catch (_err) {
-      host.showToast("Delete failed (network error).", "error");
-    }
+    if (!window.confirm("Delete this artifact permanently?")) return;
+    runAction("", { method: "DELETE" }, "Delete", function () { window.location.href = "/"; });
   }
 
-  if (archiveBtn) {
-    archiveBtn.addEventListener("click", handleArchiveClick);
-  }
-  if (archiveBtnMobile) {
-    archiveBtnMobile.addEventListener("click", handleArchiveClick);
-  }
-  if (deleteBtn) {
-    deleteBtn.addEventListener("click", handleDeleteClick);
-  }
-  if (deleteBtnMobile) {
-    deleteBtnMobile.addEventListener("click", handleDeleteClick);
-  }
+  if (els.archiveBtn) els.archiveBtn.addEventListener("click", handleArchiveClick);
+  if (els.archiveMobile) els.archiveMobile.addEventListener("click", handleArchiveClick);
+  if (els.deleteBtn) els.deleteBtn.addEventListener("click", handleDeleteClick);
+  if (els.deleteMobile) els.deleteMobile.addEventListener("click", handleDeleteClick);
 
-  if (moreMenuBtn && mobileMenu) {
-    moreMenuBtn.addEventListener("click", function (ev) {
+  if (els.moreMenuBtn && els.mobileMenu) {
+    els.moreMenuBtn.addEventListener("click", function (ev) {
       ev.stopPropagation();
-      var open = mobileMenu.hidden;
-      mobileMenu.hidden = !open;
-      moreMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      var open = els.mobileMenu.hidden;
+      els.mobileMenu.hidden = !open;
+      els.moreMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
     });
   }
 
   document.addEventListener("keydown", function (ev) {
-    if (ev.key === "Escape") {
-      if (lightbox && lightbox.isOpen()) {
-        return;
-      }
-      if (mobileMenu && !mobileMenu.hidden) {
-        closeMobileMenu();
-      }
-      if (pendingSubmit) {
-        cancelPendingSubmit();
-      }
-    }
+    lastHostInteractionAt = Date.now();
+    hostInteractionGen += 1;
+    if (ev.key !== "Escape" || (lightbox && lightbox.isOpen())) return;
+    if (els.mobileMenu && !els.mobileMenu.hidden) closeMobileMenu();
+    if (pendingSubmit) cancelPendingSubmit();
   });
 
   document.addEventListener("pointerdown", function (ev) {
     lastHostInteractionAt = Date.now();
-    if (
-      mobileMenu &&
-      !mobileMenu.hidden &&
-      !mobileMenu.contains(ev.target) &&
-      ev.target !== moreMenuBtn
-    ) {
+    hostInteractionGen += 1;
+    if (els.mobileMenu && !els.mobileMenu.hidden && !els.mobileMenu.contains(ev.target) && ev.target !== els.moreMenuBtn) {
       closeMobileMenu();
     }
   });
 
-  // Strict postMessage receiver with source, origin === "null", nonce, size, and rate checks
-  window.addEventListener("message", function (event) {
-    if (!iframe || event.source !== iframe.contentWindow) {
-      return;
-    }
-    if (event.origin !== "null") {
-      return;
-    }
-    var data = event.data;
-    if (!data || typeof data !== "object" || data.channel !== CHANNEL) {
-      return;
-    }
-    if (!frameNonce || data.nonce !== frameNonce) {
-      return;
-    }
-
-    var now = Date.now();
-    msgTimestamps = msgTimestamps.filter(function (ts) {
-      return now - ts < 1000;
-    });
-    if (msgTimestamps.length >= MAX_MSG_PER_SEC) {
-      if (data.reqId) {
-        respondToFrame(data.reqId, false, {
-          code: "RATE_LIMITED",
-          error: "Too many postMessage calls per second",
-        });
-      }
-      return;
-    }
-    msgTimestamps.push(now);
-
-    var encodedSize = 0;
-    try {
-      encodedSize = new TextEncoder().encode(JSON.stringify(data)).length;
-    } catch (_err) {
-      return;
-    }
-    if (encodedSize > MAX_MSG_BYTES) {
-      if (data.reqId) {
-        respondToFrame(data.reqId, false, {
-          code: "PAYLOAD_TOO_LARGE",
-          error: "Message exceeds 256 KiB limit",
-        });
-      }
-      return;
-    }
-
+  function handleBridgeMessage(data) {
     var type = String(data.type || "");
     if (type === "bridge.ready") {
       setHostState("READY");
       setHostState("CLEAN");
       postToFrame("host.theme", { theme: host.getTheme() });
-      return;
-    }
-    if (type === "bridge.dirty") {
-      if (lifecycleState !== "CONFLICT" && lifecycleState !== "UPDATE_AVAILABLE") {
-        setHostState(data.dirty ? "DIRTY" : "CLEAN");
+      syncController.markFrameReady(loadSeq, initialMedia, initialTokenInfo);
+      if (manualReloadRequired && els.updateBanner) els.updateBanner.hidden = false;
+    } else if (type === "bridge.dirty") {
+      if (data.dirty && (lifecycleState === "CLEAN" || lifecycleState === "DIRTY" || lifecycleState === "UPDATE_AVAILABLE")) {
+        setHostState("DIRTY");
+      } else if (!data.dirty && lifecycleState === "DIRTY") {
+        setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
       }
-      return;
-    }
-    if (type === "bridge.notify") {
+    } else if (type === "bridge.activity") {
+      recordFrameActivity(data);
+    } else if (type === "bridge.activity_reply") {
+      recordFrameActivity(data);
+      if (pendingActivityQuery && data.reqId === pendingActivityQuery.reqId) {
+        clearTimeout(pendingActivityQuery.timer);
+        pendingActivityQuery.finalize();
+      }
+    } else if (type === "bridge.notify") {
       host.showToast(data.message, data.level);
-      return;
-    }
-    if (type === "bridge.save_state") {
+    } else if (type === "bridge.save_state") {
       executeSaveState(data.reqId, data);
-      return;
-    }
-    if (type === "bridge.submit") {
+    } else if (type === "bridge.submit") {
       requestSubmitConfirmation(data.reqId, data);
-      return;
-    }
-    if (type === "bridge.open_lightbox") {
-      if (lightbox) {
-        lightbox.open({ items: data.items, index: data.index });
-      }
-      return;
-    }
-    if (type === "media.refresh_token") {
+    } else if (type === "bridge.open_lightbox" && lightbox) {
+      lightbox.open({ items: data.items, index: data.index });
+    } else if (type === "media.refresh_token") {
       executeRefreshMediaToken(data.reqId);
-      return;
+    } else if (type === "bridge.before_reload_ack" && beforeReloadAckResolver) {
+      var finishAck = beforeReloadAckResolver;
+      beforeReloadAckResolver = null;
+      finishAck();
     }
-    if (type === "bridge.before_reload_ack") {
-      if (beforeReloadAckResolver) {
-        var finishAck = beforeReloadAckResolver;
-        beforeReloadAckResolver = null;
-        finishAck();
+  }
+
+  window.addEventListener("message", function (event) {
+    var check = sync.validateFrameEnvelope(
+      event, els.iframe ? els.iframe.contentWindow : null, CHANNEL, frameNonce, rateState, MAX_MSG_PER_SEC, MAX_MSG_BYTES
+    );
+    if (!check.ok) {
+      if (!check.ignore && check.data && check.data.reqId) {
+        respondToFrame(check.data.reqId, false, { code: check.respondCode, error: check.respondError });
       }
       return;
     }
+    handleBridgeMessage(check.data);
   });
 
   async function executeRefreshMediaToken(reqId) {
     var opLoadSeq = loadSeq;
-    try {
-      var resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/media-token",
-        { method: "POST", body: "{}" }
-      );
-      if (opLoadSeq !== loadSeq) {
-        return;
-      }
-      if (!resp.ok) {
-        postToFrame("host.media_token", {
-          reqId: reqId || "",
-          ok: false,
-          error: "Failed to refresh media token (HTTP " + resp.status + ")",
-        });
-        return;
-      }
-      var data = await resp.json();
-      if (opLoadSeq !== loadSeq) {
-        return;
-      }
-      postToFrame("host.media_token", {
-        reqId: reqId || "",
-        ok: true,
-        mediaToken: String((data && data.media_token) || ""),
-        expiresAt: data && data.media_token_expires_at ? data.media_token_expires_at : null,
-      });
-    } catch (_err) {
-      if (opLoadSeq !== loadSeq) {
-        return;
-      }
-      postToFrame("host.media_token", {
-        reqId: reqId || "",
-        ok: false,
-        error: "Network error while refreshing media token",
-      });
+    var res = await apiJson("/media-token", { method: "POST", body: "{}" });
+    if (opLoadSeq !== loadSeq) return;
+    if (res.networkError) {
+      postToFrame("host.media_token", { reqId: reqId || "", ok: false, error: "Network error while refreshing media token" });
+      return;
+    }
+    if (!res.ok) {
+      postToFrame("host.media_token", { reqId: reqId || "", ok: false, error: "Failed to refresh media token (HTTP " + res.status + ")" });
+      return;
+    }
+    var tok = String((res.data && res.data.media_token) || "");
+    var exp = res.data && res.data.media_token_expires_at ? res.data.media_token_expires_at : null;
+    var accepted = syncController.acceptTokenCandidate(tok, exp);
+    if (accepted) {
+      postToFrame("host.media_token", { reqId: reqId || "", ok: true, mediaToken: accepted.mediaToken, expiresAt: accepted.expiresAt });
     }
   }
 
   async function refreshMetadata() {
     var opLoadSeq = loadSeq;
-    try {
-      var resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/meta",
-        { method: "GET" }
-      );
-      if (!resp.ok || opLoadSeq !== loadSeq) {
-        return;
-      }
-      var data = await resp.json();
-      if (opLoadSeq !== loadSeq) {
-        return;
-      }
-      updateSummaryChrome(data.artifact, data.latest_delivery);
-      if (
-        data.artifact &&
-        Number(data.artifact.version) > currentVersion &&
-        currentVersion > 0
-      ) {
-        handleVersionUpdate(data.artifact.version);
-      }
-    } catch (_err) {
-      // Transient metadata poll errors do not disrupt editing.
+    var res = await apiJson("/meta", { method: "GET" });
+    if (!res.ok || !res.data || opLoadSeq !== loadSeq) return;
+    applyMetaPayload(res.data);
+    if (Array.isArray(res.data.media)) {
+      syncController.ingestMediaSnapshot(res.data.media, extractTokenInfo(res.data), null);
     }
   }
 
-  async function refreshStateFromServer() {
+  async function refreshStateFromServer(opts) {
     var opLoadSeq = loadSeq;
-    try {
-      var resp = await host.apiFetch(
-        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/state",
-        { method: "GET" }
-      );
-      if (!resp.ok || opLoadSeq !== loadSeq) {
-        return null;
-      }
-      var data = await resp.json();
-      if (opLoadSeq !== loadSeq) {
-        return null;
-      }
-      var rev = Number(data.state_revision ?? currentRevision);
-      var st =
-        data.state && typeof data.state === "object"
-          ? data.state
-          : data.draft_state && typeof data.draft_state === "object"
-          ? data.draft_state
-          : null;
-      if (st && rev >= currentRevision) {
-        currentRevision = rev;
-        postToFrame("host.state_updated", {
-          state: st,
-          stateRevision: currentRevision,
-          source: "remote",
-        });
-      }
-      return { state: st, stateRevision: rev };
-    } catch (_err) {
+    var onlyIfNewer = Boolean(opts && opts.onlyIfNewer);
+    var res = await apiJson("/state", { method: "GET" });
+    if (!res.ok || !res.data || opLoadSeq !== loadSeq) return null;
+    var data = res.data;
+    var dataVer = typeof data.artifact_version === "number" ? data.artifact_version
+      : (typeof data.version === "number" ? data.version : null);
+    if (dataVer !== null && dataVer > currentVersion && currentVersion > 0) {
+      handleVersionUpdate(dataVer);
       return null;
     }
+    var rev = numOrDefault(data.state_revision, currentRevision);
+    var st = data.state && typeof data.state === "object" ? data.state
+      : (data.draft_state && typeof data.draft_state === "object" ? data.draft_state : null);
+    if (onlyIfNewer && (lifecycleState === "DIRTY" || lifecycleState === "CONFLICT" || lifecycleState === "SAVING" || rev <= currentRevision)) {
+      return { state: st, stateRevision: rev };
+    }
+    if (st && rev >= currentRevision) {
+      currentRevision = Math.max(currentRevision, rev);
+      postToFrame("host.state_updated", { state: st, stateRevision: currentRevision, source: "remote" });
+    }
+    return { state: st, stateRevision: rev };
   }
 
-  var viewerSse = host.createSseManager(
-    "/api/v1/browser/stream?artifact_id=" + encodeURIComponent(artifactId),
-    {
-      initialCursor: Number(host.cfg.streamCursor || 0),
-      onOpen: function () {
-        if (connStateEl) {
-          connStateEl.className = "badge badge-ok";
-          connStateEl.textContent = "Live";
-        }
-      },
-      onHeartbeat: function () {
-        if (connStateEl) {
-          connStateEl.className = "badge badge-ok";
-          connStateEl.textContent = "Live";
-        }
-      },
-      onError: function () {
-        if (connStateEl) {
-          connStateEl.className = "badge badge-warn";
-          connStateEl.textContent = "Reconnecting";
-        }
-      },
-      onReset: function () {
+  function handleSseChange(evName, data) {
+    var payload = (data && data.payload) || {};
+    if (evName === "artifact.media_changed") {
+      syncController.notifyMediaChanged({ action: payload.action || null, mediaId: payload.media_id || null });
+    } else if (evName === "artifact.replied") {
+      var replyMsg = payload.message || "";
+      if (replyMsg) showReplyBanner(replyMsg);
+      postToFrame("host.message", {
+        payload: {
+          type: "agent_reply",
+          message: replyMsg,
+          status: payload.status || payload.workflow_status || "replied",
+          hostData: payload.host_data !== undefined ? payload.host_data : null,
+          artifactVersion: Number(payload.version || currentVersion || 1),
+          timestamp: Number(data.created_at_ms || Date.now()),
+        },
+      });
+      refreshMetadata();
+    } else if (evName === "artifact.updated") {
+      if (payload.version && Number(payload.version) > currentVersion && currentVersion > 0) {
+        handleVersionUpdate(payload.version);
+      } else {
         refreshMetadata();
-        refreshStateFromServer();
-      },
-      onCatchUp: function () {
-        refreshMetadata();
-      },
-      onPresence: function (data) {
-        if (connStateEl) {
-          connStateEl.className = "badge badge-ok";
-          connStateEl.textContent = "Live";
-        }
-        if (!bridgeBadgeEl || !data) {
-          return;
-        }
-        var isOnline = null;
-        if (originClientId && Array.isArray(data.connected_clients)) {
-          isOnline = data.connected_clients.indexOf(originClientId) !== -1;
-        } else if (originClientId && data.client_id) {
-          if (data.client_id !== originClientId) {
-            return;
-          }
-          isOnline = Boolean(data.online);
-        } else if (typeof data.online === "boolean") {
-          isOnline = data.online;
-        }
-        if (isOnline !== null) {
-          bridgeBadgeEl.className = isOnline ? "badge badge-ok" : "badge";
-          bridgeBadgeEl.textContent = isOnline ? "Bridge online" : "Bridge offline";
-        }
-      },
-      onChange: function (evName, data) {
-        var payload = (data && data.payload) || {};
-        if (evName === "artifact.replied") {
-          var replyMsg = payload.message || "";
-          if (replyMsg) {
-            showReplyBanner(replyMsg);
-          }
-          // Deliver agent replies over host.message without replacing srcdoc!
-          postToFrame("host.message", {
-            payload: {
-              type: "agent_reply",
-              message: replyMsg,
-              status: payload.status || payload.workflow_status || "replied",
-              hostData: payload.host_data !== undefined ? payload.host_data : null,
-              artifactVersion: Number(payload.version || currentVersion || 1),
-              timestamp: Number(data.created_at_ms || Date.now()),
-            },
-          });
-          refreshMetadata();
-          return;
-        }
-        if (evName === "artifact.updated") {
-          if (payload.version && Number(payload.version) > currentVersion && currentVersion > 0) {
-            handleVersionUpdate(payload.version);
-          } else {
-            refreshMetadata();
-          }
-          return;
-        }
-        if (evName === "artifact.state_changed") {
-          if (isSelfMutation(payload.mutation_id)) {
-            return;
-          }
-          var nextRev = typeof payload.state_revision === "number" ? payload.state_revision : null;
-          if (nextRev !== null && nextRev > currentRevision) {
-            refreshStateFromServer();
-          }
-          return;
-        }
-        if (evName === "artifact.deleted") {
-          host.showToast("This artifact was deleted.", "warn");
-          window.location.href = "/";
-          return;
-        }
-        refreshMetadata();
-      },
+      }
+    } else if (evName === "artifact.state_changed") {
+      if (isSelfMutation(payload.mutation_id)) return;
+      var nextRev = typeof payload.state_revision === "number" ? payload.state_revision : null;
+      if (nextRev !== null && nextRev > currentRevision) refreshStateFromServer({ onlyIfNewer: true });
+    } else if (evName === "artifact.deleted") {
+      host.showToast("This artifact was deleted.", "warn");
+      window.location.href = "/";
+    } else {
+      refreshMetadata();
     }
-  );
+  }
 
-  window.addEventListener("pagehide", function (ev) {
-    if (ev && ev.persisted) {
-      return;
-    }
-    if (lightbox) {
-      lightbox.destroy();
-    }
+  viewerSse = host.createSseManager("/api/v1/browser/stream?artifact_id=" + encodeURIComponent(artifactId), {
+    initialCursor: Number(host.cfg.streamCursor || 0),
+    onOpen: function () { setConnBadge(true, "Live"); },
+    onHeartbeat: function () { setConnBadge(true, "Live"); },
+    onError: function () { setConnBadge(false, "Reconnecting"); },
+    onReset: function () { syncController.scheduleWakeCatchUp(); refreshStateFromServer({ onlyIfNewer: true }); },
+    onCatchUp: function () { syncController.scheduleWakeCatchUp(); },
+    onPresence: function (data) {
+      setConnBadge(true, "Live");
+      if (!els.bridge) return;
+      var isOnline = sync.resolveBridgePresence(originClientId, data);
+      if (isOnline !== null) {
+        els.bridge.className = isOnline ? "badge badge-ok" : "badge";
+        els.bridge.textContent = isOnline ? "Bridge online" : "Bridge offline";
+      }
+    },
+    onChange: handleSseChange,
   });
 
-  loadArtifactFrame("latest");
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") syncController.scheduleWakeCatchUp();
+  });
+  window.addEventListener("pageshow", function (ev) {
+    if (ev && ev.persisted) syncController.scheduleWakeCatchUp();
+  });
+  window.addEventListener("pagehide", function (ev) {
+    if (ev && ev.persisted) return;
+    syncController.dispose();
+    if (lightbox) lightbox.destroy();
+  });
+
+  loadArtifactFrame("latest", { explicit: false });
 })();

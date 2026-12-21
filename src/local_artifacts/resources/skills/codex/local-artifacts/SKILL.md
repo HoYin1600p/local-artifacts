@@ -26,7 +26,7 @@ When calling the `publish_artifact` MCP tool directly, pass your thread binding 
 ## Authoring Rules (Summary)
 
 - No external CDN links. Request vendored libraries via `libraries: ["chartjs", "marked", "mermaid", "lucide"]`.
-- No `fetch()`, `XMLHttpRequest`, or `WebSocket` inside artifact HTML. Use `window.ArtifactBridge.getState()`, `saveState()`, `submit()`, `onHostMessage()`, `onStateChanged()`, `setDirty()`, `ready()`, `openLightbox()`, and `mediaUrl()`.
+- No `fetch()`, `XMLHttpRequest`, or `WebSocket` inside artifact HTML. Use `window.ArtifactBridge.getState()`, `saveState()`, `submit()`, `onHostMessage()`, `onStateChanged()`, `getMedia()`, `onMediaChanged()`, `setDirty()`, `ready()`, `openLightbox()`, and `mediaUrl()`.
 - Mobile-first layout (`min-height: 100dvh`, `16px` input font size floor, `env(safe-area-inset-bottom)` padding).
 - Default to `push_mode: "explicit_submit"` unless continuous debounced updates are explicitly requested.
 
@@ -37,6 +37,7 @@ When calling the `publish_artifact` MCP tool directly, pass your thread binding 
 - **Manage existing attachments:** CLI `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`, or `local-artifacts update <artifact_id> --media <[alias=]path>` to attach media during an HTML update; MCP `upload_media`, `list_media`, `delete_media`. Deleting an attachment removes its disk file, so historical artifact versions referencing it will 404.
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG (never SVG, HTML, or JS attachments). Header validation does not guarantee browser codec support across all devices.
 - **Mobile video & host lightbox:** render videos with `<video controls playsinline>`. `<img>` tags auto-open the built-in host fullscreen lightbox on tap/click; opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or call `ArtifactBridge.openLightbox({ items, index })` / `ArtifactBridge.mediaUrl(...)`.
+- **Live galleries & smart auto-reload:** new uploads/deletes stream over SSE to `getMedia()` / `onMediaChanged()` without reloading the iframe — reconcile DOM nodes by `media_id` to preserve playing `<video>` and scroll position (persist `media_id`/`src`, never resolved `url` with `?mt=`). Smart auto-reload defers HTML updates to a banner when the user is editing, viewing the lightbox, or playing media.
 
 ## Handling `<artifact_event>` Wake Messages & Deferred Pickup
 

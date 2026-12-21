@@ -186,8 +186,8 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 - `submit(action, payload?, { state?, allowConcurrent? })` — Sends an interactive event back to the bound agent session.
 - `notify(message, level?)` — Displays a toast inside the host chrome.
 - `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input.
-- `onHostMessage(fn)` / `onStateChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
-- `openLightbox({ items, index })` / `mediaUrl(...)` — Opens the built-in host fullscreen lightbox and resolves artifact media capability URLs.
+- `onHostMessage(fn)` / `onStateChanged(fn)` / `onMediaChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
+- `getMedia()` / `openLightbox({ items, index })` / `mediaUrl(...)` — Returns the current media list (canonical tokenless `src` + ephemeral capability `url`), opens the built-in host fullscreen lightbox, and resolves artifact media capability URLs.
 - `ready()` / `getMeta()` — Signals readiness and exposes metadata (`artifactId`, `version`, `pushMode`, `debounceMs`, `stateSchemaVersion`, `sdkVersion`, `theme`, `title`).
 
 ### Media Attachments & Host Lightbox (Zero-Base64)
@@ -198,6 +198,7 @@ Local-artifacts stores images, video, and audio on disk under `<data_dir>/media/
 - **Manage attachments:** MCP `upload_media`, `list_media`, `delete_media`; CLI `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`.
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG. **SVG, HTML, and JS attachments are rejected.** Note that server-side header validation does not guarantee browser codec support across all devices.
 - **Mobile video & fullscreen lightbox:** use `<video controls playsinline>` for iOS Safari inline playback. `<img>` elements get automatic click-to-open host fullscreen lightbox (`<img>` auto-lightbox); opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or open programmatically with `ArtifactBridge.openLightbox({ items, index })`.
+- **Live-streaming galleries & smart auto-reload:** Uploading or deleting media pushes `artifact.media_changed` over SSE so open galleries receive live updates via `ArtifactBridge.getMedia()` and `ArtifactBridge.onMediaChanged(fn)` without reloading the iframe. Keep `src` as the canonical tokenless path and treat `url` as an ephemeral capability URL — persist `media_id` or `src` in state, never full resolved objects containing `?mt=`. When new HTML versions arrive while the frame is idle, the host auto-reloads safely; if the user has unsaved edits, an open lightbox, active input focus, or playing `<video>`/`<audio>`, it defers to a non-destructive reload banner.
 - **Historical version caveat:** deleting an attachment removes its file from disk, so older artifact versions that still reference that `media_id` will return `404` for that asset.
 
 ### Push Modes

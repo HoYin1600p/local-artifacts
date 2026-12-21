@@ -22,7 +22,8 @@ from local_artifacts.core.constants import (
 )
 from local_artifacts.core.contracts import MediaRepository
 from local_artifacts.core.errors import LocalArtifactsError
-from local_artifacts.core.models import PublishArtifactRequest
+from local_artifacts.core.models import PublishArtifactRequest, UpdateArtifactRequest
+from local_artifacts.core.protocol import SSE_ARTIFACT_UPDATED, SSE_MEDIA_CHANGED
 from local_artifacts.server.db import SCHEMA_V1_SQL, ArtifactDatabase
 from local_artifacts.server.media_store import (
     AsyncFileReader,
@@ -30,6 +31,7 @@ from local_artifacts.server.media_store import (
     MediaStore,
     sniff_media_header,
 )
+from local_artifacts.server.pubsub import InMemoryEventBus
 
 
 def _make_png(width: int = 32, height: int = 24, extra: bytes = b"") -> bytes:
@@ -121,6 +123,7 @@ async def media_env(tmp_path: Path, fake_clock: FakeClock):
         media_coordinator=coordinator,
     )
     await db.open()
+    db.set_event_bus(InMemoryEventBus())
     store = MediaStore(db.media_dir, coordinator)
     yield db, store, coordinator, fake_clock
     await db.close()
@@ -912,3 +915,347 @@ async def test_global_reservation_and_scoped_publish_permissions(media_env) -> N
             scoped_client_id="client-a",
         )
     assert exc_other.value.code == ErrorCode.FORBIDDEN_USER
+
+
+def _drain_queue(q: asyncio.Queue) -> list:
+    items = []
+    while True:
+        try:
+            items.append(q.get_nowait())
+        except asyncio.QueueEmpty:
+            break
+    return items
+
+
+async def test_media_changelog_published_vs_reservation_replay_and_failures(media_env) -> None:
+    db, store, _coord, _clock = media_env
+    bus: InMemoryEventBus = db._event_bus
+    q = bus.subscribe_queue()
+    png = _make_png(12, 12)
+    try:
+        # Reservation upload & delete MUST emit ZERO SSE_MEDIA_CHANGED (live or durable).
+        res = await db.reserve_artifact_id(owner_client_id="client-a", actor="agent", ttl_sec=600)
+        res_staged = await store.stage_upload_stream(
+            res.artifact_id, _chunks_from(png, 1024), filename="res.png"
+        )
+        res_rec, _ = await db.insert_artifact_media(
+            res_staged,
+            public_base_url="https://artifacts.example.ts.net",
+            actor="agent",
+            scoped_client_id="client-a",
+            max_artifact_bytes=1024 * 1024,
+            max_artifact_count=10,
+            max_total_bytes=10 * 1024 * 1024,
+        )
+        await db.delete_artifact_media_with_replay(
+            res.artifact_id, res_rec.media_id, actor="agent", scoped_client_id="client-a"
+        )
+        assert [e for e in _drain_queue(q) if e.change_type == SSE_MEDIA_CHANGED] == []
+        res_changes, _ = await db.read_changes_after(0, artifact_id=res.artifact_id)
+        assert [e for e in res_changes if e.change_type == SSE_MEDIA_CHANGED] == []
+
+        # Published upload emits EXACTLY 1 durable row + live event with minimal payload.
+        art_id = await _publish_art(db, client_id="client-a")
+        _drain_queue(q)
+        staged = await store.stage_upload_stream(art_id, _chunks_from(png, 1024), filename="pub.png")
+        rec, rep = await db.insert_artifact_media(
+            staged,
+            public_base_url="https://artifacts.example.ts.net",
+            actor="agent",
+            scoped_client_id="client-a",
+            max_artifact_bytes=1024 * 1024,
+            max_artifact_count=10,
+            max_total_bytes=10 * 1024 * 1024,
+            idempotency_key="upl-evt-1",
+        )
+        assert rep is False
+        live_up = [e for e in _drain_queue(q) if e.change_type == SSE_MEDIA_CHANGED]
+        assert len(live_up) == 1
+        assert live_up[0].payload == {
+            "artifact_id": art_id,
+            "action": "uploaded",
+            "media_id": rec.media_id,
+        }
+
+        # Idempotent upload replay emits NO duplicate event.
+        staged_dup = await store.stage_upload_stream(art_id, _chunks_from(png, 1024), filename="pub.png")
+        rec_dup, rep_dup = await db.insert_artifact_media(
+            staged_dup,
+            public_base_url="https://artifacts.example.ts.net",
+            actor="agent",
+            scoped_client_id="client-a",
+            max_artifact_bytes=1024 * 1024,
+            max_artifact_count=10,
+            max_total_bytes=10 * 1024 * 1024,
+            idempotency_key="upl-evt-1",
+        )
+        assert rep_dup is True
+        assert rec_dup.media_id == rec.media_id
+        assert _drain_queue(q) == []
+
+        # Quota failure and auth failure emit NO phantom events.
+        staged_q = await store.stage_upload_stream(art_id, _chunks_from(png, 1024), filename="q.png")
+        with pytest.raises(LocalArtifactsError) as exc_q:
+            await db.insert_artifact_media(
+                staged_q,
+                public_base_url="https://artifacts.example.ts.net",
+                actor="agent",
+                scoped_client_id="client-a",
+                max_artifact_bytes=1024 * 1024,
+                max_artifact_count=1,
+                max_total_bytes=10 * 1024 * 1024,
+            )
+        assert exc_q.value.code == ErrorCode.MEDIA_QUOTA_EXCEEDED
+        staged_auth = await store.stage_upload_stream(art_id, _chunks_from(png, 1024), filename="a.png")
+        with pytest.raises(LocalArtifactsError) as exc_a:
+            await db.insert_artifact_media(
+                staged_auth,
+                public_base_url="https://artifacts.example.ts.net",
+                actor="agent",
+                scoped_client_id="client-b",
+                max_artifact_bytes=1024 * 1024,
+                max_artifact_count=10,
+                max_total_bytes=10 * 1024 * 1024,
+            )
+        assert exc_a.value.code == ErrorCode.FORBIDDEN_USER
+        assert _drain_queue(q) == []
+
+        # Published delete emits EXACTLY 1 durable row + live event.
+        del_rep = await db.delete_artifact_media_with_replay(
+            art_id,
+            rec.media_id,
+            actor="agent",
+            scoped_client_id="client-a",
+            idempotency_key="del-evt-1",
+        )
+        assert del_rep is False
+        live_del = [e for e in _drain_queue(q) if e.change_type == SSE_MEDIA_CHANGED]
+        assert len(live_del) == 1
+        assert live_del[0].payload == {
+            "artifact_id": art_id,
+            "action": "deleted",
+            "media_id": rec.media_id,
+        }
+
+        # Idempotent delete replay emits NO duplicate event.
+        del_rep2 = await db.delete_artifact_media_with_replay(
+            art_id,
+            rec.media_id,
+            actor="agent",
+            scoped_client_id="client-a",
+            idempotency_key="del-evt-1",
+        )
+        assert del_rep2 is True
+        assert _drain_queue(q) == []
+
+        durable, _ = await db.read_changes_after(0, artifact_id=art_id)
+        media_durable = [e for e in durable if e.change_type == SSE_MEDIA_CHANGED]
+        assert [e.payload["action"] for e in media_durable] == ["uploaded", "deleted"]
+    finally:
+        bus.unsubscribe_queue(q)
+
+
+async def test_delete_emits_media_changed_before_fs_cleanup_yields(
+    media_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, store, coord, _clock = media_env
+    bus: InMemoryEventBus = db._event_bus
+    q = bus.subscribe_queue()
+    try:
+        art_id = await _publish_art(db)
+        staged = await store.stage_upload_stream(
+            art_id, _chunks_from(_make_png(6, 6), 1024), filename="order.png"
+        )
+        rec, _ = await db.insert_artifact_media(
+            staged,
+            public_base_url="https://artifacts.example.ts.net",
+            actor="agent",
+            scoped_client_id=None,
+            max_artifact_bytes=1024 * 1024,
+            max_artifact_count=10,
+            max_total_bytes=10 * 1024 * 1024,
+        )
+        _drain_queue(q)
+
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        real_remove = coord.remove_file_safe
+
+        async def paused_remove(path: Path) -> bool:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            return await real_remove(path)
+
+        monkeypatch.setattr(coord, "remove_file_safe", paused_remove)
+        del_task = asyncio.create_task(
+            db.delete_artifact_media_with_replay(art_id, rec.media_id, actor="agent")
+        )
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+
+        # SSE_MEDIA_CHANGED MUST already be emitted BEFORE filesystem cleanup finishes.
+        pre_events = _drain_queue(q)
+        assert len(pre_events) == 1
+        assert pre_events[0].change_type == SSE_MEDIA_CHANGED
+        assert pre_events[0].payload == {
+            "artifact_id": art_id,
+            "action": "deleted",
+            "media_id": rec.media_id,
+        }
+
+        # Concurrent artifact update while delete cleanup is paused gets a strictly higher sequence.
+        await db.update_artifact(
+            art_id,
+            UpdateArtifactRequest(html="<p>v2</p>"),
+            public_base_url="https://artifacts.example.ts.net",
+        )
+        post_events = _drain_queue(q)
+        assert any(e.change_type == SSE_ARTIFACT_UPDATED for e in post_events)
+        upd_entry = next(e for e in post_events if e.change_type == SSE_ARTIFACT_UPDATED)
+        assert pre_events[0].change_seq < upd_entry.change_seq
+
+        release_cleanup.set()
+        await del_task
+    finally:
+        bus.unsubscribe_queue(q)
+
+
+async def test_media_changelog_commit_cancel_emits_and_uncertain_failure_does_not(
+    media_env,
+) -> None:
+    db, store, _coord, _clock = media_env
+    bus: InMemoryEventBus = db._event_bus
+    q = bus.subscribe_queue()
+    try:
+        art_id = await _publish_art(db)
+        _drain_queue(q)
+        conn = db._require_writer()
+        orig_exec = conn.execute
+
+        # Case 1: COMMIT succeeds, then CancelledError hits await -> MUST emit live + durable.
+        staged1 = await store.stage_upload_stream(
+            art_id, _chunks_from(_make_png(5, 5), 1024), filename="cancel_ok.png"
+        )
+        fired1 = False
+
+        async def commit_then_cancel(sql: str, *args, **kwargs):
+            nonlocal fired1
+            res = await orig_exec(sql, *args, **kwargs)
+            if not fired1 and sql == "COMMIT":
+                fired1 = True
+                raise asyncio.CancelledError()
+            return res
+
+        conn.execute = commit_then_cancel  # type: ignore[method-assign]
+        with pytest.raises(asyncio.CancelledError):
+            await db.insert_artifact_media(
+                staged1,
+                public_base_url="https://artifacts.example.ts.net",
+                actor="agent",
+                scoped_client_id=None,
+                max_artifact_bytes=1024 * 1024,
+                max_artifact_count=10,
+                max_total_bytes=10 * 1024 * 1024,
+            )
+        conn.execute = orig_exec  # type: ignore[method-assign]
+        ev1 = [e for e in _drain_queue(q) if e.change_type == SSE_MEDIA_CHANGED]
+        assert len(ev1) == 1
+        assert ev1[0].payload["media_id"] == staged1.media_id
+        durable1, _ = await db.read_changes_after(0, artifact_id=art_id)
+        assert any(
+            e.change_type == SSE_MEDIA_CHANGED and e.payload["media_id"] == staged1.media_id
+            for e in durable1
+        )
+
+        # Case 2: COMMIT fails AND verification fails (truly uncertain) -> MUST NOT fabricate event.
+        staged2 = await store.stage_upload_stream(
+            art_id, _chunks_from(_make_png(6, 6), 1024), filename="uncertain_fail.png"
+        )
+        orig_check = db._check_media_committed_shielded
+        fired2 = False
+
+        async def fail_commit(sql: str, *args, **kwargs):
+            nonlocal fired2
+            if not fired2 and sql == "COMMIT":
+                fired2 = True
+                raise sqlite3.OperationalError("simulated uncertain commit")
+            return await orig_exec(sql, *args, **kwargs)
+
+        async def fail_check(_mid: str) -> bool:
+            raise sqlite3.OperationalError("reader down")
+
+        conn.execute = fail_commit  # type: ignore[method-assign]
+        db._check_media_committed_shielded = fail_check  # type: ignore[method-assign]
+        with pytest.raises(sqlite3.OperationalError):
+            await db.insert_artifact_media(
+                staged2,
+                public_base_url="https://artifacts.example.ts.net",
+                actor="agent",
+                scoped_client_id=None,
+                max_artifact_bytes=1024 * 1024,
+                max_artifact_count=10,
+                max_total_bytes=10 * 1024 * 1024,
+            )
+        conn.execute = orig_exec  # type: ignore[method-assign]
+        db._check_media_committed_shielded = orig_check  # type: ignore[method-assign]
+        assert _drain_queue(q) == []
+
+        # Case 3: COMMIT raises AFTER actually committing AND verification confirms True -> emits live!
+        staged3 = await store.stage_upload_stream(
+            art_id, _chunks_from(_make_png(7, 7), 1024), filename="uncertain_committed.png"
+        )
+        fired3 = False
+
+        async def commit_then_err(sql: str, *args, **kwargs):
+            nonlocal fired3
+            res = await orig_exec(sql, *args, **kwargs)
+            if not fired3 and sql == "COMMIT":
+                fired3 = True
+                raise sqlite3.OperationalError("connection blip after commit")
+            return res
+
+        conn.execute = commit_then_err  # type: ignore[method-assign]
+        with pytest.raises(sqlite3.OperationalError):
+            await db.insert_artifact_media(
+                staged3,
+                public_base_url="https://artifacts.example.ts.net",
+                actor="agent",
+                scoped_client_id=None,
+                max_artifact_bytes=1024 * 1024,
+                max_artifact_count=10,
+                max_total_bytes=10 * 1024 * 1024,
+            )
+        conn.execute = orig_exec  # type: ignore[method-assign]
+        ev3 = [e for e in _drain_queue(q) if e.change_type == SSE_MEDIA_CHANGED]
+        assert len(ev3) == 1
+        assert ev3[0].payload["media_id"] == staged3.media_id
+    finally:
+        bus.unsubscribe_queue(q)
+
+
+async def test_media_equal_timestamp_orders_deterministically_by_media_id(media_env) -> None:
+    db, store, _coord, _clock = media_env
+    art_id = await _publish_art(db)
+    png = _make_png(4, 4)
+    uploaded_ids = []
+    for idx in range(3):
+        staged = await store.stage_upload_stream(
+            art_id, _chunks_from(png, 1024), filename=f"same_{idx}.png"
+        )
+        rec, _ = await db.insert_artifact_media(
+            staged,
+            public_base_url="https://artifacts.example.ts.net",
+            actor="agent",
+            scoped_client_id=None,
+            max_artifact_bytes=1024 * 1024,
+            max_artifact_count=10,
+            max_total_bytes=10 * 1024 * 1024,
+        )
+        uploaded_ids.append(rec.media_id)
+
+    listed = await db.list_artifact_media(
+        art_id, public_base_url="https://artifacts.example.ts.net"
+    )
+    full = await db.get_artifact(art_id, public_base_url="https://artifacts.example.ts.net")
+    expected_order = sorted(uploaded_ids)
+    assert [m.media_id for m in listed.items] == expected_order
+    assert [m.media_id for m in full.media] == expected_order

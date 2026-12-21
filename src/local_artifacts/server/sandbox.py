@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, Unpack
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from local_artifacts.core.config import origin_of
@@ -32,6 +32,7 @@ from local_artifacts.server.vendor_manifest import (
 __all__ = [
     "FRAME_NONCE_PLACEHOLDER",
     "HOST_NONCE_PLACEHOLDER",
+    "SrcdocOptions",
     "SrcdocTemplate",
     "VendorAsset",
     "VendorManifest",
@@ -45,6 +46,22 @@ __all__ = [
     "sandbox_csp_meta_content",
     "strict_host_csp_header",
 ]
+
+
+class SrcdocOptions(TypedDict, total=False):
+    """Optional keyword arguments accepted by ``build_srcdoc_template`` and ``assemble_srcdoc``."""
+
+    title: str
+    libraries: list[str] | None
+    initial_state: dict[str, Any] | None
+    initial_media: list[dict[str, Any]] | None
+    state_revision: int
+    push_mode: str
+    debounce_ms: int
+    state_schema_version: int
+    theme: str
+    vendor_dir: str | None
+    media_token: str | None
 
 FRAME_NONCE_PLACEHOLDER = "__LA_FRAME_NONCE__"
 HOST_NONCE_PLACEHOLDER = "__LA_HOST_NONCE__"
@@ -331,7 +348,7 @@ def _rewrite_attrs(
     manifest: VendorManifest,
     used_vendor_aliases: set[str],
     artifact_id: str | None = None,
-    media_token: str = "",
+    media_token: str | None = None,
 ) -> tuple[list[tuple[str, str | None]], bool]:
     out: list[tuple[str, str | None]] = []
     rewrote_vendor = False
@@ -430,13 +447,13 @@ class _StructuralArtifactParser(HTMLParser):
         public_origin: str,
         manifest: VendorManifest,
         artifact_id: str | None = None,
-        media_token: str = "",
+        media_token: str | None = None,
     ) -> None:
         super().__init__(convert_charrefs=False)
         self.public_origin = public_origin
         self.manifest = manifest
         self.artifact_id = _validated_artifact_id(artifact_id)
-        self.media_token = media_token
+        self.media_token: str | None = media_token or None
         self.html_attrs: list[tuple[str, str | None]] = []
         self.body_attrs: list[tuple[str, str | None]] = []
         self._seen_html = False
@@ -669,15 +686,17 @@ def _build_bootstrap_segments(
     *,
     meta: dict[str, Any],
     initial_state: dict[str, Any],
+    initial_media: list[dict[str, Any]] | None = None,
     parent_origin: str,
-    media_token: str = "",
+    media_token: str | None = None,
 ) -> tuple[tuple[str, str, str], tuple[str, str]]:
     """Build JSON bootstrap ``<script>`` with structured slots for frame & host nonces."""
     payload = {
         "parentOrigin": parent_origin,
-        "mediaToken": media_token,
+        "mediaToken": media_token or "",
         "meta": meta,
         "state": initial_state,
+        "media": initial_media if isinstance(initial_media, list) else [],
     }
     base_json = escape_script_json(payload)
     rest = base_json[1:]
@@ -696,28 +715,32 @@ def _safe_inline_style_text(css_source: str) -> str:
     return css_source.replace("</style", "<\\/style").replace("</STYLE", "<\\/STYLE")
 
 
-def build_srcdoc_template(
+def _assemble_srcdoc_template(
     author_html: str,
     *,
     public_origin: str,
     artifact_id: str,
     version: int,
-    title: str = "",
-    libraries: list[str] | None = None,
-    initial_state: dict[str, Any] | None = None,
-    state_revision: int = 0,
-    push_mode: str = "explicit_submit",
-    debounce_ms: int = 2000,
-    state_schema_version: int = 1,
-    theme: str = "dark",
-    vendor_dir: str | None = None,
-    media_token: str = "",
+    options: SrcdocOptions,
 ) -> SrcdocTemplate:
-    """Assemble a sandboxed ``srcdoc`` template structurally without regexes."""
+    """Shared structural ``srcdoc`` template builder for public sandbox entrypoints."""
     origin = origin_of(public_origin)
     safe_aid = _validated_artifact_id(artifact_id)
     if safe_aid is None:
         raise ValueError("Invalid artifact_id")
+
+    title = options.get("title", "")
+    libraries = options.get("libraries")
+    initial_state = options.get("initial_state")
+    initial_media = options.get("initial_media")
+    state_revision = options.get("state_revision", 0)
+    push_mode = options.get("push_mode", "explicit_submit")
+    debounce_ms = options.get("debounce_ms", 2000)
+    state_schema_version = options.get("state_schema_version", 1)
+    theme = options.get("theme", "dark")
+    vendor_dir = options.get("vendor_dir")
+    media_token: str | None = options.get("media_token") or None
+
     manifest = load_vendor_manifest(vendor_dir)
 
     parser = _StructuralArtifactParser(
@@ -750,6 +773,7 @@ def build_srcdoc_template(
     (b0, b1, b2), slots = _build_bootstrap_segments(
         meta=meta_payload,
         initial_state=initial_state if isinstance(initial_state, dict) else {},
+        initial_media=initial_media if isinstance(initial_media, list) else [],
         parent_origin=origin,
         media_token=media_token,
     )
@@ -806,6 +830,24 @@ def build_srcdoc_template(
     )
 
 
+def build_srcdoc_template(
+    author_html: str,
+    *,
+    public_origin: str,
+    artifact_id: str,
+    version: int,
+    **options: Unpack[SrcdocOptions],
+) -> SrcdocTemplate:
+    """Assemble a sandboxed ``srcdoc`` template structurally without regexes."""
+    return _assemble_srcdoc_template(
+        author_html,
+        public_origin=public_origin,
+        artifact_id=artifact_id,
+        version=version,
+        options=options,
+    )
+
+
 def assemble_srcdoc(
     author_html: str,
     *,
@@ -814,37 +856,19 @@ def assemble_srcdoc(
     version: int,
     frame_nonce: str | None = None,
     host_nonce: str | None = None,
-    title: str = "",
-    libraries: list[str] | None = None,
-    initial_state: dict[str, Any] | None = None,
-    state_revision: int = 0,
-    push_mode: str = "explicit_submit",
-    debounce_ms: int = 2000,
-    state_schema_version: int = 1,
-    theme: str = "dark",
-    vendor_dir: str | None = None,
-    media_token: str = "",
+    **options: Unpack[SrcdocOptions],
 ) -> str:
     """Convenience wrapper returning the assembled ``srcdoc`` HTML string.
 
     If ``frame_nonce`` and ``host_nonce`` are omitted, placeholders are placed
     strictly in the bootstrap ``<script>`` block.
     """
-    template = build_srcdoc_template(
+    template = _assemble_srcdoc_template(
         author_html,
         public_origin=public_origin,
         artifact_id=artifact_id,
         version=version,
-        title=title,
-        libraries=libraries,
-        initial_state=initial_state,
-        state_revision=state_revision,
-        push_mode=push_mode,
-        debounce_ms=debounce_ms,
-        state_schema_version=state_schema_version,
-        theme=theme,
-        vendor_dir=vendor_dir,
-        media_token=media_token,
+        options=options,
     )
     if frame_nonce is None or host_nonce is None:
         return template.render_with_placeholders()

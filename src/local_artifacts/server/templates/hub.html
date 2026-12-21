@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>Local Artifacts</title>
-  <link rel="stylesheet" href="/static/host.css">
+  <link rel="stylesheet" href="/static/host.css?v={{ASSET_V}}">
 </head>
 <body class="hub-page">
   <header class="topbar">
@@ -48,7 +48,7 @@
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
-  <script src="/static/host-common.js"></script>
-  <script src="/static/host-hub.js"></script>
+  <script src="/static/host-common.js?v={{ASSET_V}}"></script>
+  <script src="/static/host-hub.js?v={{ASSET_V}}"></script>
 </body>
 </html>

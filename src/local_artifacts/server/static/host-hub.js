@@ -241,7 +241,10 @@
         loadArtifacts({ append: false });
       }
     },
-    onChange: function () {
+    onChange: function (evName) {
+      if (evName === "artifact.media_changed") {
+        return;
+      }
       loadArtifacts({ append: false });
     },
     onPresence: function () {

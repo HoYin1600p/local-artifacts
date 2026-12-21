@@ -21,6 +21,12 @@
   var hostNonce = String(bootstrap.hostNonce || "");
   var parentOrigin = String(bootstrap.parentOrigin || "");
   var mediaToken = String(bootstrap.mediaToken || "");
+  var mediaTokenExpiresAt =
+    typeof bootstrap.mediaTokenExpiresAt === "number" &&
+    isFinite(bootstrap.mediaTokenExpiresAt) &&
+    bootstrap.mediaTokenExpiresAt > 0
+      ? bootstrap.mediaTokenExpiresAt
+      : 0;
   var rawMeta = bootstrap.meta && typeof bootstrap.meta === "object" ? bootstrap.meta : {};
 
   var LIGHTBOX_MAX_PAYLOAD_BYTES = 200 * 1024;
@@ -124,7 +130,37 @@
 
   var hostMessageHandlers = new Set();
   var stateChangedHandlers = new Set();
+  var mediaChangedHandlers = new Set();
   var beforeReloadHandlers = new Set();
+
+  var currentMedia = [];
+  var ACTIVITY_THROTTLE_MS = 1000;
+  var NON_EDITABLE_INPUT_TYPES = {
+    button: true,
+    submit: true,
+    reset: true,
+    checkbox: true,
+    radio: true,
+    image: true,
+    hidden: true,
+  };
+  var activeMediaEls = new Set();
+  var mediaObserver = null;
+  var lastInteractionAt = 0;
+  var lastActivityEmitAt = 0;
+  var activityThrottleTimer = null;
+  var activityTrailingPending = false;
+  var focusoutTimer = null;
+  var lastReportedEditing = false;
+  var lastReportedPlaying = false;
+  var windowFocused = true;
+  if (document && typeof document.hasFocus === "function") {
+    try {
+      windowFocused = Boolean(document.hasFocus());
+    } catch (_errFocus) {
+      windowFocused = true;
+    }
+  }
 
   function nextReqId() {
     reqCounter += 1;
@@ -172,11 +208,32 @@
     });
   }
 
+  function stopMediaObserver() {
+    if (mediaObserver) {
+      try {
+        mediaObserver.disconnect();
+      } catch (_err) {
+        // Ignore observer disconnect errors during teardown.
+      }
+      mediaObserver = null;
+    }
+  }
+
   function rejectAllPending(reason) {
     if (disposed) {
       return;
     }
     disposed = true;
+    stopMediaObserver();
+    if (activityThrottleTimer !== null) {
+      clearTimeout(activityThrottleTimer);
+      activityThrottleTimer = null;
+    }
+    if (focusoutTimer !== null) {
+      clearTimeout(focusoutTimer);
+      focusoutTimer = null;
+    }
+    activityTrailingPending = false;
     var err = new Error(reason || "Bridge disposed");
     pending.forEach(function (entry) {
       clearTimeout(entry.timer);
@@ -238,10 +295,12 @@
       pending.delete(data.reqId);
       clearTimeout(entry.timer);
       if (data.ok) {
-        if (typeof data.stateRevision === "number") {
+        var hasRespRev = typeof data.stateRevision === "number" && isFinite(data.stateRevision);
+        var isRespCurrentOrNewer = !hasRespRev || data.stateRevision >= stateRevision;
+        if (hasRespRev && data.stateRevision > stateRevision) {
           stateRevision = data.stateRevision;
         }
-        if (data.state && typeof data.state === "object") {
+        if (isRespCurrentOrNewer && data.state && typeof data.state === "object") {
           currentState = deepClone(data.state);
         }
         entry.resolve(data.result || { stateRevision: stateRevision });
@@ -256,10 +315,14 @@
     }
 
     if (type === "host.state_updated") {
+      var hasUpdateRev = typeof data.stateRevision === "number" && isFinite(data.stateRevision);
+      if (hasUpdateRev && data.stateRevision < stateRevision) {
+        return;
+      }
       if (data.state && typeof data.state === "object") {
         currentState = deepClone(data.state);
       }
-      if (typeof data.stateRevision === "number") {
+      if (hasUpdateRev) {
         stateRevision = data.stateRevision;
       }
       conflictAborted = false;
@@ -268,6 +331,38 @@
         state: currentState,
         stateRevision: stateRevision,
         source: String(data.source || "host"),
+      });
+      return;
+    }
+
+    if (type === "host.media_updated") {
+      if (typeof data.mediaToken === "string") {
+        applyMediaToken(data.mediaToken, data.mediaTokenExpiresAt);
+      }
+      if (Array.isArray(data.media)) {
+        currentMedia = normalizeMediaList(data.media);
+      }
+      invokeHandlers(mediaChangedHandlers, {
+        media: currentMedia,
+        action: typeof data.action === "string" && data.action ? data.action : "sync",
+        mediaId: typeof data.mediaId === "string" && data.mediaId ? data.mediaId : null,
+        timestamp:
+          typeof data.timestamp === "number" && isFinite(data.timestamp)
+            ? data.timestamp
+            : Date.now(),
+      });
+      return;
+    }
+
+    if (type === "host.query_activity") {
+      var activitySnap = computeActivitySnapshot();
+      lastReportedEditing = activitySnap.editing;
+      lastReportedPlaying = activitySnap.playingMedia;
+      postToHost("bridge.activity_reply", {
+        reqId: typeof data.reqId === "string" ? data.reqId : "",
+        editing: activitySnap.editing,
+        playingMedia: activitySnap.playingMedia,
+        lastInteractionAgeMs: activitySnap.lastInteractionAgeMs,
       });
       return;
     }
@@ -293,16 +388,15 @@
     }
 
     if (type === "host.media_token") {
-      var nextToken = data.ok && typeof data.mediaToken === "string" ? data.mediaToken : "";
-      if (data.ok && typeof data.mediaToken === "string") {
-        mediaToken = data.mediaToken;
+      if (data.ok === true && typeof data.mediaToken === "string") {
+        applyMediaToken(data.mediaToken, data.expiresAt);
       }
       var tokenEntry = data.reqId ? pending.get(data.reqId) : null;
       if (tokenEntry) {
         pending.delete(data.reqId);
         clearTimeout(tokenEntry.timer);
-        if (data.ok) {
-          tokenEntry.resolve(nextToken);
+        if (data.ok === true) {
+          tokenEntry.resolve(mediaToken);
         } else {
           tokenEntry.reject(new Error(String(data.error || "Failed to refresh media token")));
         }
@@ -461,6 +555,333 @@
     var base = (parentOrigin || "") + "/media/" + artifactId + "/" + target;
     return base + (nextQuery ? "?" + nextQuery : "") + fragment;
   }
+
+  function stripQueryFromUrl(rawUrl) {
+    if (typeof rawUrl !== "string") {
+      return "";
+    }
+    var trimmed = rawUrl.trim();
+    if (!trimmed) {
+      return "";
+    }
+    var hashIdx = trimmed.indexOf("#");
+    var beforeHash = hashIdx === -1 ? trimmed : trimmed.slice(0, hashIdx);
+    var queryIdx = beforeHash.indexOf("?");
+    return queryIdx === -1 ? beforeHash : beforeHash.slice(0, queryIdx);
+  }
+
+  function toCanonicalMediaSrc(rawSrc, artifactId, mediaId) {
+    var aid = artifactId || meta.artifactId || "";
+    var mid = mediaId || "";
+    var stripped = stripQueryFromUrl(rawSrc);
+    if (stripped) {
+      if (parentOrigin && stripped.indexOf(parentOrigin + "/media/") === 0) {
+        return stripped.slice(parentOrigin.length);
+      }
+      if (stripped.indexOf("/media/") === 0) {
+        return stripped;
+      }
+      if (aid && MEDIA_TARGET_RE.test(stripped)) {
+        return "/media/" + aid + "/" + stripped;
+      }
+    }
+    if (aid && mid) {
+      return "/media/" + aid + "/" + mid;
+    }
+    return stripped;
+  }
+
+  function normalizeMediaItem(m) {
+    if (!m || typeof m !== "object") {
+      return null;
+    }
+    var mediaId = typeof m.media_id === "string" ? m.media_id.trim() : "";
+    var artifactId =
+      typeof m.artifact_id === "string" && m.artifact_id.trim()
+        ? m.artifact_id.trim()
+        : meta.artifactId;
+    var rawSrc = typeof m.src === "string" ? m.src : "";
+    var tokenlessSrc = toCanonicalMediaSrc(rawSrc, artifactId, mediaId);
+    if (!mediaId && !tokenlessSrc) {
+      return null;
+    }
+    return {
+      media_id: mediaId,
+      artifact_id: artifactId,
+      filename: typeof m.filename === "string" ? m.filename : "",
+      mime_type: typeof m.mime_type === "string" ? m.mime_type : "",
+      size_bytes: typeof m.size_bytes === "number" && isFinite(m.size_bytes) ? m.size_bytes : 0,
+      sha256: typeof m.sha256 === "string" ? m.sha256 : "",
+      src: tokenlessSrc,
+      url: tokenlessSrc ? resolveMediaUrl(tokenlessSrc) : "",
+      width: typeof m.width === "number" && isFinite(m.width) ? m.width : null,
+      height: typeof m.height === "number" && isFinite(m.height) ? m.height : null,
+      duration_ms:
+        typeof m.duration_ms === "number" && isFinite(m.duration_ms) ? m.duration_ms : null,
+      created_at_ms:
+        typeof m.created_at_ms === "number" && isFinite(m.created_at_ms) ? m.created_at_ms : 0,
+    };
+  }
+
+  function normalizeMediaList(list) {
+    var out = [];
+    if (!Array.isArray(list)) {
+      return out;
+    }
+    var i;
+    for (i = 0; i < list.length; i += 1) {
+      var item = normalizeMediaItem(list[i]);
+      if (item) {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  function applyMediaToken(tok, expiresAt) {
+    if (typeof tok !== "string") {
+      return false;
+    }
+    var expNum = typeof expiresAt === "number" && isFinite(expiresAt) ? expiresAt : 0;
+    if (expNum > 0 && mediaTokenExpiresAt > 0 && expNum < mediaTokenExpiresAt) {
+      return false;
+    }
+    mediaToken = tok;
+    if (expNum > 0) {
+      mediaTokenExpiresAt = expNum;
+    }
+    // Re-normalize currentMedia URLs without mutating existing playing <video> DOM nodes.
+    currentMedia = normalizeMediaList(currentMedia);
+    return true;
+  }
+
+  currentMedia = normalizeMediaList(Array.isArray(bootstrap.media) ? bootstrap.media : []);
+
+  function isEditableElement(el) {
+    if (!el || typeof el !== "object") {
+      return false;
+    }
+    if (el.disabled === true || el.readOnly === true) {
+      return false;
+    }
+    var tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+    if (tag === "TEXTAREA" || tag === "SELECT") {
+      return true;
+    }
+    if (tag === "INPUT") {
+      var rawType = "";
+      if (typeof el.getAttribute === "function" && el.getAttribute("type") !== null) {
+        rawType = String(el.getAttribute("type") || "");
+      } else if (typeof el.type === "string") {
+        rawType = el.type;
+      }
+      var inputType = rawType.trim().toLowerCase() || "text";
+      return !Object.prototype.hasOwnProperty.call(NON_EDITABLE_INPUT_TYPES, inputType);
+    }
+    if (el.isContentEditable === true) {
+      return true;
+    }
+    if (typeof el.getAttribute === "function") {
+      var ceAttr = el.getAttribute("contenteditable");
+      if (ceAttr !== null && ceAttr !== undefined) {
+        var ceVal = String(ceAttr).trim().toLowerCase();
+        if (ceVal === "" || ceVal === "true" || ceVal === "plaintext-only") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function documentHasFocus() {
+    if (document && typeof document.hasFocus === "function") {
+      try {
+        return Boolean(document.hasFocus());
+      } catch (_err) {
+        return windowFocused;
+      }
+    }
+    return windowFocused;
+  }
+
+  function computeEditing() {
+    if (!document) {
+      return false;
+    }
+    return Boolean(documentHasFocus() && isEditableElement(document.activeElement));
+  }
+
+  function isMediaElement(el) {
+    if (!el || typeof el.tagName !== "string") {
+      return false;
+    }
+    var tag = el.tagName.toUpperCase();
+    return tag === "VIDEO" || tag === "AUDIO";
+  }
+
+  function pruneDetachedMedia() {
+    var removed = false;
+    var toRemove = [];
+    activeMediaEls.forEach(function (el) {
+      if (!el || el.isConnected === false) {
+        toRemove.push(el);
+      }
+    });
+    var i;
+    for (i = 0; i < toRemove.length; i += 1) {
+      activeMediaEls.delete(toRemove[i]);
+      removed = true;
+    }
+    if (activeMediaEls.size === 0) {
+      stopMediaObserver();
+    }
+    return removed;
+  }
+
+  function computeActivitySnapshot() {
+    pruneDetachedMedia();
+    var editing = computeEditing();
+    var playingMedia = activeMediaEls.size > 0;
+    var lastInteractionAgeMs =
+      lastInteractionAt > 0 ? Math.max(0, Date.now() - lastInteractionAt) : null;
+    return {
+      editing: editing,
+      playingMedia: playingMedia,
+      lastInteractionAgeMs: lastInteractionAgeMs,
+    };
+  }
+
+  function emitActivityNow() {
+    if (disposed) {
+      return;
+    }
+    if (activityThrottleTimer !== null) {
+      clearTimeout(activityThrottleTimer);
+      activityThrottleTimer = null;
+    }
+    activityTrailingPending = false;
+    var snap = computeActivitySnapshot();
+    lastReportedEditing = snap.editing;
+    lastReportedPlaying = snap.playingMedia;
+    lastActivityEmitAt = Date.now();
+    postToHost("bridge.activity", snap);
+  }
+
+  function checkActivityTransitions() {
+    if (disposed) {
+      return;
+    }
+    pruneDetachedMedia();
+    var editing = computeEditing();
+    var playingMedia = activeMediaEls.size > 0;
+    if (editing !== lastReportedEditing || playingMedia !== lastReportedPlaying) {
+      emitActivityNow();
+    }
+  }
+
+  function ensureMediaObserver() {
+    if (activeMediaEls.size === 0) {
+      stopMediaObserver();
+      return;
+    }
+    if (mediaObserver || disposed) {
+      return;
+    }
+    if (typeof MutationObserver !== "function" || !document || !document.documentElement) {
+      return;
+    }
+    mediaObserver = new MutationObserver(function () {
+      var pruned = pruneDetachedMedia();
+      if (pruned) {
+        checkActivityTransitions();
+      }
+    });
+    mediaObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+  }
+
+  function recordInteraction() {
+    if (disposed) {
+      return;
+    }
+    var now = Date.now();
+    lastInteractionAt = now;
+    var elapsed = now - lastActivityEmitAt;
+    if (lastActivityEmitAt === 0 || elapsed >= ACTIVITY_THROTTLE_MS) {
+      emitActivityNow();
+    } else if (activityThrottleTimer === null) {
+      activityTrailingPending = true;
+      activityThrottleTimer = setTimeout(function () {
+        activityThrottleTimer = null;
+        if (activityTrailingPending && !disposed) {
+          emitActivityNow();
+        }
+      }, ACTIVITY_THROTTLE_MS - elapsed);
+    } else {
+      activityTrailingPending = true;
+    }
+  }
+
+  function handleMediaPlaybackStart(event) {
+    var target = event && event.target;
+    if (!isMediaElement(target) || target.isConnected === false) {
+      return;
+    }
+    activeMediaEls.add(target);
+    ensureMediaObserver();
+    checkActivityTransitions();
+  }
+
+  function handleMediaPlaybackStop(event) {
+    var target = event && event.target;
+    if (!isMediaElement(target)) {
+      return;
+    }
+    activeMediaEls.delete(target);
+    if (activeMediaEls.size === 0) {
+      stopMediaObserver();
+    }
+    checkActivityTransitions();
+  }
+
+  if (document && typeof document.addEventListener === "function") {
+    document.addEventListener("focusin", checkActivityTransitions, true);
+    document.addEventListener(
+      "focusout",
+      function () {
+        if (focusoutTimer !== null) {
+          clearTimeout(focusoutTimer);
+        }
+        focusoutTimer = setTimeout(function () {
+          focusoutTimer = null;
+          checkActivityTransitions();
+        }, 0);
+      },
+      true
+    );
+    document.addEventListener("play", handleMediaPlaybackStart, true);
+    document.addEventListener("playing", handleMediaPlaybackStart, true);
+    document.addEventListener("pause", handleMediaPlaybackStop, true);
+    document.addEventListener("ended", handleMediaPlaybackStop, true);
+    document.addEventListener("emptied", handleMediaPlaybackStop, true);
+    document.addEventListener("error", handleMediaPlaybackStop, true);
+    document.addEventListener("pointerdown", recordInteraction, true);
+    document.addEventListener("keydown", recordInteraction, true);
+    document.addEventListener("input", recordInteraction, true);
+    document.addEventListener("touchstart", recordInteraction, true);
+    document.addEventListener("wheel", recordInteraction, true);
+  }
+
+  window.addEventListener("focus", function () {
+    windowFocused = true;
+    checkActivityTransitions();
+  });
+  window.addEventListener("blur", function () {
+    windowFocused = false;
+    checkActivityTransitions();
+  });
 
   function normalizeLightboxItem(raw) {
     if (!raw || typeof raw !== "object") {
@@ -686,9 +1107,14 @@
           expectedRevision: sentRevision,
         }).then(
           function (res) {
-            var rev = typeof res.stateRevision === "number" ? res.stateRevision : stateRevision;
-            stateRevision = rev;
-            return { stateRevision: rev };
+            var rev =
+              res && typeof res.stateRevision === "number" && isFinite(res.stateRevision)
+                ? res.stateRevision
+                : stateRevision;
+            if (rev > stateRevision) {
+              stateRevision = rev;
+            }
+            return { stateRevision: stateRevision };
           },
           function (err) {
             if (stateRevision === sentRevision) {
@@ -771,6 +1197,14 @@
 
     onStateChanged: function onStateChanged(handler) {
       return subscribe(stateChangedHandlers, handler);
+    },
+
+    getMedia: function getMedia() {
+      return deepClone(currentMedia);
+    },
+
+    onMediaChanged: function onMediaChanged(handler) {
+      return subscribe(mediaChangedHandlers, handler);
     },
 
     onBeforeReload: function onBeforeReload(handler) {

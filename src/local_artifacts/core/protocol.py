@@ -26,6 +26,7 @@ SSE_ARTIFACT_STATUS_CHANGED = "artifact.status_changed"
 SSE_ARTIFACT_ARCHIVED = "artifact.archived"
 SSE_ARTIFACT_DELETED = "artifact.deleted"
 SSE_STATE_CHANGED = "artifact.state_changed"
+SSE_MEDIA_CHANGED = "artifact.media_changed"
 SSE_DELIVERY_STATUS = "delivery.status"
 
 # Bridge -> Server WS frames

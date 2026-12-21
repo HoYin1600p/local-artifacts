@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>{{ARTIFACT_TITLE}} — Local Artifacts</title>
-  <link rel="stylesheet" href="/static/host.css">
+  <link rel="stylesheet" href="/static/host.css?v={{ASSET_V}}">
 </head>
 <body>
   <div class="app-shell">
@@ -123,8 +123,9 @@
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
-  <script src="/static/host-common.js"></script>
-  <script src="/static/host-lightbox.js"></script>
-  <script src="/static/host-viewer.js"></script>
+  <script src="/static/host-common.js?v={{ASSET_V}}"></script>
+  <script src="/static/host-lightbox.js?v={{ASSET_V}}"></script>
+  <script src="/static/host-viewer-sync.js?v={{ASSET_V}}"></script>
+  <script src="/static/host-viewer.js?v={{ASSET_V}}"></script>
 </body>
 </html>
