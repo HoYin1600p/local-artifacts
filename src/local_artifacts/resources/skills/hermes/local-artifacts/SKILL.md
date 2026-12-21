@@ -41,7 +41,12 @@ If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${H
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG (never SVG, HTML, or JS attachments). Header validation does not guarantee browser codec support across all devices.
 - **Mobile video & host lightbox:** render videos with `<video controls playsinline>`. `<img>` tags auto-open the built-in host fullscreen lightbox on tap/click; opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or call `ArtifactBridge.openLightbox({ items, index })` / `ArtifactBridge.mediaUrl(...)`.
 
-## Handling `<artifact_event>` Wake Messages
+## Handling `<artifact_event>` Wake Messages & Deferred Pickup
+
+Every event pushed from the server to your local bridge is saved in the local `session_inbox` (inside `bridge_state.db`), keyed to `(harness, session_id)`.
+
+- **Automatic deferred pickup:** An installed `pre_llm_call` shell hook checks `session_inbox` with zero network/token overhead on every turn. Even if a direct `hermes chat --resume` wake fails while the session is busy or closed, returning to the session later automatically injects the pending `<artifact_event>`. (Hermes prompts once for consent on first interactive launch; inspect with `hermes hooks list`.)
+- **Optional zero-token wait:** `local-artifacts wait --artifact <artifact_id>` waits locally on `bridge_state.db` until a submission arrives.
 
 When a user interacts with and submits an artifact, this session receives a message wrapped in `<artifact_event ...>...</artifact_event>`.
 

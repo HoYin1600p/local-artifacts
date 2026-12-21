@@ -67,6 +67,26 @@ CREATE TABLE IF NOT EXISTS pending_acks (
     created_at_ms INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS session_inbox (
+    event_id TEXT PRIMARY KEY,
+    delivery_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    artifact_title TEXT NOT NULL DEFAULT '',
+    artifact_url TEXT NOT NULL DEFAULT '',
+    artifact_version INTEGER NOT NULL DEFAULT 1,
+    harness TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    event_type TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    prompt_text TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    injected_at_ms INTEGER,
+    acked_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_inbox_pending
+    ON session_inbox(harness, session_id, injected_at_ms, acked_at_ms, created_at_ms);
 """
 
 
@@ -200,6 +220,10 @@ class BridgeStateStore:
         now_ms = self._clock.now_ms()
         await conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)",
+            (now_ms,),
+        )
+        await conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (2, ?)",
             (now_ms,),
         )
         self._conn = conn
@@ -625,3 +649,114 @@ class BridgeStateStore:
             ) as cur:
                 row = await cur.fetchone()
         return int(row[0]) if row else 0
+
+    async def upsert_inbox_event(
+        self,
+        frame: DeliveryDispatchFrame,
+        prompt_text: str,
+        *,
+        delivered_directly: bool = False,
+    ) -> None:
+        """Persist a dispatched event in local ``session_inbox`` for hook pickup or dedup."""
+        now_ms = self._clock.now_ms()
+        initial_injected = now_ms if delivered_directly else None
+        mark_direct = 1 if delivered_directly else 0
+
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                INSERT INTO session_inbox (
+                    event_id, delivery_id, artifact_id, artifact_title, artifact_url,
+                    artifact_version, harness, session_id, event_type, action,
+                    prompt_text, created_at_ms, injected_at_ms, acked_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    delivery_id = excluded.delivery_id,
+                    artifact_title = excluded.artifact_title,
+                    artifact_url = excluded.artifact_url,
+                    artifact_version = excluded.artifact_version,
+                    harness = excluded.harness,
+                    session_id = excluded.session_id,
+                    event_type = excluded.event_type,
+                    action = excluded.action,
+                    prompt_text = excluded.prompt_text,
+                    injected_at_ms = CASE
+                        WHEN ? THEN COALESCE(session_inbox.injected_at_ms, ?)
+                        ELSE session_inbox.injected_at_ms
+                    END
+                """,
+                (
+                    frame.event.event_id,
+                    frame.delivery_id,
+                    frame.artifact.artifact_id,
+                    frame.artifact.title,
+                    frame.artifact.url,
+                    int(frame.artifact.version),
+                    frame.target.harness.value,
+                    frame.target.session_id,
+                    frame.event.event_type,
+                    frame.event.action,
+                    prompt_text,
+                    int(frame.event.created_at_ms or now_ms),
+                    initial_injected,
+                    mark_direct,
+                    now_ms,
+                ),
+            )
+
+        await self._run_write(_op)
+
+    async def set_inbox_pending(self, event_id: str) -> None:
+        """Clear ``injected_at_ms`` for an unacked event so lifecycle hooks pick it up."""
+
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                UPDATE session_inbox
+                SET injected_at_ms = NULL
+                WHERE event_id = ? AND acked_at_ms IS NULL
+                """,
+                (event_id,),
+            )
+
+        await self._run_write(_op)
+
+    async def mark_inbox_acked(self, event_id: str) -> None:
+        """Mark a local inbox event acknowledged so hooks never inject it later."""
+        now_ms = self._clock.now_ms()
+
+        async def _op(conn: aiosqlite.Connection) -> None:
+            await conn.execute(
+                """
+                UPDATE session_inbox
+                SET acked_at_ms = ?,
+                    injected_at_ms = COALESCE(injected_at_ms, ?)
+                WHERE event_id = ?
+                """,
+                (now_ms, now_ms, event_id),
+            )
+
+        await self._run_write(_op)
+
+    async def prune_inbox(
+        self,
+        *,
+        retention_days: int = DEFAULT_RETENTION_DELIVERIES_DAYS,
+    ) -> int:
+        """Delete old consumed inbox rows and very old unacked rows (> max(retention_days, 90)d)."""
+        now_ms = self._clock.now_ms()
+        consumed_cutoff = now_ms - (max(1, retention_days) * _MS_PER_DAY)
+        unacked_cutoff = now_ms - (max(retention_days, 90) * _MS_PER_DAY)
+
+        async def _op(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
+                """
+                DELETE FROM session_inbox
+                WHERE ((acked_at_ms IS NOT NULL OR injected_at_ms IS NOT NULL) AND created_at_ms < ?)
+                   OR created_at_ms < ?
+                """,
+                (consumed_cutoff, unacked_cutoff),
+            )
+            return int(cur.rowcount or 0)
+
+        return int(await self._run_write(_op))

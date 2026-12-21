@@ -40,7 +40,13 @@ local-artifacts publish --title "Plan Review" --html-file ./artifact.html --libr
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG (never SVG, HTML, or JS attachments). Header validation does not guarantee browser codec support across all devices.
 - **Mobile video & host lightbox:** render videos with `<video controls playsinline>`. `<img>` tags auto-open the built-in host fullscreen lightbox on tap/click; opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or call `ArtifactBridge.openLightbox({ items, index })` / `ArtifactBridge.mediaUrl(...)`.
 
-## Handling `<artifact_event>` Wake Messages
+## Handling `<artifact_event>` Wake Messages & Deferred Pickup
+
+Every event pushed from the server to your local bridge is saved in the local `session_inbox` (inside `bridge_state.db`), keyed to `(harness, session_id)`.
+
+- **Automatic pickup (Desktop App, CLI & IDE):** An installed `PreInvocation` hook checks `session_inbox` with zero network/token overhead on every turn. If you close this chat and come back later after submitting an artifact, your very next turn automatically receives the pending `<artifact_event>` without needing to poll or re-subscribe.
+- **Immediate wake in open Desktop chats (optional):** Run `local-artifacts wait --artifact <artifact_id> --harness antigravity --session-id <id>` in a background task to block with zero tokens until a submission lands locally.
+- **Headless CLI wakes (`agy`):** Direct `agy --conversation <id>` resumes are marked injected before invoking so the hook never double-delivers.
 
 When a user interacts with and submits an artifact, this conversation receives a message wrapped in `<artifact_event ...>...</artifact_event>`.
 

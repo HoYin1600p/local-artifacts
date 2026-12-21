@@ -488,12 +488,14 @@ class BridgeDaemonClient:
     async def run_ledger_maintenance(self) -> tuple[int, int]:
         """Prune old terminal ledger rows and reconcile lingering UNKNOWN rows."""
         pruned = await self._state.prune_ledger(retention_days=self._ledger_retention_days)
+        pruned_inbox = await self._state.prune_inbox(retention_days=self._ledger_retention_days)
         resolved = 0
         unknown_entries = await self._state.list_unknown_entries()
         for entry in unknown_entries:
             acked, data, rec_err = await self.reconcile_event(entry.event_id)
             if acked:
                 await self._state.mark_completed(entry.delivery_id, outcome=WakeOutcome.COMPLETED)
+                await self._state.mark_inbox_acked(entry.event_id)
                 resolved += 1
                 continue
             if isinstance(data, dict):
@@ -515,8 +517,13 @@ class BridgeDaemonClient:
                     error="event_not_found_on_server",
                 )
                 resolved += 1
-        if pruned or resolved:
-            logger.info("Bridge ledger maintenance complete (pruned=%d, resolved_unknown=%d)", pruned, resolved)
+        if pruned or pruned_inbox or resolved:
+            logger.info(
+                "Bridge ledger maintenance complete (pruned=%d, pruned_inbox=%d, resolved_unknown=%d)",
+                pruned,
+                pruned_inbox,
+                resolved,
+            )
         return pruned, resolved
 
     async def _handle_incoming_message(self, raw: str | bytes) -> None:

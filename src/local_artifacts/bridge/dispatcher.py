@@ -334,6 +334,10 @@ class DeliveryDispatcher:
             )
 
             prompt = build_wake_prompt(frame)
+            # Persist in local session_inbox BEFORE invoking the adapter. Mark injected_at_ms
+            # tentatively so a concurrent CLI wake does not double-inject via its own hook;
+            # clear back to pending if queued for hook pickup or if direct wake fails.
+            await self._state.upsert_inbox_event(frame, prompt, delivered_directly=True)
             result = await adapter.wake(
                 frame,
                 prompt,
@@ -361,6 +365,13 @@ class DeliveryDispatcher:
             return
 
         if result.accepted:
+            if result.diagnostic_code == "queued_for_hook_pickup":
+                await self._state.set_inbox_pending(frame.event.event_id)
+                logger.info(
+                    "Queued delivery_id=%s (harness=%s) in local session_inbox for hook pickup",
+                    delivery_id,
+                    frame.target.harness.value,
+                )
             expected_rev = (
                 frame.target.binding_revision if result.resolved_session_id else None
             )
@@ -388,6 +399,15 @@ class DeliveryDispatcher:
                 expected_binding_revision=expected_rev,
             )
         elif result.outcome == WakeOutcome.UNKNOWN:
+            snippet = " ".join((result.message or "").split())[:240]
+            logger.warning(
+                "Wake outcome unknown for delivery_id=%s harness=%s code=%s retryable=%s detail=%s",
+                delivery_id,
+                frame.target.harness.value,
+                result.diagnostic_code or "unknown",
+                result.retryable,
+                snippet,
+            )
             err_msg = result.diagnostic_code or result.message or "wake_outcome_unknown"
             await self._state.mark_unknown(delivery_id, lease_id=lease_id, error=err_msg)
             await self._send_nack_or_enqueue(
@@ -398,6 +418,23 @@ class DeliveryDispatcher:
                 error=err_msg,
             )
         else:
+            snippet = " ".join((result.message or "").split())[:240]
+            logger.warning(
+                "Wake rejected for delivery_id=%s harness=%s code=%s retryable=%s detail=%s",
+                delivery_id,
+                frame.target.harness.value,
+                result.diagnostic_code or "wake_rejected",
+                result.retryable,
+                snippet,
+            )
+            on_closed = str((frame.target.fallback_target or {}).get("on_closed", "notify_only"))
+            if on_closed == "notify_only" and result.diagnostic_code not in {
+                "invalid_session_id",
+                "invalid_profile",
+                "invalid_project_id",
+                "batch_shim_unsafe",
+            }:
+                await self._state.set_inbox_pending(frame.event.event_id)
             err_msg = result.diagnostic_code or result.message or "wake_rejected"
             await self._state.mark_failed(delivery_id, lease_id=lease_id, error=err_msg)
             await self._send_nack_or_enqueue(

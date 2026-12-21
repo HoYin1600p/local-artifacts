@@ -355,6 +355,7 @@ async def test_antigravity_adapter_invocation_shim_and_fallback(tmp_path: Path) 
     adapter = AntigravityWakeAdapter(
         _FakeDisc("C:/bin/agy.exe"),  # type: ignore[arg-type]
         subprocess_runner=_runner,
+        session_store_probe=lambda _: "cli",
     )
     frame = _make_frame(
         Harness.ANTIGRAVITY,
@@ -382,8 +383,24 @@ async def test_antigravity_adapter_invocation_shim_and_fallback(tmp_path: Path) 
     assert res.outcome == WakeOutcome.ACCEPTED
     assert res.accepted is True
     assert res.resolved_session_id == "conv_new_99"
-    assert calls[0][0] == ["C:/bin/agy.exe", "--conversation", "sess_1234", "-p", "prompt body"]
-    assert calls[1][0] == ["C:/bin/agy.exe", "--project", "proj-1", "-p", "prompt body"]
+    assert calls[0][0] == [
+        "C:/bin/agy.exe",
+        "--conversation",
+        "sess_1234",
+        "-p",
+        "prompt body",
+        "--output-format",
+        "json",
+    ]
+    assert calls[1][0] == [
+        "C:/bin/agy.exe",
+        "--project",
+        "proj-1",
+        "-p",
+        "prompt body",
+        "--output-format",
+        "json",
+    ]
     assert calls[1][1] == str(tmp_path.resolve())
 
     # Empty fb_cwd rejected when allowed_cwds is non-empty
@@ -408,6 +425,117 @@ async def test_antigravity_adapter_invocation_shim_and_fallback(tmp_path: Path) 
     )
     assert denied.outcome == WakeOutcome.REJECTED
     assert denied.diagnostic_code == "project_not_allowed"
+
+
+async def test_antigravity_adapter_desktop_app_queues_for_hook_and_parses_json() -> None:
+    calls: list[list[str]] = []
+
+    class _FakeDisc:
+        def resolve(self, _: Harness) -> str | None:
+            return "C:/bin/agy.exe"
+
+        def invalidate(self, _: Harness | None = None) -> None:
+            pass
+
+    async def _runner(argv: list[str], *, cwd: str | None = None, timeout_sec: float = 10) -> SubprocessResult:
+        calls.append(argv)
+        return SubprocessResult(
+            returncode=0,
+            stdout='{"conversation_id":"conv_json_1","status":"SUCCESS","response":"ok"}\n',
+            stderr="",
+        )
+
+    # Desktop App conversation with notify_only MUST NOT spawn agy.exe
+    app_adapter = AntigravityWakeAdapter(
+        _FakeDisc(),  # type: ignore[arg-type]
+        subprocess_runner=_runner,
+        session_store_probe=lambda _: "app",
+    )
+    app_res = await app_adapter.wake(
+        _make_frame(Harness.ANTIGRAVITY, session_id="app-uuid-1234"),
+        "hello desktop",
+        BridgePolicy(),
+        timeout_sec=10,
+    )
+    assert app_res.outcome == WakeOutcome.QUEUED
+    assert app_res.accepted is True
+    assert app_res.diagnostic_code == "queued_for_hook_pickup"
+    assert calls == []
+
+    # Silent warning: conversation "<id>" not found on exit 0 -> QUEUED (not fake ACCEPTED)
+    async def _warn_runner(argv: list[str], *, cwd: str | None = None, timeout_sec: float = 10) -> SubprocessResult:
+        return SubprocessResult(
+            returncode=0,
+            stdout='{"conversation_id":"new_brand_id","status":"SUCCESS","response":"pong"}\n',
+            stderr='warning: conversation "cli-uuid-missing" not found\n',
+        )
+
+    warn_adapter = AntigravityWakeAdapter(
+        _FakeDisc(),  # type: ignore[arg-type]
+        subprocess_runner=_warn_runner,
+        session_store_probe=lambda _: "unknown",
+    )
+    warn_res = await warn_adapter.wake(
+        _make_frame(Harness.ANTIGRAVITY, session_id="cli-uuid-missing"),
+        "hello",
+        BridgePolicy(),
+        timeout_sec=10,
+    )
+    assert warn_res.outcome == WakeOutcome.QUEUED
+    assert warn_res.accepted is True
+    assert warn_res.diagnostic_code == "queued_for_hook_pickup"
+
+    # JSON envelope ERROR status -> REJECTED with envelope error message
+    async def _err_runner(argv: list[str], *, cwd: str | None = None, timeout_sec: float = 10) -> SubprocessResult:
+        return SubprocessResult(
+            returncode=0,
+            stdout='{"conversation_id":"cli-uuid-1","status":"ERROR","error":"model failed"}\n',
+            stderr="",
+        )
+
+    err_adapter = AntigravityWakeAdapter(
+        _FakeDisc(),  # type: ignore[arg-type]
+        subprocess_runner=_err_runner,
+        session_store_probe=lambda _: "cli",
+    )
+    err_res = await err_adapter.wake(
+        _make_frame(Harness.ANTIGRAVITY, session_id="cli-uuid-1"),
+        "hello",
+        BridgePolicy(),
+        timeout_sec=10,
+    )
+    assert err_res.outcome == WakeOutcome.REJECTED
+    assert err_res.diagnostic_code == "exit_nonzero"
+    assert "model failed" in err_res.message
+
+    # project_fallback prefers JSON envelope conversation_id
+    async def _fb_runner(argv: list[str], *, cwd: str | None = None, timeout_sec: float = 10) -> SubprocessResult:
+        if "--conversation" in argv:
+            return SubprocessResult(returncode=1, stdout="", stderr="trajectory not found")
+        return SubprocessResult(
+            returncode=0,
+            stdout='{"conversation_id":"conv_from_json","status":"SUCCESS","response":"ok"}\n',
+            stderr="",
+        )
+
+    fb_adapter = AntigravityWakeAdapter(
+        _FakeDisc(),  # type: ignore[arg-type]
+        subprocess_runner=_fb_runner,
+        session_store_probe=lambda _: "app",
+    )
+    fb_res = await fb_adapter.wake(
+        _make_frame(
+            Harness.ANTIGRAVITY,
+            session_id="app-uuid-1234",
+            fallback_target={"on_closed": "project_fallback", "project_id": "proj-1"},
+        ),
+        "hello",
+        BridgePolicy(allow_project_fallback=True, allowed_projects=["proj-1"]),
+        timeout_sec=10,
+    )
+    assert fb_res.outcome == WakeOutcome.ACCEPTED
+    assert fb_res.resolved_session_id == "conv_from_json"
+    assert fb_res.diagnostic_code == "project_fallback_ok"
 
 
 async def test_hermes_adapter_query_file_markers_and_stderr_lineage() -> None:

@@ -30,6 +30,7 @@ from local_artifacts.core.models import (
     UpdateArtifactRequest,
 )
 from local_artifacts.core.security import generate_id
+from local_artifacts.inbox_sync import mark_event_acked_local
 
 RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
@@ -230,6 +231,21 @@ def _parse_error_response(response: httpx.Response) -> LocalArtifactsError:
     detail = body.get("detail") if isinstance(body, dict) else None
     msg = str(detail) if detail else f"HTTP {status_code}: {response.reason_phrase}"
     return LocalArtifactsError(_status_to_error_code(status_code), msg, status_code=status_code)
+
+
+def _extract_ack_event_id(req: Any) -> str | None:
+    raw = getattr(req, "ack_event_id", None)
+    if raw is None and isinstance(req, dict):
+        raw = req.get("ack_event_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _sync_local_ack(event_id: str | None) -> None:
+    if event_id:
+        with contextlib.suppress(Exception):
+            mark_event_acked_local(event_id)
 
 
 def _model_to_dict(payload: Any) -> dict[str, Any]:
@@ -635,7 +651,9 @@ class ArtifactClient(_BaseArtifactClient):
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return await self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
+        res = await self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
+        _sync_local_ack(_extract_ack_event_id(req))
+        return res
 
     async def reply(
         self,
@@ -644,7 +662,9 @@ class ArtifactClient(_BaseArtifactClient):
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return await self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
+        res = await self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
+        _sync_local_ack(_extract_ack_event_id(req))
+        return res
 
     async def get_artifact(
         self,
@@ -704,7 +724,7 @@ class ArtifactClient(_BaseArtifactClient):
         artifact_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return await self._send(
+        res = await self._send(
             self._spec_ack_event(
                 event_id,
                 note=note,
@@ -713,6 +733,8 @@ class ArtifactClient(_BaseArtifactClient):
                 idempotency_key=idempotency_key,
             )
         )
+        _sync_local_ack(event_id)
+        return res
 
     async def close_artifact(
         self,
@@ -995,7 +1017,9 @@ class SyncArtifactClient(_BaseArtifactClient):
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
+        res = self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
+        _sync_local_ack(_extract_ack_event_id(req))
+        return res
 
     def reply(
         self,
@@ -1004,7 +1028,9 @@ class SyncArtifactClient(_BaseArtifactClient):
         *,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
+        res = self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
+        _sync_local_ack(_extract_ack_event_id(req))
+        return res
 
     def get_artifact(
         self,
@@ -1064,7 +1090,7 @@ class SyncArtifactClient(_BaseArtifactClient):
         artifact_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        return self._send(
+        res = self._send(
             self._spec_ack_event(
                 event_id,
                 note=note,
@@ -1073,6 +1099,8 @@ class SyncArtifactClient(_BaseArtifactClient):
                 idempotency_key=idempotency_key,
             )
         )
+        _sync_local_ack(event_id)
+        return res
 
     def close_artifact(
         self,

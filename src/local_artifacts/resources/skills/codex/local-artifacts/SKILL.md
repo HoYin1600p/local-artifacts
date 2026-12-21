@@ -38,7 +38,12 @@ When calling the `publish_artifact` MCP tool directly, pass your thread binding 
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG (never SVG, HTML, or JS attachments). Header validation does not guarantee browser codec support across all devices.
 - **Mobile video & host lightbox:** render videos with `<video controls playsinline>`. `<img>` tags auto-open the built-in host fullscreen lightbox on tap/click; opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or call `ArtifactBridge.openLightbox({ items, index })` / `ArtifactBridge.mediaUrl(...)`.
 
-## Handling `<artifact_event>` Wake Messages
+## Handling `<artifact_event>` Wake Messages & Deferred Pickup
+
+Every event pushed from the server to your local bridge is saved in the local `session_inbox` (inside `bridge_state.db`), keyed to `(harness, session_id)`.
+
+- **Automatic deferred pickup:** An installed `UserPromptSubmit` hook checks `session_inbox` with zero network/token overhead on every turn. If a direct `codex queue --resume` wake cannot reach a closed or busy thread, returning to that thread later automatically injects the pending `<artifact_event>`.
+- **Optional zero-token wait:** `local-artifacts wait --artifact <artifact_id>` waits locally on `bridge_state.db` until a submission arrives.
 
 When a user interacts with and submits an artifact, this thread receives a message wrapped in `<artifact_event ...>...</artifact_event>`.
 

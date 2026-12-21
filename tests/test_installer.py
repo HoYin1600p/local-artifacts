@@ -382,3 +382,104 @@ def test_uninstall_preserves_yaml_sibling_comment_and_guards_modified_skills(tmp
     res_force = install_harnesses(["hermes"], harness_homes=homes, uninstall=True, force=True)
     assert res_force["hermes"]["ok"] is True
     assert not (homes["hermes"] / "skills" / "local-artifacts").exists()
+
+
+def test_install_and_uninstall_hooks_and_antigravity_cli_permissions(tmp_path: Path) -> None:
+    fake_gemini = tmp_path / ".gemini"
+    ag_home = fake_gemini / "config"
+    ag_cli_home = fake_gemini / "antigravity-cli"
+    hermes_home = tmp_path / "hermes"
+    codex_home = tmp_path / "codex"
+    for d in (ag_home, ag_cli_home, hermes_home, codex_home):
+        d.mkdir(parents=True)
+
+    # Seed existing configs with unrelated entries
+    ag_cli_settings = ag_cli_home / "settings.json"
+    ag_cli_settings.write_text(
+        json.dumps({"permissions": {"allow": ["mcp(other/*)"]}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    codex_hooks = codex_home / "hooks.json"
+    codex_hooks.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": "keep-stop.py", "timeout": 5}]}],
+                    "UserPromptSubmit": [
+                        {"hooks": [{"type": "command", "command": "keep-ups.py", "timeout": 5}]}
+                    ],
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hermes_cfg = hermes_home / "config.yaml"
+    hermes_cfg.write_text(
+        (
+            "# Keep this comment\n"
+            "hooks:\n"
+            "  post_tool_call:\n"
+            '    - command: "keep-post.py"\n'
+            "      timeout: 10\n"
+            "  pre_llm_call:\n"
+            '    - command: "keep-pre.py"\n'
+            "      timeout: 5\n"
+        ),
+        encoding="utf-8",
+    )
+
+    homes = {"antigravity": ag_home, "hermes": hermes_home, "codex": codex_home}
+    res = install_harnesses(
+        ["antigravity", "hermes", "codex"],
+        harness_homes=homes,
+        mcp_command="/opt/venv/bin/local-artifacts-mcp",
+        hook_command="/opt/venv/bin/local-artifacts-hook",
+    )
+    assert all(r["ok"] and r["changed"] for r in res.values())
+
+    # Antigravity hooks.json + sibling antigravity-cli/settings.json
+    ag_h = json.loads((ag_home / "hooks.json").read_text(encoding="utf-8"))
+    assert ag_h["local-artifacts"]["PreInvocation"][0]["command"] == "/opt/venv/bin/local-artifacts-hook antigravity"
+    ag_p = json.loads(ag_cli_settings.read_text(encoding="utf-8"))
+    assert ag_p["permissions"]["allow"] == ["mcp(other/*)", "mcp(local-artifacts/*)"]
+
+    # Codex hooks.json preserves Stop + existing UserPromptSubmit
+    cx_h = json.loads(codex_hooks.read_text(encoding="utf-8"))
+    assert cx_h["hooks"]["Stop"][0]["hooks"][0]["command"] == "keep-stop.py"
+    assert cx_h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] == "keep-ups.py"
+    assert (
+        cx_h["hooks"]["UserPromptSubmit"][1]["hooks"][0]["command"]
+        == "/opt/venv/bin/local-artifacts-hook codex"
+    )
+
+    # Hermes config.yaml preserves comment, post_tool_call, and sibling pre_llm_call
+    hm_t = hermes_cfg.read_text(encoding="utf-8")
+    assert "# Keep this comment" in hm_t
+    assert "keep-post.py" in hm_t
+    assert "keep-pre.py" in hm_t
+    assert 'command: "/opt/venv/bin/local-artifacts-hook hermes"' in hm_t
+
+    # Idempotent re-run reports changed=False across all 3 harnesses
+    res2 = install_harnesses(
+        ["antigravity", "hermes", "codex"],
+        harness_homes=homes,
+        mcp_command="/opt/venv/bin/local-artifacts-mcp",
+        hook_command="/opt/venv/bin/local-artifacts-hook",
+    )
+    assert all(r["ok"] and not r["changed"] for r in res2.values())
+
+    # Uninstall removes ONLY managed hooks and permissions
+    unres = install_harnesses(["antigravity", "hermes", "codex"], harness_homes=homes, uninstall=True)
+    assert all(r["ok"] and r["changed"] for r in unres.values())
+    assert "local-artifacts" not in json.loads((ag_home / "hooks.json").read_text(encoding="utf-8"))
+    assert json.loads(ag_cli_settings.read_text(encoding="utf-8"))["permissions"]["allow"] == ["mcp(other/*)"]
+    cx_after = json.loads(codex_hooks.read_text(encoding="utf-8"))
+    assert cx_after["hooks"]["Stop"][0]["hooks"][0]["command"] == "keep-stop.py"
+    assert len(cx_after["hooks"]["UserPromptSubmit"]) == 1
+    assert cx_after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] == "keep-ups.py"
+    hm_after = hermes_cfg.read_text(encoding="utf-8")
+    assert "local-artifacts-hook" not in hm_after
+    assert "keep-post.py" in hm_after
+    assert "keep-pre.py" in hm_after

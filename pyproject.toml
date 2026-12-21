@@ -60,6 +60,7 @@ local-artifacts = "local_artifacts.mcp_client.cli:main"
 local-artifacts-server = "local_artifacts.server.main:main"
 local-artifacts-bridge = "local_artifacts.bridge.main:main"
 local-artifacts-mcp = "local_artifacts.mcp_client.mcp_server:main"
+local-artifacts-hook = "local_artifacts.hook_runner:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/local_artifacts"]

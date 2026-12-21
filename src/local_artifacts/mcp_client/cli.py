@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,11 @@ from local_artifacts.core.models import (
     PublishArtifactRequest,
     ReplyArtifactRequest,
     UpdateArtifactRequest,
+)
+from local_artifacts.inbox_sync import (
+    claim_pending_inbox_events,
+    format_inbox_injection,
+    resolve_default_bridge_db_path,
 )
 from local_artifacts.mcp_client.cli_ops import (
     cmd_doctor,
@@ -304,6 +310,66 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return cmd_doctor(args, _print_result)
 
 
+def _cmd_wait(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if args.db else resolve_default_bridge_db_path(
+        Path(args.config) if args.config else None
+    )
+    artifact_id = (args.artifact or "").strip() or None
+
+    harness_val = ""
+    session_val = ""
+    if args.harness or args.session_id or not artifact_id:
+        ctx = resolve_session_context(
+            harness=args.harness,
+            session_id=args.session_id,
+            await_input=not bool(artifact_id),
+        )
+        harness_val = ctx.harness.value if ctx.harness != Harness.STANDALONE else ""
+        session_val = ctx.session_id
+        if artifact_id and not session_val:
+            harness_val = ""
+
+    interval = max(0.05, float(args.interval))
+    timeout = max(0.0, float(args.timeout))
+    deadline = (time.monotonic() + timeout) if timeout > 0 else None
+
+    try:
+        while True:
+            events, remaining = claim_pending_inbox_events(
+                harness_val,
+                session_val,
+                db_path=db_path,
+                artifact_id=artifact_id,
+                limit=args.limit,
+                require_session_id=not bool(artifact_id),
+            )
+            if events:
+                if args.json:
+                    _print_result(
+                        {"ok": True, "events": events, "remaining": remaining},
+                        as_json=True,
+                    )
+                else:
+                    print(format_inbox_injection(events, remaining))
+                return 0
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    if args.json:
+                        _print_result(
+                            {"ok": False, "timeout": True, "events": [], "remaining": 0},
+                            as_json=True,
+                        )
+                    else:
+                        print("Timed out waiting for artifact event.", file=sys.stderr)
+                    return 124
+                time.sleep(min(interval, left))
+            else:
+                time.sleep(interval)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _add_common_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", help="Path to client config.toml override.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -510,6 +576,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check config, server health, bridge health, and harness binaries.")
     _add_common_flags(p_doc)
     p_doc.set_defaults(func=_cmd_doctor)
+
+    # wait
+    p_wait = sub.add_parser(
+        "wait",
+        help="Wait with zero tokens/polling for a local session_inbox event to arrive.",
+    )
+    p_wait.add_argument("--artifact", help="Filter to a specific artifact_id.")
+    p_wait.add_argument("--harness", choices=[h.value for h in Harness])
+    p_wait.add_argument("--session-id", help="Session/conversation ID to watch.")
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=0.0,
+        help="Timeout in seconds (0 waits indefinitely; exits 124 on timeout).",
+    )
+    p_wait.add_argument(
+        "--interval",
+        type=float,
+        default=0.35,
+        help="Local read-only SQLite check interval in seconds (default: 0.35).",
+    )
+    p_wait.add_argument("--limit", type=int, default=5, help="Max events to claim at once.")
+    p_wait.add_argument("--db", help="Optional bridge_state.db path override.")
+    _add_common_flags(p_wait)
+    p_wait.set_defaults(func=_cmd_wait)
 
     return parser
 
