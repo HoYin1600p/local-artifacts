@@ -14,7 +14,11 @@ from local_artifacts.mcp_client.installer import (
     install_harnesses,
     resolve_harness_home,
 )
-from local_artifacts.mcp_client.yaml_patcher import patch_hermes_yaml, yaml_quote
+from local_artifacts.mcp_client.yaml_patcher import (
+    patch_hermes_hooks_yaml,
+    patch_hermes_yaml,
+    yaml_quote,
+)
 
 
 def _homes(tmp_path: Path) -> dict[str, Path]:
@@ -483,3 +487,146 @@ def test_install_and_uninstall_hooks_and_antigravity_cli_permissions(tmp_path: P
     assert "local-artifacts-hook" not in hm_after
     assert "keep-post.py" in hm_after
     assert "keep-pre.py" in hm_after
+
+
+def test_hermes_hooks_pyyaml_indentless_list_and_sibling_comments() -> None:
+    initial = (
+        "hooks:\n"
+        "  pre_llm_call:\n"
+        '  - command: "keep.py"\n'
+        "    timeout: 5\n"
+        "  # Keep sibling event comment\n"
+        "  post_tool_call:\n"
+        '  - command: "keep-post.py"\n'
+        "    timeout: 10\n"
+    )
+    installed, changed = patch_hermes_hooks_yaml(
+        initial,
+        "/opt/venv/bin/local-artifacts-hook hermes",
+        timeout=5,
+    )
+    assert changed is True
+    assert '  - command: "/opt/venv/bin/local-artifacts-hook hermes"\n    timeout: 5\n' in installed
+    assert '  - command: "keep.py"\n    timeout: 5\n' in installed
+    assert "  # Keep sibling event comment\n" in installed
+    assert "  post_tool_call:\n" in installed
+
+    again, changed_again = patch_hermes_hooks_yaml(
+        installed,
+        "/opt/venv/bin/local-artifacts-hook hermes",
+        timeout=5,
+    )
+    assert changed_again is False
+    assert again == installed
+
+    uninstalled, changed_rm = patch_hermes_hooks_yaml(installed, "", uninstall=True)
+    assert changed_rm is True
+    assert uninstalled == initial
+
+    # Removing the sole event item keeps comments preceding the next sibling event
+    sole_event = (
+        "hooks:\n"
+        "  pre_llm_call:\n"
+        '  - command: "/opt/venv/bin/local-artifacts-hook hermes"\n'
+        "    timeout: 5\n"
+        "  # Keep comment before post_tool_call\n"
+        "  post_tool_call:\n"
+        '  - command: "keep-post.py"\n'
+        "    timeout: 10\n"
+    )
+    removed_ev, changed_ev = patch_hermes_hooks_yaml(sole_event, "", uninstall=True)
+    assert changed_ev is True
+    assert "pre_llm_call:" not in removed_ev
+    assert "  # Keep comment before post_tool_call\n" in removed_ev
+    assert "  post_tool_call:\n" in removed_ev
+
+
+def test_hermes_hooks_reordered_keys_update_without_duplicating_command() -> None:
+    reordered = (
+        "hooks:\n"
+        "  pre_llm_call:\n"
+        "    - timeout: 9\n"
+        '      command: "/old/bin/local-artifacts-hook hermes"\n'
+    )
+    updated, changed = patch_hermes_hooks_yaml(
+        reordered,
+        "/new/bin/local-artifacts-hook hermes",
+        timeout=5,
+    )
+    assert changed is True
+    assert updated.count("command:") == 1
+    assert updated.count("timeout:") == 1
+    assert "    - timeout: 5\n" in updated
+    assert '      command: "/new/bin/local-artifacts-hook hermes"\n' in updated
+
+    again, changed_again = patch_hermes_hooks_yaml(
+        updated,
+        "/new/bin/local-artifacts-hook hermes",
+        timeout=5,
+    )
+    assert changed_again is False
+    assert again == updated
+
+
+def test_codex_custom_hook_command_override_updates_and_uninstalls(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex"
+    codex_home.mkdir(parents=True)
+    codex_hooks = codex_home / "hooks.json"
+    codex_hooks.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "UserPromptSubmit": [
+                        {"hooks": [{"type": "command", "command": "keep-ups.py", "timeout": 5}]},
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "/custom/bin/my-wrapper codex",
+                                    "timeout": 5,
+                                    "statusMessage": "Checking local-artifacts inbox",
+                                }
+                            ]
+                        },
+                    ]
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    homes = {"codex": codex_home}
+    res = install_harnesses(
+        ["codex"],
+        harness_homes=homes,
+        mcp_command="/opt/venv/bin/local-artifacts-mcp",
+        hook_command="/custom/bin/my-wrapper-v2",
+    )
+    assert res["codex"]["ok"] is True
+    assert res["codex"]["changed"] is True
+
+    after_install = json.loads(codex_hooks.read_text(encoding="utf-8"))
+    ups = after_install["hooks"]["UserPromptSubmit"]
+    assert len(ups) == 2
+    assert ups[0]["hooks"][0]["command"] == "keep-ups.py"
+    assert ups[1]["hooks"][0]["command"] == "/custom/bin/my-wrapper-v2 codex"
+    assert ups[1]["hooks"][0]["statusMessage"] == "Checking local-artifacts inbox"
+
+    res_again = install_harnesses(
+        ["codex"],
+        harness_homes=homes,
+        mcp_command="/opt/venv/bin/local-artifacts-mcp",
+        hook_command="/custom/bin/my-wrapper-v2",
+    )
+    assert res_again["codex"]["ok"] is True
+    assert res_again["codex"]["changed"] is False
+
+    unres = install_harnesses(["codex"], harness_homes=homes, uninstall=True)
+    assert unres["codex"]["ok"] is True
+    assert unres["codex"]["changed"] is True
+    after_uninstall = json.loads(codex_hooks.read_text(encoding="utf-8"))
+    ups_after = after_uninstall["hooks"]["UserPromptSubmit"]
+    assert len(ups_after) == 1
+    assert ups_after[0]["hooks"][0]["command"] == "keep-ups.py"

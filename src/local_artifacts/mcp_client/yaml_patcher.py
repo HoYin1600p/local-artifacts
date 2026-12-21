@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import re
 
-_TOP_LEVEL_MCP_SERVERS_RE = re.compile(r'^(["\']?)(mcp_servers)\1\s*:(.*)$')
 _YAML_KEY_RE = re.compile(r'^["\']?([A-Za-z0-9._-]+)["\']?\s*:')
 _ENTRY_HEADER_RE = re.compile(r'^(\s*["\']?[A-Za-z0-9._-]+["\']?\s*:)(.*)$')
+_HOOK_ITEM_KEY_RE = re.compile(r'^(\s*-\s+|\s*)(["\']?[A-Za-z0-9._-]+["\']?\s*:)(.*)$')
 _MANAGED_HOOK_MARKERS = ("local-artifacts-hook", "local_artifacts.hook_runner")
 
 
@@ -413,20 +413,56 @@ def _update_hook_item_lines(
 ) -> list[str]:
     prop_indent = item_indent + "  "
     updated: list[str] = []
+    seen_command = False
     seen_timeout = False
-    for idx, line in enumerate(item_lines):
-        if idx == 0:
-            updated.append(f"{item_indent}- command: {yaml_quote(hook_command)}{newline}")
-            continue
-        stripped = line.strip()
-        if stripped.startswith("timeout:"):
-            seen_timeout = True
-            updated.append(f"{prop_indent}timeout: {int(timeout)}{newline}")
-        else:
-            updated.append(line)
+    for line in item_lines:
+        match = _HOOK_ITEM_KEY_RE.match(line.rstrip("\r\n"))
+        if match:
+            prefix, key_part = match.group(1), match.group(2)
+            key = key_part.rstrip(":").strip().strip("\"'")
+            if key == "command":
+                seen_command = True
+                updated.append(f"{prefix}command: {yaml_quote(hook_command)}{newline}")
+                continue
+            if key == "timeout":
+                seen_timeout = True
+                updated.append(f"{prefix}timeout: {int(timeout)}{newline}")
+                continue
+        updated.append(line)
+    if not seen_command:
+        updated.append(f"{prop_indent}command: {yaml_quote(hook_command)}{newline}")
     if not seen_timeout:
         updated.append(f"{prop_indent}timeout: {int(timeout)}{newline}")
     return updated
+
+
+def _find_event_block_end(lines: list[str], start: int, end: int, child_indent_len: int) -> int:
+    for idx in range(start, end):
+        sub = lines[idx]
+        if _is_blank_or_comment(sub):
+            continue
+        leading = _leading_spaces(sub)
+        if leading < child_indent_len:
+            return idx
+        if leading == child_indent_len and not sub.lstrip().startswith("-"):
+            return idx
+    return end
+
+
+def _detect_hook_item_indent(
+    lines: list[str],
+    start: int,
+    end: int,
+    child_indent_len: int,
+) -> str:
+    for idx in range(start, end):
+        line = lines[idx]
+        if _is_blank_or_comment(line):
+            continue
+        leading = _leading_spaces(line)
+        min_indent = child_indent_len if line.lstrip().startswith("-") else child_indent_len + 1
+        return " " * max(min_indent, leading)
+    return " " * (child_indent_len + 2)
 
 
 def _find_yaml_event_block(
@@ -436,11 +472,16 @@ def _find_yaml_event_block(
     child_indent_len: int,
     event_name: str,
 ) -> tuple[int, int, str] | None:
-    found = _find_block_entry(lines, section_start + 1, section_end, child_indent_len, event_name)
-    if found is None:
-        return None
-    ev_start, ev_end = found
-    return ev_start, ev_end, _extract_inline_value(lines[ev_start])
+    for idx in range(section_start + 1, section_end):
+        line = lines[idx]
+        if (
+            not _is_blank_or_comment(line)
+            and _leading_spaces(line) == child_indent_len
+            and _parse_yaml_entry_key(line) == event_name
+        ):
+            ev_end = _find_event_block_end(lines, idx + 1, section_end, child_indent_len)
+            return idx, ev_end, _extract_inline_value(line)
+    return None
 
 
 def _is_list_item_start(line: str, indent_len: int, *, exact: bool) -> bool:
@@ -540,7 +581,6 @@ def _uninstall_hook_item(
     section_end: int,
     header_key_raw: str,
     ev_start: int,
-    ev_end: int,
     body_end: int,
     managed_item: tuple[int, int] | None,
     newline: str,
@@ -551,9 +591,9 @@ def _uninstall_hook_item(
     remaining_event_items = lines[ev_start + 1 : managed_start] + lines[managed_end:body_end]
     if any(not _is_blank_or_comment(ln) for ln in remaining_event_items):
         return "".join(lines[:managed_start] + lines[managed_end:]), True
-    remaining_hooks = lines[section_start + 1 : ev_start] + lines[ev_end:section_end]
+    remaining_hooks = lines[section_start + 1 : ev_start] + lines[body_end:section_end]
     if any(not _is_blank_or_comment(ln) for ln in remaining_hooks):
-        return "".join(lines[:ev_start] + lines[ev_end:]), True
+        return "".join(lines[:ev_start] + lines[body_end:]), True
     trailing_lines = [ln for ln in remaining_hooks if _is_blank_or_comment(ln)]
     updated = (
         lines[:section_start]
@@ -659,13 +699,7 @@ def patch_hermes_hooks_yaml(
             uninstall=uninstall,
         )
 
-    item_indent = _detect_block_indent(
-        lines,
-        ev_start + 1,
-        ev_end,
-        min_indent=len(child_indent) + 1,
-        default_indent=len(child_indent) + 2,
-    )
+    item_indent = _detect_hook_item_indent(lines, ev_start + 1, ev_end, len(child_indent))
     body_end = _trim_block_tail(lines, ev_start, ev_end, section_end)
     managed_item = _find_managed_hook_item(lines, ev_start, body_end, len(item_indent))
 
@@ -677,7 +711,6 @@ def patch_hermes_hooks_yaml(
             section_end,
             header_key_raw,
             ev_start,
-            ev_end,
             body_end,
             managed_item,
             newline,

@@ -19,6 +19,7 @@ from typing import Any
 from local_artifacts.inbox_sync import claim_pending_inbox_events, format_inbox_injection
 
 SUPPORTED_HOOK_HARNESSES = ("antigravity", "hermes", "codex")
+_MAX_STDIN_CHARS = 1_048_576
 
 
 def _emit_empty(harness: str) -> None:
@@ -52,7 +53,7 @@ def _build_harness_response(harness: str, text: str) -> dict[str, Any]:
         return {"context": text}
     return {
         "hookSpecificOutput": {
-            "hook_event_name": "UserPromptSubmit",
+            "hookEventName": "UserPromptSubmit",
             "additionalContext": text,
         }
     }
@@ -60,10 +61,10 @@ def _build_harness_response(harness: str, text: str) -> dict[str, Any]:
 
 def _read_stdin_json() -> dict[str, Any] | None:
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
     except (OSError, ValueError):
         return None
-    if not raw or not raw.strip():
+    if not raw or len(raw) > _MAX_STDIN_CHARS or not raw.strip():
         return None
     try:
         parsed = json.loads(raw)
@@ -83,7 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.add_argument("harness", choices=SUPPORTED_HOOK_HARNESSES)
         parser.add_argument("--db", type=Path, default=None, help="Optional bridge_state.db override.")
         parser.add_argument("--limit", type=int, default=5, help="Max events to claim per turn.")
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args, _unknown = parser.parse_known_args(list(argv) if argv is not None else None)
         harness = str(args.harness)
 
         payload = _read_stdin_json()
@@ -115,7 +116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 0
-    except Exception:  # noqa: BLE001 - lifecycle hooks must always fail open
+    except (Exception, SystemExit):  # noqa: BLE001 - lifecycle hooks must always fail open
         if harness:
             with contextlib.suppress(OSError, ValueError):
                 _emit_empty(harness)

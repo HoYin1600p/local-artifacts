@@ -29,6 +29,7 @@ SKILL_DIR_NAME = "local-artifacts"
 MANIFEST_FILENAME = ".installed-manifest.json"
 ANTIGRAVITY_MCP_ALLOW_RULE = "mcp(local-artifacts/*)"
 _HOOK_MARKERS = ("local-artifacts-hook", "local_artifacts.hook_runner")
+_CODEX_HOOK_STATUS_MESSAGE = "Checking local-artifacts inbox"
 _HOOK_TIMEOUT_SEC = 5
 
 # Backwards-compatible alias for any callers importing _yaml_quote from installer.
@@ -129,6 +130,8 @@ def resolve_hook_command(harness: str, override: str | Path | None = None) -> st
 def _is_managed_hook_entry(entry: Any) -> bool:
     if not isinstance(entry, dict):
         return False
+    if entry.get("statusMessage") == _CODEX_HOOK_STATUS_MESSAGE:
+        return True
     cmd = entry.get("command")
     if not isinstance(cmd, str):
         return False
@@ -269,7 +272,7 @@ def _update_codex_hooks_config(
         "type": "command",
         "command": hook_command,
         "timeout": _HOOK_TIMEOUT_SEC,
-        "statusMessage": "Checking local-artifacts inbox",
+        "statusMessage": _CODEX_HOOK_STATUS_MESSAGE,
     }
 
     if uninstall:

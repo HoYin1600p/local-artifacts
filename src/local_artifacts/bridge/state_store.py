@@ -657,13 +657,30 @@ class BridgeStateStore:
         prompt_text: str,
         *,
         delivered_directly: bool = False,
-    ) -> None:
-        """Persist a dispatched event in local ``session_inbox`` for hook pickup or dedup."""
+    ) -> tuple[int | None, int | None, int | None]:
+        """Persist a dispatched event in local ``session_inbox`` for hook pickup or dedup.
+
+        Returns ``(prev_injected_at_ms, prev_acked_at_ms, tentative_injected_at_ms)`` where
+        ``tentative_injected_at_ms`` is the timestamp written by this call (or ``None`` if
+        an existing ``injected_at_ms``/``acked_at_ms`` was preserved or not marked direct).
+        """
         now_ms = self._clock.now_ms()
         initial_injected = now_ms if delivered_directly else None
         mark_direct = 1 if delivered_directly else 0
 
-        async def _op(conn: aiosqlite.Connection) -> None:
+        async def _op(conn: aiosqlite.Connection) -> tuple[int | None, int | None, int | None]:
+            async with conn.execute(
+                "SELECT injected_at_ms, acked_at_ms FROM session_inbox WHERE event_id = ?",
+                (frame.event.event_id,),
+            ) as cur:
+                existing = await cur.fetchone()
+            prev_injected: int | None = existing["injected_at_ms"] if existing is not None else None
+            prev_acked: int | None = existing["acked_at_ms"] if existing is not None else None
+            tentative = (
+                now_ms
+                if (delivered_directly and prev_injected is None and prev_acked is None)
+                else None
+            )
             await conn.execute(
                 """
                 INSERT INTO session_inbox (
@@ -682,7 +699,8 @@ class BridgeStateStore:
                     action = excluded.action,
                     prompt_text = excluded.prompt_text,
                     injected_at_ms = CASE
-                        WHEN ? THEN COALESCE(session_inbox.injected_at_ms, ?)
+                        WHEN ? AND session_inbox.acked_at_ms IS NULL
+                            THEN COALESCE(session_inbox.injected_at_ms, ?)
                         ELSE session_inbox.injected_at_ms
                     END
                 """,
@@ -704,21 +722,38 @@ class BridgeStateStore:
                     now_ms,
                 ),
             )
+            return prev_injected, prev_acked, tentative
 
-        await self._run_write(_op)
+        result: tuple[int | None, int | None, int | None] = await self._run_write(_op)
+        return result
 
-    async def set_inbox_pending(self, event_id: str) -> None:
+    async def set_inbox_pending(
+        self,
+        event_id: str,
+        *,
+        expected_injected_at_ms: int | None = None,
+    ) -> None:
         """Clear ``injected_at_ms`` for an unacked event so lifecycle hooks pick it up."""
 
         async def _op(conn: aiosqlite.Connection) -> None:
-            await conn.execute(
-                """
-                UPDATE session_inbox
-                SET injected_at_ms = NULL
-                WHERE event_id = ? AND acked_at_ms IS NULL
-                """,
-                (event_id,),
-            )
+            if expected_injected_at_ms is None:
+                await conn.execute(
+                    """
+                    UPDATE session_inbox
+                    SET injected_at_ms = NULL
+                    WHERE event_id = ? AND acked_at_ms IS NULL
+                    """,
+                    (event_id,),
+                )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE session_inbox
+                    SET injected_at_ms = NULL
+                    WHERE event_id = ? AND acked_at_ms IS NULL AND injected_at_ms = ?
+                    """,
+                    (event_id, int(expected_injected_at_ms)),
+                )
 
         await self._run_write(_op)
 

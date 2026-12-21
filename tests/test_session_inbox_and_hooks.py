@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ import pytest
 
 from local_artifacts.bridge.dispatcher import DeliveryDispatcher
 from local_artifacts.bridge.state_store import BridgeStateStore
-from local_artifacts.core.config import BridgePolicy
+from local_artifacts.core.config import BridgePolicy, ClientConfig
 from local_artifacts.core.constants import Harness, WakeOutcome
 from local_artifacts.core.models import WakeResult
 from local_artifacts.core.protocol import (
@@ -25,10 +26,14 @@ from local_artifacts.core.protocol import (
     DispatchEventInfo,
     DispatchTargetInfo,
 )
+from local_artifacts.hook_runner import _MAX_STDIN_CHARS
 from local_artifacts.inbox_sync import (
+    _PENDING_PROBE_SQL,
+    _PENDING_SELECT_SQL,
     claim_pending_inbox_events,
     format_inbox_injection,
     mark_event_acked_local,
+    resolve_default_bridge_db_path,
 )
 from local_artifacts.mcp_client.cli import main as cli_main
 
@@ -41,12 +46,13 @@ def _make_frame(
     artifact_id: str = "art_1",
     session_id: str = "sess_1",
     on_closed: str = "notify_only",
+    attempt: int = 1,
     created_at_ms: int = 1_760_000_000_000,
 ) -> DeliveryDispatchFrame:
     return DeliveryDispatchFrame(
         delivery_id=delivery_id,
         lease_id="lse_1",
-        attempt=1,
+        attempt=attempt,
         lease_expires_at_ms=created_at_ms + 90_000,
         lease_deadline_at_ms=created_at_ms + 600_000,
         artifact=DispatchArtifactInfo(
@@ -221,11 +227,11 @@ async def test_hook_runner_all_harnesses_subagent_isolation_and_fail_open(tmp_pa
     hm_out = json.loads(hm_proc.stdout)
     assert "<artifact_event>hm payload</artifact_event>" in hm_out["context"]
 
-    # Codex receives hookSpecificOutput.additionalContext
+    # Codex receives hookSpecificOutput.additionalContext with hookEventName
     cx_proc = _run_hook_subprocess("codex", db_path, json.dumps({"session_id": "codex-thread"}))
     assert cx_proc.returncode == 0
     cx_out = json.loads(cx_proc.stdout)
-    assert cx_out["hookSpecificOutput"]["hook_event_name"] == "UserPromptSubmit"
+    assert cx_out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     assert "<artifact_event>cx payload</artifact_event>" in cx_out["hookSpecificOutput"]["additionalContext"]
 
 
@@ -396,3 +402,280 @@ async def test_cli_wait_wakes_on_arrival_and_times_out(
         assert out_ok["events"][0]["event_id"] == "evt_wait_ok"
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_resolve_default_bridge_db_path_matches_client_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+) -> None:
+    for var in (
+        "LOCAL_ARTIFACTS_CONFIG_DIR",
+        "LOCAL_ARTIFACTS_STATE_DIR",
+        "LOCAL_ARTIFACTS_CONFIG",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(sys, "platform", platform)
+
+    if platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    elif platform == "linux":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_cfg"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
+
+    assert resolve_default_bridge_db_path() == ClientConfig.load().bridge_db_path
+
+    # LOCAL_ARTIFACTS_CONFIG_DIR affects config path everywhere and state_dir on win32
+    cfg_dir = tmp_path / "custom_cfg"
+    monkeypatch.setenv("LOCAL_ARTIFACTS_CONFIG_DIR", str(cfg_dir))
+    assert resolve_default_bridge_db_path() == ClientConfig.load().bridge_db_path
+
+    # LOCAL_ARTIFACTS_STATE_DIR always beats config.toml even when config_path is passed
+    cfg_file = tmp_path / "explicit.toml"
+    toml_state = tmp_path / "from_toml"
+    env_state = tmp_path / "from_env"
+    cfg_file.write_text(f'state_dir = "{toml_state.as_posix()}"\n', encoding="utf-8")
+    assert resolve_default_bridge_db_path(cfg_file) == ClientConfig.load(cfg_file).bridge_db_path
+
+    monkeypatch.setenv("LOCAL_ARTIFACTS_STATE_DIR", str(env_state))
+    assert resolve_default_bridge_db_path(cfg_file) == ClientConfig.load(cfg_file).bridge_db_path
+    assert resolve_default_bridge_db_path(cfg_file) == env_state / "bridge_state.db"
+
+
+async def test_budget_truncation_never_drops_overflow_or_renders_zero_events(tmp_path: Path) -> None:
+    # Direct format_inbox_injection edge case: idx == 0 between (budget - footer) and budget
+    two_events = [
+        {
+            "event_id": "evt_0",
+            "artifact_id": "art_1",
+            "delivery_id": "dlv_0",
+            "artifact_version": 1,
+            "prompt_text": f"<artifact_event>{'a' * 340}</artifact_event>",
+        },
+        {
+            "event_id": "evt_1",
+            "artifact_id": "art_1",
+            "delivery_id": "dlv_1",
+            "artifact_version": 1,
+            "prompt_text": f"<artifact_event>{'b' * 340}</artifact_event>",
+        },
+    ]
+    rendered = format_inbox_injection(two_events, remaining=0, max_utf8_bytes=800)
+    assert len(rendered.encode("utf-8")) <= 800
+    assert "evt_0" in rendered
+    assert 'list_artifacts(workflow_status="pending_agent")' in rendered
+
+    # Claiming near byte budget only marks fitting leading rows injected; overflow stays pending
+    db_path = tmp_path / "bridge_state.db"
+    store = BridgeStateStore(db_path)
+    await store.open()
+    try:
+        base_ms = 1_760_000_000_000
+        for i in range(3):
+            await store.upsert_inbox_event(
+                _make_frame(
+                    Harness.CODEX,
+                    delivery_id=f"dlv_{i}",
+                    event_id=f"evt_{i}",
+                    session_id="budget-sess",
+                    created_at_ms=base_ms + i,
+                ),
+                f'<artifact_event event_id="evt_{i}">{chr(97 + i) * 300}</artifact_event>',
+                delivered_directly=False,
+            )
+
+        first_batch, rem1 = claim_pending_inbox_events(
+            "codex",
+            "budget-sess",
+            db_path=db_path,
+            limit=5,
+            max_utf8_bytes=1200,
+        )
+        assert len(first_batch) == 2
+        assert rem1 == 1
+        text1 = format_inbox_injection(first_batch, rem1, max_utf8_bytes=1200)
+        assert len(text1.encode("utf-8")) <= 1200
+        assert 'event_id="evt_0"' in text1
+        assert 'event_id="evt_1"' in text1
+        assert 'event_id="evt_2"' not in text1
+
+        # Remaining rows are still pending and delivered on subsequent claims
+        seen = {e["event_id"] for e in first_batch}
+        while len(seen) < 3:
+            nxt, _ = claim_pending_inbox_events(
+                "codex",
+                "budget-sess",
+                db_path=db_path,
+                limit=5,
+                max_utf8_bytes=1200,
+            )
+            assert nxt
+            seen.update(e["event_id"] for e in nxt)
+        assert seen == {"evt_0", "evt_1", "evt_2"}
+    finally:
+        await store.close()
+
+
+async def test_hook_runner_bad_cli_args_and_oversized_stdin_fail_open(tmp_path: Path) -> None:
+    db_path = tmp_path / "bridge_state.db"
+    store = BridgeStateStore(db_path)
+    await store.open()
+    try:
+        await store.upsert_inbox_event(
+            _make_frame(Harness.CODEX, event_id="evt_big", session_id="cx-big"),
+            "<artifact_event>payload</artifact_event>",
+            delivered_directly=False,
+        )
+    finally:
+        await store.close()
+
+    # Unknown flag is tolerated via parse_known_args and exits 0
+    unknown_proc = subprocess.run(
+        [sys.executable, "-m", "local_artifacts.hook_runner", "codex", "--db", str(db_path), "--unknown-flag"],
+        input=json.dumps({"session_id": "none"}),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert unknown_proc.returncode == 0
+    assert json.loads(unknown_proc.stdout) == {}
+
+    # Invalid harness / bad flag value exits 0 (SystemExit caught)
+    bad_harness = subprocess.run(
+        [sys.executable, "-m", "local_artifacts.hook_runner", "not-a-harness"],
+        input="{}",
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert bad_harness.returncode == 0
+
+    bad_limit = subprocess.run(
+        [sys.executable, "-m", "local_artifacts.hook_runner", "codex", "--limit", "not-an-int"],
+        input="{}",
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert bad_limit.returncode == 0
+
+    # Oversized stdin fails open with empty response and leaves event unclaimed
+    oversized = json.dumps({"session_id": "cx-big", "pad": "x" * (_MAX_STDIN_CHARS + 32)})
+    big_proc = _run_hook_subprocess("codex", db_path, oversized)
+    assert big_proc.returncode == 0
+    assert json.loads(big_proc.stdout) == {}
+    remaining_events, _ = claim_pending_inbox_events("codex", "cx-big", db_path=db_path)
+    assert [e["event_id"] for e in remaining_events] == ["evt_big"]
+
+
+async def test_dispatcher_retryable_reject_no_double_inject_and_guarded_pending_reset(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "bridge_state.db"
+    store = BridgeStateStore(db_path)
+    await store.open()
+    wake_calls = 0
+    acks: list[dict[str, Any]] = []
+    nacks: list[dict[str, Any]] = []
+
+    class _RetryAdapter:
+        def probe_binary(self) -> str | None:
+            return "C:/fake/bin.exe"
+
+        async def wake(self, *args: Any, **kwargs: Any) -> WakeResult:
+            nonlocal wake_calls
+            wake_calls += 1
+            return WakeResult(
+                outcome=WakeOutcome.REJECTED,
+                retryable=True,
+                diagnostic_code="paused_behind_turn",
+            )
+
+    async def _send_ack(delivery_id: str, lease_id: str, **kwargs: Any) -> bool:
+        acks.append({"delivery_id": delivery_id, **kwargs})
+        return True
+
+    async def _send_nack(delivery_id: str, lease_id: str, **kwargs: Any) -> bool:
+        nacks.append({"delivery_id": delivery_id, **kwargs})
+        return True
+
+    async def _send_hb(delivery_id: str, lease_id: str) -> bool:
+        return True
+
+    async def _reconcile(event_id: str) -> tuple[bool, dict[str, Any] | None, str]:
+        return False, None, ""
+
+    dispatcher = DeliveryDispatcher(
+        state_store=store,
+        adapters={Harness.HERMES: _RetryAdapter()},
+        policy=BridgePolicy(),
+        send_ack=_send_ack,
+        send_nack=_send_nack,
+        send_heartbeat=_send_hb,
+        reconcile_event=_reconcile,
+    )
+
+    try:
+        # Attempt 1 rejects with retryable=True -> inbox stays tentatively marked (not reset to pending)
+        await dispatcher.dispatch(
+            _make_frame(Harness.HERMES, delivery_id="dlv_r1", event_id="evt_r1", session_id="hm-r", attempt=1)
+        )
+        assert wake_calls == 1
+        assert nacks[0]["retryable"] is True
+        hook_ev, _ = claim_pending_inbox_events("hermes", "hm-r", db_path=db_path)
+        assert hook_ev == []
+
+        # Attempt 2 (redelivery after tentative mark or hook claim) skips wake and ACKs QUEUED
+        await dispatcher.dispatch(
+            _make_frame(Harness.HERMES, delivery_id="dlv_r2", event_id="evt_r1", session_id="hm-r", attempt=2)
+        )
+        assert wake_calls == 1
+        assert acks[-1]["outcome"] == WakeOutcome.QUEUED
+
+        # Guarded set_inbox_pending must never clobber a hook claim with a different timestamp
+        f_guard = _make_frame(Harness.CODEX, delivery_id="dlv_g", event_id="evt_g", session_id="cx-g")
+        _, _, tentative_ts = await store.upsert_inbox_event(f_guard, "p", delivered_directly=False)
+        assert tentative_ts is None
+        claimed, _ = claim_pending_inbox_events("codex", "cx-g", db_path=db_path)
+        assert [e["event_id"] for e in claimed] == ["evt_g"]
+        wrong_ts = int(claimed[0]["injected_at_ms"]) - 12345
+        await store.set_inbox_pending("evt_g", expected_injected_at_ms=wrong_ts)
+        still_claimed, _ = claim_pending_inbox_events("codex", "cx-g", db_path=db_path)
+        assert still_claimed == []
+    finally:
+        await store.close()
+
+
+async def test_inbox_sync_query_plan_uses_covering_index(tmp_path: Path) -> None:
+    db_path = tmp_path / "bridge_state.db"
+    store = BridgeStateStore(db_path)
+    await store.open()
+    await store.close()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        probe_plan = " | ".join(
+            str(r[3])
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN {_PENDING_PROBE_SQL[(True, True, False)]}",
+                ("antigravity", "sess-1"),
+            ).fetchall()
+        )
+        select_plan = " | ".join(
+            str(r[3])
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN {_PENDING_SELECT_SQL[(True, True, False)]}",
+                ("antigravity", "sess-1", 5),
+            ).fetchall()
+        )
+        assert "COVERING INDEX idx_session_inbox_pending" in probe_plan
+        assert "idx_session_inbox_pending" in select_plan
+    finally:
+        conn.close()

@@ -281,6 +281,7 @@ class DeliveryDispatcher:
             acked, _, rec_err = await self._reconcile_event(frame.event.event_id)
             if acked:
                 logger.info("Reconciled delivery_id=%s as already acked by agent", delivery_id)
+                await self._state.mark_inbox_acked(frame.event.event_id)
                 await self._state.mark_completed(delivery_id, lease_id=lease_id)
                 await self._send_ack_or_enqueue(
                     delivery_id,
@@ -336,8 +337,45 @@ class DeliveryDispatcher:
             prompt = build_wake_prompt(frame)
             # Persist in local session_inbox BEFORE invoking the adapter. Mark injected_at_ms
             # tentatively so a concurrent CLI wake does not double-inject via its own hook;
-            # clear back to pending if queued for hook pickup or if direct wake fails.
-            await self._state.upsert_inbox_event(frame, prompt, delivered_directly=True)
+            # clear back to pending (guarded by tentative_ts) if queued or permanently rejected.
+            prev_injected_at_ms, prev_acked_at_ms, tentative_ts = (
+                await self._state.upsert_inbox_event(frame, prompt, delivered_directly=True)
+            )
+            if prev_acked_at_ms is not None:
+                logger.info(
+                    "Skipping wake for delivery_id=%s; event_id=%s already acked locally",
+                    delivery_id,
+                    frame.event.event_id,
+                )
+                await self._state.mark_completed(
+                    delivery_id,
+                    lease_id=lease_id,
+                    outcome=WakeOutcome.COMPLETED,
+                )
+                await self._send_ack_or_enqueue(
+                    delivery_id,
+                    lease_id,
+                    outcome=WakeOutcome.COMPLETED,
+                )
+                return
+            if prev_injected_at_ms is not None and frame.attempt > 1:
+                logger.info(
+                    "Skipping wake for delivery_id=%s (attempt=%d); event_id=%s already injected",
+                    delivery_id,
+                    frame.attempt,
+                    frame.event.event_id,
+                )
+                await self._state.mark_accepted(
+                    delivery_id,
+                    lease_id=lease_id,
+                    outcome=WakeOutcome.QUEUED,
+                )
+                await self._send_ack_or_enqueue(
+                    delivery_id,
+                    lease_id,
+                    outcome=WakeOutcome.QUEUED,
+                )
+                return
             result = await adapter.wake(
                 frame,
                 prompt,
@@ -366,7 +404,11 @@ class DeliveryDispatcher:
 
         if result.accepted:
             if result.diagnostic_code == "queued_for_hook_pickup":
-                await self._state.set_inbox_pending(frame.event.event_id)
+                if tentative_ts is not None:
+                    await self._state.set_inbox_pending(
+                        frame.event.event_id,
+                        expected_injected_at_ms=tentative_ts,
+                    )
                 logger.info(
                     "Queued delivery_id=%s (harness=%s) in local session_inbox for hook pickup",
                     delivery_id,
@@ -428,13 +470,22 @@ class DeliveryDispatcher:
                 snippet,
             )
             on_closed = str((frame.target.fallback_target or {}).get("on_closed", "notify_only"))
-            if on_closed == "notify_only" and result.diagnostic_code not in {
-                "invalid_session_id",
-                "invalid_profile",
-                "invalid_project_id",
-                "batch_shim_unsafe",
-            }:
-                await self._state.set_inbox_pending(frame.event.event_id)
+            if (
+                not result.retryable
+                and on_closed == "notify_only"
+                and tentative_ts is not None
+                and result.diagnostic_code
+                not in {
+                    "invalid_session_id",
+                    "invalid_profile",
+                    "invalid_project_id",
+                    "batch_shim_unsafe",
+                }
+            ):
+                await self._state.set_inbox_pending(
+                    frame.event.event_id,
+                    expected_injected_at_ms=tentative_ts,
+                )
             err_msg = result.diagnostic_code or result.message or "wake_rejected"
             await self._state.mark_failed(delivery_id, lease_id=lease_id, error=err_msg)
             await self._send_nack_or_enqueue(

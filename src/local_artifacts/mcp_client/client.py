@@ -242,10 +242,10 @@ def _extract_ack_event_id(req: Any) -> str | None:
     return None
 
 
-def _sync_local_ack(event_id: str | None) -> None:
+def _sync_local_ack(event_id: str | None, db_path: Path | None = None) -> None:
     if event_id:
         with contextlib.suppress(Exception):
-            mark_event_acked_local(event_id)
+            mark_event_acked_local(event_id, db_path=db_path)
 
 
 def _model_to_dict(payload: Any) -> dict[str, Any]:
@@ -306,11 +306,13 @@ class _BaseArtifactClient:
         *,
         max_retries: int = 3,
         retry_backoff_sec: float = 0.25,
+        bridge_db_path: Path | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.agent_token = agent_token
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        self._bridge_db_path = Path(bridge_db_path) if bridge_db_path is not None else None
 
     def _prepare_request(
         self, spec: _RequestSpec
@@ -556,12 +558,14 @@ class ArtifactClient(_BaseArtifactClient):
         max_retries: int = 3,
         retry_backoff_sec: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
+        bridge_db_path: Path | None = None,
     ) -> None:
         super().__init__(
             base_url,
             agent_token,
             max_retries=max_retries,
             retry_backoff_sec=retry_backoff_sec,
+            bridge_db_path=bridge_db_path,
         )
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -587,6 +591,7 @@ class ArtifactClient(_BaseArtifactClient):
             max_retries=max_retries,
             retry_backoff_sec=retry_backoff_sec,
             transport=transport,
+            bridge_db_path=cfg.bridge_db_path,
         )
 
     async def __aenter__(self) -> Self:
@@ -644,6 +649,10 @@ class ArtifactClient(_BaseArtifactClient):
     ) -> dict[str, Any]:
         return await self._send(self._spec_publish(req, idempotency_key=idempotency_key))
 
+    async def _sync_local_ack_async(self, event_id: str | None) -> None:
+        if event_id:
+            await asyncio.to_thread(_sync_local_ack, event_id, self._bridge_db_path)
+
     async def update(
         self,
         artifact_id: str,
@@ -652,7 +661,7 @@ class ArtifactClient(_BaseArtifactClient):
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         res = await self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
-        _sync_local_ack(_extract_ack_event_id(req))
+        await self._sync_local_ack_async(_extract_ack_event_id(req))
         return res
 
     async def reply(
@@ -663,7 +672,7 @@ class ArtifactClient(_BaseArtifactClient):
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         res = await self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
-        _sync_local_ack(_extract_ack_event_id(req))
+        await self._sync_local_ack_async(_extract_ack_event_id(req))
         return res
 
     async def get_artifact(
@@ -733,7 +742,7 @@ class ArtifactClient(_BaseArtifactClient):
                 idempotency_key=idempotency_key,
             )
         )
-        _sync_local_ack(event_id)
+        await self._sync_local_ack_async(event_id)
         return res
 
     async def close_artifact(
@@ -922,12 +931,14 @@ class SyncArtifactClient(_BaseArtifactClient):
         max_retries: int = 3,
         retry_backoff_sec: float = 0.25,
         transport: httpx.BaseTransport | None = None,
+        bridge_db_path: Path | None = None,
     ) -> None:
         super().__init__(
             base_url,
             agent_token,
             max_retries=max_retries,
             retry_backoff_sec=retry_backoff_sec,
+            bridge_db_path=bridge_db_path,
         )
         self._client = httpx.Client(
             base_url=self.base_url,
@@ -953,6 +964,7 @@ class SyncArtifactClient(_BaseArtifactClient):
             max_retries=max_retries,
             retry_backoff_sec=retry_backoff_sec,
             transport=transport,
+            bridge_db_path=cfg.bridge_db_path,
         )
 
     def __enter__(self) -> Self:
@@ -1018,7 +1030,7 @@ class SyncArtifactClient(_BaseArtifactClient):
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         res = self._send(self._spec_update(artifact_id, req, idempotency_key=idempotency_key))
-        _sync_local_ack(_extract_ack_event_id(req))
+        _sync_local_ack(_extract_ack_event_id(req), self._bridge_db_path)
         return res
 
     def reply(
@@ -1029,7 +1041,7 @@ class SyncArtifactClient(_BaseArtifactClient):
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         res = self._send(self._spec_reply(artifact_id, req, idempotency_key=idempotency_key))
-        _sync_local_ack(_extract_ack_event_id(req))
+        _sync_local_ack(_extract_ack_event_id(req), self._bridge_db_path)
         return res
 
     def get_artifact(
@@ -1099,7 +1111,7 @@ class SyncArtifactClient(_BaseArtifactClient):
                 idempotency_key=idempotency_key,
             )
         )
-        _sync_local_ack(event_id)
+        _sync_local_ack(event_id, self._bridge_db_path)
         return res
 
     def close_artifact(
