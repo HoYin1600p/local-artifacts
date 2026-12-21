@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "local-artifacts"
 version = "0.2.0"
-description = "Self-hosted interactive HTML artifact server with media/lightbox, zero-LLM push bridge, and auto-pickup hooks for Antigravity, Hermes, and Codex."
+description = "Self-hosted sandboxed HTML artifact server over Tailscale with image/video media galleries, fullscreen lightbox, live SSE updates & smart auto-reload, zero-token push bridge, MCP server, CLI, and auto-pickup hooks for Antigravity, Hermes, and Codex."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "HoYin1600p", email = "hoyin1600p@gmail.com" }]
 requires-python = ">=3.11"
-keywords = ["artifacts", "mcp", "tailscale", "fastapi", "ai-agents", "self-hosted", "html"]
+keywords = ["artifacts", "mcp", "tailscale", "fastapi", "ai-agents", "self-hosted", "html", "sse", "sqlite"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: MIT License",
