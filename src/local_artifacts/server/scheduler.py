@@ -99,11 +99,24 @@ class DeliveryScheduler:
         }
 
     async def _compute_wait_sec(self) -> float:
-        """Compute event-driven lazy idle sleep duration until the next DB timer or prune."""
+        """Compute event-driven lazy idle sleep duration until the next eligible DB timer or prune."""
         if self.tick_interval_sec < 1.0:
             return self.tick_interval_sec
         now_ms = self.clock.now_ms()
-        next_due_ms = await self.db.next_scheduler_wakeup_ms()
+        eligible_client_harnesses: dict[str, set[str]] = {}
+        for client_id in self.registry.connected_clients():
+            max_inflight = self.registry.max_in_flight(client_id)
+            if max_inflight <= 0:
+                continue
+            current_in_flight = await self.db.count_in_flight_by_client(client_id)
+            if max_inflight - current_in_flight <= 0:
+                continue
+            harnesses = self.registry.harnesses(client_id)
+            if harnesses:
+                eligible_client_harnesses[client_id] = harnesses
+        next_due_ms = await self.db.next_scheduler_wakeup_ms(
+            eligible_client_harnesses=eligible_client_harnesses
+        )
         next_prune_ms = self._last_prune_ms + self.prune_interval_ms
         if next_due_ms is None:
             return min(self.idle_sleep_sec, max(0.05, (next_prune_ms - now_ms) / 1000.0))

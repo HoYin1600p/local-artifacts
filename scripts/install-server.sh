@@ -16,6 +16,7 @@ ALLOWED_TAILSCALE_USERS=""
 CONFIGURE_TAILSCALE=0
 TAILSCALE_HTTPS_PORT="443"
 CLIENT_ID="workstation-1"
+CLIENT_ID_EXPLICIT=0
 DRY_RUN=0
 UNINSTALL=0
 
@@ -122,6 +123,7 @@ while (( $# > 0 )); do
         --client-id)
             require_arg "$1" "$#"
             CLIENT_ID="$2"
+            CLIENT_ID_EXPLICIT=1
             shift 2
             ;;
         --dry-run)
@@ -545,12 +547,12 @@ log "  env-file:      ${ENV_FILE}"
 if (( DRY_RUN == 1 )); then
     log "[dry-run] Would ensure system user '${SERVICE_USER}' exists and resolve its primary group."
     log "[dry-run] Would create Python venv at ${VENV_DIR} with ${PYTHON_BIN} (umask 022) and install '${SRC_DIR}[server]'."
-    log "[dry-run] Would chown -R ${SERVICE_USER}:<group> ${VENV_DIR} and verify executable as ${SERVICE_USER}."
+    log "[dry-run] Would chown -R root:<group> ${VENV_DIR}, chmod -R g+rX,o-w, and verify executable as ${SERVICE_USER}."
     log "[dry-run] Would verify vendored assets offline: ${VENV_DIR}/bin/python ${VENDOR_VERIFY_SCRIPT} --verify"
     if [[ ! -f "${ENV_FILE}" ]]; then
-        log "[dry-run] Would create ${ENV_FILE} (mode 0640, owned by root:<group>) with generated CSPRNG secrets."
+        log "[dry-run] Would create ${ENV_FILE} (mode 0640, owned by root:<group>) with generated CSPRNG secrets (incl. scoped agent token for ${CLIENT_ID})."
     else
-        log "[dry-run] ${ENV_FILE} already exists; would preserve it unchanged."
+        log "[dry-run] ${ENV_FILE} already exists; would preserve existing secrets (and append scoped agent token if --client-id is missing from LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS)."
     fi
     log "[dry-run] Would render ${UNIT_TEMPLATE} -> ${UNIT_PATH}"
     log "[dry-run] Would run: systemctl daemon-reload && systemctl enable ${UNIT_NAME} && systemctl restart ${UNIT_NAME}"
@@ -577,7 +579,8 @@ install -d -m 0755 "${INSTALL_DIR}"
 "${PYTHON_BIN}" -m venv "${VENV_DIR}"
 "${VENV_DIR}/bin/python" -m pip install --upgrade pip
 "${VENV_DIR}/bin/pip" install "${SRC_DIR}[server]"
-chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${VENV_DIR}"
+chown -R "root:${SERVICE_GROUP}" "${VENV_DIR}"
+chmod -R g+rX,o-w "${VENV_DIR}"
 
 # Verify service user can actually execute the server entrypoint before enabling unit
 su -s /bin/sh "${SERVICE_USER}" -c 'test -x "$1"' -- "${VENV_DIR}/bin/local-artifacts-server" \
@@ -602,6 +605,7 @@ env_path = Path(sys.argv[1])
 port, public_url, db_path, auth_mode, allowed_users, client_id = sys.argv[2:8]
 
 agent_tok = secrets.token_urlsafe(32)
+client_agent_tok = secrets.token_urlsafe(32)
 admin_tok = secrets.token_urlsafe(32)
 csrf_secret = secrets.token_urlsafe(32)
 browser_tok = secrets.token_urlsafe(32) if auth_mode == "bearer_only" else ""
@@ -618,6 +622,7 @@ lines = [
     f"LOCAL_ARTIFACTS_AUTH_MODE={auth_mode}",
     f"LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS={allowed_users}",
     f"LOCAL_ARTIFACTS_AGENT_TOKEN={agent_tok}",
+    f"LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS={client_id}:{client_agent_tok}",
     f"LOCAL_ARTIFACTS_ADMIN_TOKEN={admin_tok}",
     f"LOCAL_ARTIFACTS_CSRF_SECRET={csrf_secret}",
     "# Used only when LOCAL_ARTIFACTS_AUTH_MODE=bearer_only (disabled in tailscale_header mode)",
@@ -632,7 +637,44 @@ PY
     chmod 0640 "${ENV_FILE}"
     log "Wrote secrets to ${ENV_FILE} (root:${SERVICE_GROUP}, 0640). Read tokens directly with root privileges; do not print into logs."
 else
-    log "Existing ${ENV_FILE} preserved unchanged."
+    if (( CLIENT_ID_EXPLICIT == 1 )); then
+        "${PYTHON_BIN}" - "${ENV_FILE}" "${CLIENT_ID}" <<'PY'
+import secrets
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+client_id = sys.argv[2]
+lines = env_path.read_text(encoding="utf-8").splitlines()
+key_prefix = "LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS="
+found_idx = None
+for i, raw in enumerate(lines):
+    if raw.strip().startswith(key_prefix):
+        found_idx = i
+        break
+
+if found_idx is not None:
+    raw_val = lines[found_idx].split("=", 1)[1].strip()
+    entries = [e.strip() for e in raw_val.split(",") if e.strip()]
+    has_client = any(e.split(":", 1)[0].strip() == client_id for e in entries if ":" in e)
+    if has_client:
+        print("EXISTS")
+    else:
+        entries.append(f"{client_id}:{secrets.token_urlsafe(32)}")
+        lines[found_idx] = f"{key_prefix}{','.join(entries)}"
+        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print("APPENDED")
+else:
+    lines.append(f"{key_prefix}{client_id}:{secrets.token_urlsafe(32)}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("ADDED")
+PY
+        chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
+        chmod 0640 "${ENV_FILE}"
+        log "Ensured per-client scoped agent token entry for '${CLIENT_ID}' in ${ENV_FILE} (existing secrets preserved)."
+    else
+        log "Existing ${ENV_FILE} preserved unchanged."
+    fi
 fi
 
 # 5. Render, enable, and restart systemd unit
@@ -652,7 +694,7 @@ tmpl_path, out_path, user, group, venv_dir, env_file, work_dir = sys.argv[1:8]
 venv_clean = venv_dir.rstrip("/")
 venv_norm = posixpath.normpath(venv_clean) if venv_clean.startswith("/") else venv_clean
 if venv_norm == "/home" or venv_norm.startswith("/home/"):
-    protect_home = f"ProtectHome=tmpfs\nBindReadOnlyPaths={esc_spec(venv_clean)}"
+    protect_home = f"ProtectHome=tmpfs\nBindReadOnlyPaths={esc_spec(venv_norm)}"
 else:
     protect_home = "ProtectHome=true"
 
@@ -687,7 +729,7 @@ fi
 log "Installation complete!"
 log "Server URL: ${PUBLIC_URL}"
 log "Verify health: curl -fsS ${BACKEND_URL}/api/v1/health"
-log "Next on each workstation: copy the agent & bridge tokens securely from ${ENV_FILE} and run:"
+log "Next on each workstation: copy the per-client scoped agent token (from LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS) and bridge token (from LOCAL_ARTIFACTS_BRIDGE_TOKENS) for '${CLIENT_ID}' in ${ENV_FILE} — do not distribute the global LOCAL_ARTIFACTS_AGENT_TOKEN — then run:"
 log "  local-artifacts setup --url ${PUBLIC_URL} --client-id ${CLIENT_ID}"
 log "  # Or non-interactively using chmod-600 files:"
 log "  local-artifacts setup --url ${PUBLIC_URL} --client-id ${CLIENT_ID} --token-file <agent-token-file> --bridge-token-file <bridge-token-file>"

@@ -444,7 +444,7 @@ async def test_e2e_oversized_body_rejected_with_413(tmp_path: Path) -> None:
     live = _LiveServer(create_app(cfg), port)
     await live.start()
     try:
-        oversized = b"x" * (3 * 1024 * 1024 + 128)
+        oversized = b"x" * (5 * 1024 * 1024 + 128)
         async with httpx.AsyncClient(timeout=10.0) as http:
             # Declared Content-Length (unauthenticated -> still rejected 413 pre-auth)
             r_cl = await http.post(
@@ -458,7 +458,7 @@ async def test_e2e_oversized_body_rejected_with_413(tmp_path: Path) -> None:
             # Unauthenticated chunked streaming body is rejected 401 pre-body (zero bytes buffered)
             async def _chunks() -> Any:
                 chunk = b"y" * (512 * 1024)
-                for _ in range(7):
+                for _ in range(11):
                     yield chunk
 
             r_stream_unauth = await http.post(
@@ -468,7 +468,7 @@ async def test_e2e_oversized_body_rejected_with_413(tmp_path: Path) -> None:
             )
             assert r_stream_unauth.status_code == 401
 
-            # Authenticated chunked streaming body exceeding 3 MiB is rejected 413 mid-stream
+            # Authenticated chunked streaming body exceeding 5 MiB is rejected 413 mid-stream
             r_stream = await http.post(
                 f"{base_url}/api/v1/artifacts",
                 content=_chunks(),
@@ -628,8 +628,9 @@ async def test_e2e_debounced_live_coalescing_and_rate_limit(tmp_path: Path) -> N
             assert pub.status_code == 201, pub.text
             artifact_id = pub.json()["artifact_id"]
 
-            # 3 rapid draft saves coalesce into ONE queued event/delivery row
-            for rev in range(3):
+            # 5 rapid draft saves coalesce into ONE queued event/delivery row
+            # without starving the 3/min explicit submit wake bucket
+            for rev in range(5):
                 resp = await http.put(
                     f"{base_url}/api/v1/browser/artifacts/{artifact_id}/state",
                     json={
@@ -641,19 +642,6 @@ async def test_e2e_debounced_live_coalescing_and_rate_limit(tmp_path: Path) -> N
                     headers=browser_headers,
                 )
                 assert resp.status_code == 200, resp.text
-
-            # 4th save exceeds wake_rate_limit_per_min=3 -> 429
-            rl_resp = await http.put(
-                f"{base_url}/api/v1/browser/artifacts/{artifact_id}/state",
-                json={
-                    "expected_revision": 3,
-                    "artifact_version": 1,
-                    "mutation_id": str(uuid.uuid4()),
-                    "state": {"step": 4},
-                },
-                headers=browser_headers,
-            )
-            assert rl_resp.status_code == 429
 
             # Verify DB has exactly ONE event and ONE queued delivery updated in place
             db = app.state.db
@@ -671,9 +659,25 @@ async def test_e2e_debounced_live_coalescing_and_rate_limit(tmp_path: Path) -> N
                     )
                 ).fetchone()
             assert ev_rows is not None and ev_rows[0] == 1
-            assert json.loads(ev_rows[1]) == {"step": 3}
+            assert json.loads(ev_rows[1]) == {"step": 5}
             assert del_rows is not None and del_rows[0] == 1
             assert del_rows[1] == DeliveryStatus.QUEUED.value
+
+            # Explicit submit still succeeds despite >3 live draft saves
+            sub = await http.post(
+                f"{base_url}/api/v1/browser/artifacts/{artifact_id}/events",
+                json={
+                    "event_type": "user_submit",
+                    "action": "submit_after_live",
+                    "payload": {"ok": True},
+                    "state": {"step": 6},
+                    "expected_revision": 5,
+                    "artifact_version": 1,
+                    "client_event_id": str(uuid.uuid4()),
+                },
+                headers=browser_headers,
+            )
+            assert sub.status_code == 200, sub.text
     finally:
         await live.stop()
 

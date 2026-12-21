@@ -415,9 +415,9 @@ async def test_streaming_body_size_limit_pre_auth_h2(
         assert r_unauth_chunk.status_code == 401
         assert unauth_chunks == 0
 
-        # 3. Authenticated oversized chunked body (> 3 MiB) -> 413 before buffering whole payload
+        # 3. Authenticated oversized chunked body (> 5 MiB) -> 413 before buffering whole payload
         async def auth_chunk_gen():
-            for _ in range(4):
+            for _ in range(6):
                 yield b"x" * (1024 * 1024)
 
         r_chunk = await client.post(
@@ -494,6 +494,42 @@ def test_per_client_scoped_agent_token_m2(
 
         # Global agent token retains full single-user access
         assert client.get(f"/api/v1/artifacts/{art_a}", headers=agent_headers).status_code == 200
+
+        # Scoped-client DELETE with Idempotency-Key replays 200 instead of 404
+        del_hdr_a = {**hdr_a, "Idempotency-Key": "scoped-del-1"}
+        da1 = client.delete(f"/api/v1/artifacts/{art_a}", headers=del_hdr_a)
+        assert da1.status_code == 200
+        assert da1.json() == {"ok": True, "artifact_id": art_a, "deleted": True}
+        da2 = client.delete(f"/api/v1/artifacts/{art_a}", headers=del_hdr_a)
+        assert da2.status_code == 200
+        assert da2.headers.get("X-Idempotency-Replayed") == "true"
+        assert da2.json() == {"ok": True, "artifact_id": art_a, "deleted": True}
+
+        # Another client reusing same Idempotency-Key does not receive client A's replay
+        del_hdr_b = {**hdr_b, "Idempotency-Key": "scoped-del-1"}
+        assert client.delete(f"/api/v1/artifacts/{art_a}", headers=del_hdr_b).status_code == 404
+
+
+def test_env_client_agent_token_respects_bridge_revocation(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+    admin_headers: dict[str, str],
+) -> None:
+    cfg = server_config.model_copy(
+        update={
+            "bridge_tokens": {"ws-rev": "br-tok-rev"},
+            "client_agent_tokens": {"ws-rev": "env-agent-rev"},
+        }
+    )
+    app = _make_app(cfg, fake_clock)
+    hdr = {"Authorization": "Bearer env-agent-rev", "Content-Type": "application/json"}
+    with TestClient(app) as client:
+        assert client.get("/api/v1/artifacts", headers=hdr).status_code == 200
+        r_rev = client.post("/api/v1/admin/bridge-clients/ws-rev/revoke", headers=admin_headers)
+        assert r_rev.status_code == 200
+        assert r_rev.json()["revoked"] is True
+        # Env-sourced client_agent_token must now be rejected with 401
+        assert client.get("/api/v1/artifacts", headers=hdr).status_code == 401
 
 
 def test_server_main_env_file_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

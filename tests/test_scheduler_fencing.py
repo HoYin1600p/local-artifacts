@@ -825,3 +825,97 @@ async def test_scheduler_tick_releases_unsent_without_burning_attempt_and_lazy_i
     assert dlv.attempt_count == 0
     assert dlv.next_attempt_at_ms == fake_clock.now_ms()
 
+    # (d) After release_unsent_delivery failed & unregistered client, client is offline -> wait >= 59s
+    assert reg.is_client_online("workstation-1") is False
+    assert await scheduler._compute_wait_sec() >= 59.0
+
+
+async def test_scheduler_lazy_wait_prevents_20hz_spin_loops(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    """Regression: queued deliveries that cannot currently be claimed must not cause 0.05s spin."""
+    bus = InMemoryEventBus()
+    reg = LiveBridgeRegistry(event_bus=bus, clock=fake_clock)
+    scheduler = DeliveryScheduler(
+        db=db,
+        registry=reg,
+        event_bus=bus,
+        clock=fake_clock,
+        tick_interval_sec=1.0,
+        idle_sleep_sec=60.0,
+    )
+
+    class _DummyWS:
+        async def send_json(self, _payload: dict) -> None:
+            pass
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Spin Guard",
+            html="<p>sg</p>",
+            harness=Harness.CODEX,
+            session_id="sess-sg",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="sg-evt-0000001",
+        ),
+    )
+
+    # (a) Client offline with due queued delivery -> wait >= 59s
+    assert await scheduler._compute_wait_sec() >= 59.0
+
+    # (c) Connected client with missing harness -> wait >= 59s
+    c_wrong_h = await reg.register(
+        "workstation-1",
+        _DummyWS(),  # type: ignore[arg-type]
+        harnesses=[Harness.HERMES],
+        max_in_flight=1,
+    )
+    reg.mark_ready("workstation-1", c_wrong_h.generation)
+    assert await scheduler._compute_wait_sec() >= 59.0
+
+    # (b) Matching harness: claim first delivery (lease_ttl_ms=10_000) and enqueue second FIFO-blocked
+    c_ok = await reg.register(
+        "workstation-1",
+        _DummyWS(),  # type: ignore[arg-type]
+        harnesses=[Harness.CODEX],
+        max_in_flight=2,
+    )
+    reg.mark_ready("workstation-1", c_ok.generation)
+    await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 2},
+            expected_revision=1,
+            artifact_version=1,
+            client_event_id="sg-evt-0000002",
+        ),
+    )
+    claimed = await db.claim_next_deliveries({"workstation-1": 2})
+    assert len(claimed) == 1
+    # Second delivery is due NOW but FIFO-blocked behind first in_flight lease (10s TTL)
+    wait_blocked = await scheduler._compute_wait_sec()
+    assert wait_blocked == pytest.approx(10.0, abs=0.2)
+
+    # (c2) 0 available credits (max_in_flight=1 while 1 in_flight) -> still waits lease expiry
+    c_full = await reg.register(
+        "workstation-1",
+        _DummyWS(),  # type: ignore[arg-type]
+        harnesses=[Harness.CODEX],
+        max_in_flight=1,
+    )
+    reg.mark_ready("workstation-1", c_full.generation)
+    assert await scheduler._compute_wait_sec() == pytest.approx(10.0, abs=0.2)
+
+

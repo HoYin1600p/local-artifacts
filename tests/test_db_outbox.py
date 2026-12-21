@@ -822,3 +822,50 @@ async def test_ack_and_delete_idempotency_keys(db: ArtifactDatabase) -> None:
     assert del2 is True
 
 
+async def test_archived_artifact_does_not_fifo_block_active_sibling(db: ArtifactDatabase) -> None:
+    """Two artifacts sharing one binding: archiving artifact 1 must not FIFO-block artifact 2."""
+    art1 = await _publish_interactive(db, session_id="shared-fifo", client_id="workstation-1")
+    art2 = await _publish_interactive(db, session_id="shared-fifo", client_id="workstation-1")
+    assert art1.binding_id == art2.binding_id
+
+    ev1 = await db.submit_browser_event(
+        art1.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="arch-blk-0001",
+        ),
+    )
+    ev2 = await db.submit_browser_event(
+        art2.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 2},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="arch-blk-0002",
+        ),
+    )
+
+    # Archive art1 (also supersedes ev1's queued delivery)
+    await db.archive_artifact(
+        art1.artifact_id,
+        archived=True,
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    assert (await db.get_delivery(ev1.delivery_id)).status == DeliveryStatus.SUPERSEDED
+
+    # Even if an old queued row were still present on art1, FIFO guard skips archived artifacts
+    with sqlite3.connect(str(db.db_path)) as conn:
+        conn.execute(
+            "UPDATE deliveries SET status = 'queued' WHERE delivery_id = ?",
+            (ev1.delivery_id,),
+        )
+        conn.commit()
+
+    claimed = await db.claim_next_deliveries({"workstation-1": 4})
+    assert len(claimed) == 1
+    assert claimed[0].delivery_id == ev2.delivery_id
+
+
+

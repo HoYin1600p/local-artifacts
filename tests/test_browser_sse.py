@@ -134,6 +134,7 @@ class FakeArtifactRepo:
         self.last_mutation_id: str | None = None
         self.deleted_ids: list[str] = []
         self.include_events_calls: list[bool] = []
+        self.stream_cursor: int = 0
         self.latest_delivery: DeliveryRecord | None = DeliveryRecord(
             delivery_id="del_secret_check",
             event_id="evt_0",
@@ -162,7 +163,7 @@ class FakeArtifactRepo:
             )
 
     async def list_artifacts(self, **kwargs: Any) -> ArtifactListResponse:
-        return ArtifactListResponse(items=[self.summary], stream_cursor=0)
+        return ArtifactListResponse(items=[self.summary], stream_cursor=self.stream_cursor)
 
     async def get_artifact(
         self,
@@ -186,6 +187,7 @@ class FakeArtifactRepo:
             state_revision=self.state_revision,
             latest_delivery=self.latest_delivery,
             versions=[self.summary.version],
+            stream_cursor=self.stream_cursor,
         )
 
     def _save_common(
@@ -575,8 +577,19 @@ async def test_debounced_live_rate_limit_and_no_bucket_for_missing_artifact(
     server_config: ServerConfig, fake_clock: FakeClock
 ) -> None:
     limiter = SlidingWindowRateLimiter(max_events=2, window_ms=60_000, clock=fake_clock)
-    app, repo, *_ = _make_app(server_config, fake_clock, rate_limiter=limiter)
+    app, repo, changelog, *_ = _make_app(server_config, fake_clock, rate_limiter=limiter)
     repo.summary = repo.summary.model_copy(update={"push_mode": PushMode.DEBOUNCED_LIVE})
+    # Verify atomic repo stream_cursor is returned instead of post-read changelog.current_cursor().
+    repo.stream_cursor = 77
+    changelog.entries.append(
+        ChangeLogEntry(
+            change_seq=99,
+            artifact_id="art_demo",
+            change_type="artifact.updated",
+            payload={},
+            created_at_ms=1,
+        )
+    )
     csrf = sign_csrf_token(server_config.csrf_secret, "ts:alice@example.com", issued_at_sec=fake_clock.now_ms() // 1000)
     headers = {
         "Tailscale-User-Login": "alice@example.com",
@@ -586,6 +599,28 @@ async def test_debounced_live_rate_limit_and_no_bucket_for_missing_artifact(
         "X-Artifact-CSRF": csrf,
     }
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=server_config.public_base_url) as client:
+        # Unauthenticated mutation routes reject with 401 BEFORE FastAPI parses body.
+        for method, path in [
+            ("PUT", "/api/v1/browser/artifacts/art_demo/state"),
+            ("PATCH", "/api/v1/browser/artifacts/art_demo/state"),
+            ("POST", "/api/v1/browser/artifacts/art_demo/events"),
+        ]:
+            r_unauth = await client.request(
+                method,
+                path,
+                headers={"Content-Type": "application/json"},
+                content=b"{not-valid-json",
+            )
+            assert r_unauth.status_code == 401, f"Expected pre-body 401 for {method} {path}, got {r_unauth.status_code}"
+
+        # Atomic repo stream_cursor is preserved on /artifacts, /meta, /render, and /a/{id}.
+        auth_hdr = {"Tailscale-User-Login": "alice@example.com"}
+        assert (await client.get("/api/v1/browser/artifacts", headers=auth_hdr)).json()["stream_cursor"] == 77
+        assert (await client.get("/api/v1/browser/artifacts/art_demo/meta", headers=auth_hdr)).json()["stream_cursor"] == 77
+        assert (await client.get("/api/v1/browser/artifacts/art_demo/render", headers=auth_hdr)).json()["stream_cursor"] == 77
+        viewer_html = (await client.get("/a/art_demo", headers=auth_hdr)).text
+        assert '"streamCursor":77' in viewer_html
+
         # Missing artifact must NOT allocate a rate-limit bucket.
         r_missing = await client.post(
             "/api/v1/browser/artifacts/art_does_not_exist/events",
@@ -603,16 +638,29 @@ async def test_debounced_live_rate_limit_and_no_bucket_for_missing_artifact(
         assert r_missing.status_code == 404
         assert "ts:alice@example.com:art_does_not_exist" not in limiter._buckets
 
-        # debounced_live PATCH /state enforces rate_limiter.
-        statuses = []
-        for idx in range(3):
+        # >30 debounced_live PATCH /state writes succeed and must NOT starve explicit submit() wake limiter.
+        for idx in range(35):
             r = await client.patch(
                 "/api/v1/browser/artifacts/art_demo/state",
                 headers=headers,
                 json={"expected_revision": idx, "artifact_version": 1, "mutation_id": f"m{idx}", "patch": {"n": idx}},
             )
-            statuses.append(r.status_code)
-        assert statuses == [200, 200, 429]
+            assert r.status_code == 200, f"Live PATCH #{idx} unexpectedly returned {r.status_code}"
+
+        r_sub = await client.post(
+            "/api/v1/browser/artifacts/art_demo/events",
+            headers=headers,
+            json={
+                "event_type": EventType.USER_SUBMIT.value,
+                "action": "submit",
+                "payload": {},
+                "state": {"n": 34},
+                "expected_revision": 35,
+                "artifact_version": 1,
+                "client_event_id": "client-event-after-live",
+            },
+        )
+        assert r_sub.status_code == 200
 
 
 async def test_login_open_redirect_strict_csp_and_rate_limit(fake_clock: FakeClock, tmp_path: Any) -> None:

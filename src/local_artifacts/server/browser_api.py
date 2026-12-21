@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 from local_artifacts.core.config import is_loopback_host, origin_of
 from local_artifacts.core.constants import (
@@ -44,6 +46,23 @@ _API_SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
 }
+_DEFAULT_STATE_WRITE_LIMIT_PER_MIN = 300
+
+
+def _make_browser_auth_route_class(config: Any, clock: Any) -> type[APIRoute]:
+    class BrowserAuthAPIRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Any]:
+            original = super().get_route_handler()
+
+            async def custom_handler(request: Request) -> Any:
+                # Reject unauthenticated browser mutation requests BEFORE FastAPI buffers/parses body.
+                subject = authenticate_browser_request(request, config, clock=clock)
+                request.state.browser_subject = subject
+                return await original(request)
+
+            return custom_handler
+
+    return BrowserAuthAPIRoute
 
 
 def _json_response(payload: Any, *, status_code: int = 200) -> JSONResponse:
@@ -123,13 +142,23 @@ def create_browser_api_router(
     *,
     wake_rate_limiter: SlidingWindowRateLimiter | Any,
     login_rate_limiter: SlidingWindowRateLimiter,
+    state_write_rate_limiter: SlidingWindowRateLimiter | Any = None,
 ) -> APIRouter:
     """Create browser session, read, and CSRF-protected mutation JSON routes."""
     router = APIRouter()
     config = deps.config
     public_origin = config.public_origin
+    mutation_router = APIRouter(route_class=_make_browser_auth_route_class(config, deps.clock))
+    live_state_limiter = state_write_rate_limiter or SlidingWindowRateLimiter(
+        max_events=_DEFAULT_STATE_WRITE_LIMIT_PER_MIN,
+        window_ms=60_000,
+        clock=deps.clock,
+    )
 
     def _resolve_browser_user(request: Request) -> str:
+        cached = getattr(request.state, "browser_subject", None)
+        if isinstance(cached, str) and cached:
+            return cached
         return authenticate_browser_request(request, config, clock=deps.clock)
 
     def _verify_csrf(request: Request, subject: str, *, require_json: bool = True) -> None:
@@ -217,13 +246,12 @@ def create_browser_api_router(
             limit=limit,
             cursor=cursor,
         )
-        stream_cursor = await deps.changelog.current_cursor()
         items = [_enrich_summary(item, deps.bridges) for item in listed.items]
         return _json_response(
             {
                 "items": items,
                 "next_cursor": listed.next_cursor,
-                "stream_cursor": stream_cursor,
+                "stream_cursor": listed.stream_cursor,
             }
         )
 
@@ -236,7 +264,6 @@ def create_browser_api_router(
             include_html=False,
             include_events=False,
         )
-        stream_cursor = await deps.changelog.current_cursor()
         return _json_response(
             {
                 "artifact": _enrich_summary(full.artifact, deps.bridges),
@@ -244,7 +271,7 @@ def create_browser_api_router(
                 "draft_state": full.draft_state,
                 "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
                 "versions": full.versions,
-                "stream_cursor": stream_cursor,
+                "stream_cursor": full.stream_cursor,
             }
         )
 
@@ -308,7 +335,6 @@ def create_browser_api_router(
             state_schema_version=full.state_schema_version,
             theme=theme if theme in {"light", "dark"} else "dark",
         )
-        stream_cursor = await deps.changelog.current_cursor()
         return _json_response(
             {
                 "artifact": _enrich_summary(full.artifact, deps.bridges),
@@ -321,14 +347,14 @@ def create_browser_api_router(
                 "last_submitted_state": full.last_submitted_state,
                 "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
                 "versions": full.versions,
-                "stream_cursor": stream_cursor,
+                "stream_cursor": full.stream_cursor,
             }
         )
 
     # ------------------------------------------------------------------
-    # Browser JSON API (CSRF-protected mutations)
+    # Browser JSON API (pre-body authenticated, CSRF-protected mutations)
     # ------------------------------------------------------------------
-    @router.post("/api/v1/browser/csrf/refresh")
+    @mutation_router.post("/api/v1/browser/csrf/refresh")
     async def refresh_csrf(request: Request) -> JSONResponse:
         subject = _resolve_browser_user(request)
         _check_origin_headers(request, public_origin)
@@ -340,7 +366,7 @@ def create_browser_api_router(
         token = issue_csrf_token(config, subject, clock=deps.clock)
         return _json_response({"ok": True, "csrf_token": token})
 
-    @router.put("/api/v1/browser/artifacts/{artifact_id}/state")
+    @mutation_router.put("/api/v1/browser/artifacts/{artifact_id}/state")
     async def put_artifact_state(
         request: Request,
         artifact_id: str,
@@ -350,7 +376,7 @@ def create_browser_api_router(
         _verify_csrf(request, subject, require_json=True)
         existing = await _require_artifact(artifact_id)
         if existing.artifact.push_mode == PushMode.DEBOUNCED_LIVE:
-            _check_wake_rate_limit(subject, artifact_id)
+            live_state_limiter.check(f"{subject}:{artifact_id}")
         result = await deps.repo.replace_draft_state(
             artifact_id,
             state=payload.state,
@@ -361,7 +387,7 @@ def create_browser_api_router(
         )
         return _json_response(result)
 
-    @router.patch("/api/v1/browser/artifacts/{artifact_id}/state")
+    @mutation_router.patch("/api/v1/browser/artifacts/{artifact_id}/state")
     async def patch_artifact_state(
         request: Request,
         artifact_id: str,
@@ -371,7 +397,7 @@ def create_browser_api_router(
         _verify_csrf(request, subject, require_json=True)
         existing = await _require_artifact(artifact_id)
         if existing.artifact.push_mode == PushMode.DEBOUNCED_LIVE:
-            _check_wake_rate_limit(subject, artifact_id)
+            live_state_limiter.check(f"{subject}:{artifact_id}")
         result = await deps.repo.patch_draft_state(
             artifact_id,
             patch=payload.patch,
@@ -382,7 +408,7 @@ def create_browser_api_router(
         )
         return _json_response(result)
 
-    @router.delete("/api/v1/browser/artifacts/{artifact_id}/state")
+    @mutation_router.delete("/api/v1/browser/artifacts/{artifact_id}/state")
     async def delete_artifact_state(request: Request, artifact_id: str) -> JSONResponse:
         subject = _resolve_browser_user(request)
         _verify_csrf(request, subject, require_json=False)
@@ -402,7 +428,7 @@ def create_browser_api_router(
         result = await deps.repo.reset_draft_state(artifact_id, hard=hard, actor=subject)
         return _json_response(result)
 
-    @router.post("/api/v1/browser/artifacts/{artifact_id}/events")
+    @mutation_router.post("/api/v1/browser/artifacts/{artifact_id}/events")
     async def create_browser_event(
         request: Request,
         artifact_id: str,
@@ -416,7 +442,7 @@ def create_browser_api_router(
         resp = await deps.repo.submit_browser_event(artifact_id, payload, actor=subject)
         return _json_response(resp.model_dump(mode="json"))
 
-    @router.post("/api/v1/browser/artifacts/{artifact_id}/retry-delivery")
+    @mutation_router.post("/api/v1/browser/artifacts/{artifact_id}/retry-delivery")
     async def retry_browser_delivery(
         request: Request,
         artifact_id: str,
@@ -430,7 +456,7 @@ def create_browser_api_router(
         delivery = await deps.repo.retry_delivery(artifact_id, payload, actor=subject)
         return _json_response(_dump_delivery_for_browser(delivery))
 
-    @router.post("/api/v1/browser/artifacts/{artifact_id}/archive")
+    @mutation_router.post("/api/v1/browser/artifacts/{artifact_id}/archive")
     async def archive_browser_artifact(
         request: Request,
         artifact_id: str,
@@ -446,11 +472,12 @@ def create_browser_api_router(
         )
         return _json_response(_enrich_summary(summary, deps.bridges))
 
-    @router.delete("/api/v1/browser/artifacts/{artifact_id}")
+    @mutation_router.delete("/api/v1/browser/artifacts/{artifact_id}")
     async def delete_browser_artifact(request: Request, artifact_id: str) -> JSONResponse:
         subject = _resolve_browser_user(request)
         _verify_csrf(request, subject, require_json=False)
         await deps.repo.delete_artifact(artifact_id, actor=subject)
         return _json_response({"ok": True, "artifact_id": artifact_id})
 
+    router.include_router(mutation_router)
     return router

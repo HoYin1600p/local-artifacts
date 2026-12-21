@@ -33,7 +33,7 @@ from local_artifacts.server.scheduler import DeliveryScheduler
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024  # 3 MiB
+DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MiB (accommodates 2 MiB JSON-escaped HTML)
 AUTH_SESSION_MAX_BODY_BYTES = 4 * 1024  # 4 KiB
 _AUTH_SESSION_PATH = "/api/v1/browser/auth/session"
 

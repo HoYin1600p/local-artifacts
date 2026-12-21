@@ -167,11 +167,31 @@ def escape_prompt_xml(text: str) -> str:
     return cleaned
 
 
+def _sanitize_prompt_value(value: Any) -> Any:
+    """Recursively NFKC-normalize and strip control chars on string keys/values before JSON encoding."""
+    if isinstance(value, str):
+        return strip_control_chars(value)
+    if isinstance(value, dict):
+        return {
+            (_sanitize_prompt_value(k) if isinstance(k, str) else k): _sanitize_prompt_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_prompt_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_prompt_value(v) for v in value]
+    return value
+
+
 def escape_prompt_json(value: Any) -> str:
     """Serialize JSON safely for embedding inside an ``<artifact_event>`` block."""
-    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    cleaned = strip_control_chars(raw)
-    return cleaned.replace("<", "\\u003c").replace(">", "\\u003e")
+    raw = json.dumps(_sanitize_prompt_value(value), ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def rfc7396_merge_patch(target: Any, patch: Any) -> Any:

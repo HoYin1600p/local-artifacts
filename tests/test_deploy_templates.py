@@ -429,12 +429,16 @@ def test_install_server_sh_safety_and_syntax() -> None:
     assert 'chown "root:${SERVICE_GROUP}" "${ENV_FILE}"' in text
     assert "SERVICE_GROUP=\"$(id -gn \"${SERVICE_USER}\")\"" in text
     assert "umask 022" in text
-    assert 'chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${VENV_DIR}"' in text
+    assert 'chown -R "root:${SERVICE_GROUP}" "${VENV_DIR}"' in text
+    assert 'chmod -R g+rX,o-w "${VENV_DIR}"' in text
+    assert 'chown -R "${SERVICE_USER}' not in text
+    assert "LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS=" in text
+    assert "per-client scoped agent token" in text
     assert "systemctl restart \"${UNIT_NAME}\"" in text
     assert "@PROTECT_HOME_DIRECTIVES@" in text
     assert "@SERVICE_GROUP@" in text
     assert "ProtectHome=tmpfs" in text
-    assert "BindReadOnlyPaths=" in text
+    assert "BindReadOnlyPaths={esc_spec(venv_norm)}" in text
     assert "import venv, ensurepip" in text
     assert "check_existing_env_drift" in text
     assert "|| echo '{}'" not in text
@@ -528,6 +532,15 @@ def test_install_server_sh_tailscale_tcp_and_fail_closed_checks(tmp_path: Path) 
     )
     assert ok_res.returncode == 0, ok_res.stderr
     assert "alice@example.com" in ok_res.stdout
+
+
+def test_env_example_documents_fail_closed_and_optional_keys() -> None:
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "empty = any tailnet user" not in env_example
+    assert "fails closed when empty" in env_example
+    assert "explicit '*'" in env_example
+    assert "LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS=" in env_example
+    assert "LOCAL_ARTIFACTS_FORWARDED_ALLOW_IPS=" in env_example
 
 
 def test_portability_lint_no_personal_leaks() -> None:

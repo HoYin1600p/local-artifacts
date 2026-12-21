@@ -146,6 +146,26 @@ class DatabaseConnectionMixin:
             raise RuntimeError("ArtifactDatabase is not open")
         return self._reader
 
+    async def _read_fetchone(
+        self,
+        sql: str,
+        params: tuple[Any, ...] | list[Any] = (),
+    ) -> aiosqlite.Row | None:
+        async with self._read_lock:
+            conn = self._require_reader()
+            cur = await conn.execute(sql, params)
+            return await cur.fetchone()
+
+    async def _read_fetchall(
+        self,
+        sql: str,
+        params: tuple[Any, ...] | list[Any] = (),
+    ) -> list[aiosqlite.Row]:
+        async with self._read_lock:
+            conn = self._require_reader()
+            cur = await conn.execute(sql, params)
+            return list(await cur.fetchall())
+
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
         conn = self._require_writer()

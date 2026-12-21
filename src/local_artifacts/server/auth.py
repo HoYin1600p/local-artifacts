@@ -72,6 +72,8 @@ async def resolve_agent_identity(
         return "agent", None
     for cid, client_tok in config.client_agent_tokens.items():
         if client_tok and constant_time_equals(token, client_tok):
+            if await db.is_bridge_client_revoked(cid):
+                raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Client credential has been revoked.")
             return f"agent:{cid}", cid
     db_cid = await db.authenticate_client_agent_token(token)
     if db_cid:
@@ -129,9 +131,9 @@ async def is_any_valid_bearer(
         return True
     if config.admin_token and constant_time_equals(token, config.admin_token):
         return True
-    for client_tok in config.client_agent_tokens.values():
+    for cid, client_tok in config.client_agent_tokens.items():
         if client_tok and constant_time_equals(token, client_tok):
-            return True
+            return not await db.is_bridge_client_revoked(cid)
     if await db.authenticate_bridge_token(token):
         return True
     return bool(await db.authenticate_client_agent_token(token))

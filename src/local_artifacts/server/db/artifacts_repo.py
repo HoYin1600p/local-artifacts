@@ -167,12 +167,10 @@ class ArtifactsRepoMixin:
 
     async def get_artifact_owner(self, artifact_id: str) -> str:
         """Return origin_client_id for an artifact, raising ARTIFACT_NOT_FOUND if missing."""
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             "SELECT origin_client_id FROM artifacts WHERE artifact_id = ?",
             (artifact_id,),
         )
-        row = await cur.fetchone()
         if row is None:
             raise LocalArtifactsError(
                 ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
@@ -181,8 +179,7 @@ class ArtifactsRepoMixin:
 
     async def get_event_owner(self, event_id: str) -> tuple[str, str]:
         """Return (artifact_id, origin_client_id) for an event, raising EVENT_NOT_FOUND if missing."""
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             """
             SELECT e.artifact_id, a.origin_client_id
             FROM events e
@@ -191,7 +188,6 @@ class ArtifactsRepoMixin:
             """,
             (event_id,),
         )
-        row = await cur.fetchone()
         if row is None:
             raise LocalArtifactsError(
                 ErrorCode.EVENT_NOT_FOUND, f"Event {event_id!r} not found."
@@ -571,7 +567,7 @@ class ArtifactsRepoMixin:
                 conn, "update", idempotency_key, req_hash, summary.model_dump(mode="json"), now_ms
             )
 
-        self._emit_entries(changes)
+        self._emit_entries(changes, wake_scheduler=bool(req.ack_event_id))
         return summary, False
 
     async def _mark_event_acked_in_tx(
@@ -738,7 +734,7 @@ class ArtifactsRepoMixin:
                 conn, "reply", idempotency_key, req_hash, summary.model_dump(mode="json"), now_ms
             )
 
-        self._emit_entries(changes)
+        self._emit_entries(changes, wake_scheduler=bool(req.ack_event_id))
         return summary, False
 
     async def get_artifact(
@@ -899,9 +895,7 @@ class ArtifactsRepoMixin:
         return ArtifactListResponse(items=items, next_cursor=next_cursor, stream_cursor=stream_cursor)
 
     async def get_event(self, event_id: str) -> EventRecord:
-        conn = self._require_reader()
-        cur = await conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,))
-        row = await cur.fetchone()
+        row = await self._read_fetchone("SELECT * FROM events WHERE event_id = ?", (event_id,))
         if row is None:
             raise LocalArtifactsError(ErrorCode.EVENT_NOT_FOUND, f"Event {event_id!r} not found.")
         return self._row_to_event(row)
@@ -1024,7 +1018,7 @@ class ArtifactsRepoMixin:
                 conn, "ack", idempotency_key, req_hash, summary.model_dump(mode="json"), now_ms
             )
 
-        self._emit_entries(changes)
+        self._emit_entries(changes, wake_scheduler=True)
         return summary, False
 
     async def archive_artifact(
@@ -1064,12 +1058,12 @@ class ArtifactsRepoMixin:
                 (new_lifecycle, archived_at, now_ms, artifact_id),
             )
 
-            # When archiving, supersede pending queued/retry_scheduled deliveries (never in_flight/uncertain).
-            if archived and art["binding_id"]:
+            # When archiving, supersede ALL pending queued/retry_scheduled deliveries (never in_flight/uncertain).
+            if archived:
                 superseded_changes = await self._supersede_pending_live_deliveries(
                     conn,
                     artifact_id,
-                    art["binding_id"],
+                    art["binding_id"] or "",
                     now_ms,
                     event_type_filter=None,
                 )
@@ -1119,7 +1113,7 @@ class ArtifactsRepoMixin:
                 conn, "archive", idempotency_key, req_hash, summary.model_dump(mode="json"), now_ms
             )
 
-        self._emit_entries(changes)
+        self._emit_entries(changes, wake_scheduler=not archived)
         return summary, False
 
     async def delete_artifact(
@@ -1140,24 +1134,31 @@ class ArtifactsRepoMixin:
         artifact_id: str,
         *,
         actor: str = "",
+        scoped_client_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> bool:
         req_hash = request_hash({"artifact_id": artifact_id})
+        op = f"delete:{scoped_client_id}" if scoped_client_id is not None else "delete"
         changes: list[ChangeLogEntry] = []
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
-            cached = await self._check_idempotency(conn, "delete", idempotency_key, req_hash, now_ms)
+            cached = await self._check_idempotency(conn, op, idempotency_key, req_hash, now_ms)
             if cached is not None:
                 return True
 
             cur = await conn.execute(
-                "SELECT binding_id FROM artifacts WHERE artifact_id = ?",
+                "SELECT binding_id, origin_client_id FROM artifacts WHERE artifact_id = ?",
                 (artifact_id,),
             )
             row = await cur.fetchone()
             if row is None:
                 raise LocalArtifactsError(
                     ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
+                )
+            if scoped_client_id is not None and str(row["origin_client_id"] or "") != scoped_client_id:
+                raise LocalArtifactsError(
+                    ErrorCode.FORBIDDEN_USER,
+                    "Client-scoped agent token is not permitted to access another client's artifact.",
                 )
             binding_id = row["binding_id"]
             await conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
@@ -1187,7 +1188,7 @@ class ArtifactsRepoMixin:
             )
             await self._store_idempotency(
                 conn,
-                "delete",
+                op,
                 idempotency_key,
                 req_hash,
                 {"ok": True, "artifact_id": artifact_id, "deleted": True},

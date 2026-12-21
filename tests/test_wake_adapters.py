@@ -257,6 +257,7 @@ def test_sanitized_env_and_cwd_policy(tmp_path: Path) -> None:
         "LOCAL_ARTIFACTS_TOKEN",
         "LOCAL_ARTIFACTS_BROWSER_TOKEN",
         "LOCAL_ARTIFACTS_BRIDGE_TOKENS",
+        "LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS",
     ):
         assert expected_secret in RESTRICTED_ENV_KEYS
         assert expected_secret not in clean

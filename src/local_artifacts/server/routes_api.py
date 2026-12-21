@@ -308,11 +308,10 @@ def create_api_router(
         identity: AgentIdentity,
     ) -> dict[str, Any]:
         actor, scoped_cid = identity
-        if scoped_cid is not None:
-            _assert_client_scope(scoped_cid, await db.get_artifact_owner(artifact_id))
         replayed = await db.delete_artifact_with_replay(
             artifact_id,
             actor=actor,
+            scoped_client_id=scoped_cid,
             idempotency_key=_idempotency_key(request),
         )
         if replayed:

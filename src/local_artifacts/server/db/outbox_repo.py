@@ -60,8 +60,9 @@ class OutboxRepoMixin:
             return 0
 
     async def current_cursor(self) -> int:
-        conn = self._require_reader()
-        return await self._current_cursor_in_tx(conn)
+        async with self._read_lock:
+            conn = self._require_reader()
+            return await self._current_cursor_in_tx(conn)
 
     async def read_changes_after(
         self,
@@ -70,37 +71,39 @@ class OutboxRepoMixin:
         artifact_id: str | None = None,
         limit: int = 200,
     ) -> tuple[list[ChangeLogEntry], bool]:
-        conn = self._require_reader()
-        cur_min = await conn.execute("SELECT MIN(change_seq) AS m FROM change_log")
-        min_row = await cur_min.fetchone()
-        min_seq = min_row["m"] if min_row is not None else None
-        cursor_expired = False
-        if min_seq is not None and after_seq > 0 and after_seq < int(min_seq) - 1:
-            cursor_expired = True
+        async with self._read_lock:
+            conn = self._require_reader()
+            cur_min = await conn.execute("SELECT MIN(change_seq) AS m FROM change_log")
+            min_row = await cur_min.fetchone()
+            min_seq = min_row["m"] if min_row is not None else None
+            cursor_expired = False
+            if min_seq is not None and after_seq > 0 and after_seq < int(min_seq) - 1:
+                cursor_expired = True
 
-        bounded = max(1, min(limit, 1000))
-        if artifact_id is not None:
-            cur = await conn.execute(
-                """
-                SELECT change_seq, artifact_id, change_type, payload_json, created_at_ms
-                FROM change_log
-                WHERE change_seq > ? AND artifact_id = ?
-                ORDER BY change_seq ASC
-                LIMIT ?
-                """,
-                (after_seq, artifact_id, bounded),
-            )
-        else:
-            cur = await conn.execute(
-                """
-                SELECT change_seq, artifact_id, change_type, payload_json, created_at_ms
-                FROM change_log
-                WHERE change_seq > ?
-                ORDER BY change_seq ASC
-                LIMIT ?
-                """,
-                (after_seq, bounded),
-            )
+            bounded = max(1, min(limit, 1000))
+            if artifact_id is not None:
+                cur = await conn.execute(
+                    """
+                    SELECT change_seq, artifact_id, change_type, payload_json, created_at_ms
+                    FROM change_log
+                    WHERE change_seq > ? AND artifact_id = ?
+                    ORDER BY change_seq ASC
+                    LIMIT ?
+                    """,
+                    (after_seq, artifact_id, bounded),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT change_seq, artifact_id, change_type, payload_json, created_at_ms
+                    FROM change_log
+                    WHERE change_seq > ?
+                    ORDER BY change_seq ASC
+                    LIMIT ?
+                    """,
+                    (after_seq, bounded),
+                )
+            rows = await cur.fetchall()
         entries = [
             ChangeLogEntry(
                 change_seq=int(r["change_seq"]),
@@ -109,7 +112,7 @@ class OutboxRepoMixin:
                 payload=json.loads(r["payload_json"]),
                 created_at_ms=int(r["created_at_ms"]),
             )
-            for r in await cur.fetchall()
+            for r in rows
         ]
         return entries, cursor_expired
 
@@ -118,34 +121,89 @@ class OutboxRepoMixin:
     # ------------------------------------------------------------------
 
     async def count_in_flight_by_client(self, client_id: str) -> int:
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             "SELECT COUNT(*) AS c FROM deliveries WHERE target_client_id = ? AND status = 'in_flight'",
             (client_id,),
         )
-        row = await cur.fetchone()
         return int(row["c"]) if row else 0
 
-    async def next_scheduler_wakeup_ms(self) -> int | None:
-        """Return earliest pending delivery attempt or in-flight lease expiry timestamp (ms), or None."""
-        conn = self._require_reader()
-        cur = await conn.execute(
-            """
-            SELECT MIN(ts) AS next_ts FROM (
-                SELECT MIN(d.next_attempt_at_ms) AS ts
-                FROM deliveries d
-                JOIN artifacts a ON a.artifact_id = d.artifact_id
-                WHERE d.status IN ('queued', 'retry_scheduled')
-                  AND a.lifecycle_status = 'active'
-                UNION ALL
-                SELECT MIN(d.lease_expires_at_ms) AS ts
-                FROM deliveries d
-                WHERE d.status = 'in_flight'
-                  AND d.lease_expires_at_ms IS NOT NULL
+    async def next_scheduler_wakeup_ms(
+        self,
+        eligible_client_harnesses: dict[str, set[str]] | None = None,
+    ) -> int | None:
+        """Return earliest eligible pending delivery or in-flight lease expiry timestamp (ms), or None.
+
+        When ``eligible_client_harnesses`` is provided, only queued/retry_scheduled rows that
+        can actually be claimed by a connected ready client with available credits and a matching
+        harness (and are FIFO head on an active artifact) contribute to the wakeup time, while
+        in-flight lease expirations are always included so stale leases are reclaimed promptly.
+        """
+        fifo_not_exists = """
+            NOT EXISTS (
+                SELECT 1 FROM deliveries d2
+                JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
+                WHERE d2.binding_id = d.binding_id
+                  AND a2.lifecycle_status = 'active'
+                  AND (
+                      d2.status = 'in_flight'
+                      OR (
+                          d2.status IN ('queued', 'retry_scheduled')
+                          AND d2.seq < d.seq
+                      )
+                  )
             )
+        """
+        in_flight_sql = """
+            SELECT MIN(d.lease_expires_at_ms) AS ts
+            FROM deliveries d
+            WHERE d.status = 'in_flight'
+              AND d.lease_expires_at_ms IS NOT NULL
+        """
+        if eligible_client_harnesses is None:
+            sql = f"""
+                SELECT MIN(ts) AS next_ts FROM (
+                    SELECT MIN(d.next_attempt_at_ms) AS ts
+                    FROM deliveries d
+                    JOIN artifacts a ON a.artifact_id = d.artifact_id
+                    WHERE d.status IN ('queued', 'retry_scheduled')
+                      AND a.lifecycle_status = 'active'
+                      AND {fifo_not_exists}
+                    UNION ALL
+                    {in_flight_sql}
+                )
             """
-        )
-        row = await cur.fetchone()
+            row = await self._read_fetchone(sql)
+        else:
+            pair_clauses: list[str] = []
+            params: list[Any] = []
+            for cid, harnesses in eligible_client_harnesses.items():
+                if not harnesses:
+                    continue
+                h_list = sorted(harnesses)
+                placeholders = ",".join("?" for _ in h_list)
+                pair_clauses.append(f"(d.target_client_id = ? AND d.harness IN ({placeholders}))")
+                params.append(cid)
+                params.extend(h_list)
+            if not pair_clauses:
+                row = await self._read_fetchone(
+                    f"SELECT MIN(ts) AS next_ts FROM ({in_flight_sql})"
+                )
+            else:
+                client_filter = " OR ".join(pair_clauses)
+                sql = f"""
+                    SELECT MIN(ts) AS next_ts FROM (
+                        SELECT MIN(d.next_attempt_at_ms) AS ts
+                        FROM deliveries d
+                        JOIN artifacts a ON a.artifact_id = d.artifact_id
+                        WHERE d.status IN ('queued', 'retry_scheduled')
+                          AND a.lifecycle_status = 'active'
+                          AND ({client_filter})
+                          AND {fifo_not_exists}
+                        UNION ALL
+                        {in_flight_sql}
+                    )
+                """
+                row = await self._read_fetchone(sql, params)
         if row is None or row["next_ts"] is None:
             return None
         return int(row["next_ts"])
@@ -209,7 +267,9 @@ class OutboxRepoMixin:
                   AND d.target_client_id IN ({placeholders})
                   AND NOT EXISTS (
                       SELECT 1 FROM deliveries d2
+                      JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
                       WHERE d2.binding_id = d.binding_id
+                        AND a2.lifecycle_status = 'active'
                         AND (
                             d2.status = 'in_flight'
                             OR (
@@ -969,9 +1029,7 @@ class OutboxRepoMixin:
         return reclaimed
 
     async def get_delivery(self, delivery_id: str) -> DeliveryRecord:
-        conn = self._require_reader()
-        cur = await conn.execute("SELECT * FROM deliveries WHERE delivery_id = ?", (delivery_id,))
-        row = await cur.fetchone()
+        row = await self._read_fetchone("SELECT * FROM deliveries WHERE delivery_id = ?", (delivery_id,))
         if row is None:
             raise LocalArtifactsError(
                 ErrorCode.DELIVERY_NOT_FOUND, f"Delivery {delivery_id!r} not found."
@@ -980,8 +1038,7 @@ class OutboxRepoMixin:
 
     async def get_bridge_event_status(self, event_id: str, client_id: str) -> dict[str, Any]:
         """Return reconciliation status for an event strictly scoped to client_id's deliveries."""
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             """
             SELECT e.event_id, e.artifact_id, e.acked_by_agent_at_ms, d.delivery_id, d.status
             FROM deliveries d
@@ -991,7 +1048,6 @@ class OutboxRepoMixin:
             """,
             (event_id, client_id),
         )
-        row = await cur.fetchone()
         if row is None:
             raise LocalArtifactsError(
                 ErrorCode.EVENT_NOT_FOUND, f"Event {event_id!r} not found for bridge client."
@@ -1006,8 +1062,7 @@ class OutboxRepoMixin:
 
     async def get_bridge_delivery_status(self, delivery_id: str, client_id: str) -> dict[str, Any]:
         """Return reconciliation status for a delivery strictly scoped to client_id."""
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             """
             SELECT e.event_id, e.artifact_id, e.acked_by_agent_at_ms, d.delivery_id, d.status
             FROM deliveries d
@@ -1017,7 +1072,6 @@ class OutboxRepoMixin:
             """,
             (delivery_id, client_id),
         )
-        row = await cur.fetchone()
         if row is None:
             raise LocalArtifactsError(
                 ErrorCode.DELIVERY_NOT_FOUND, f"Delivery {delivery_id!r} not found for bridge client."
@@ -1102,16 +1156,22 @@ class OutboxRepoMixin:
             )
             return cur.rowcount == 1
 
+    async def is_bridge_client_revoked(self, client_id: str) -> bool:
+        """Return True only if a bridge_clients row exists for client_id and is revoked."""
+        row = await self._read_fetchone(
+            "SELECT revoked_at_ms FROM bridge_clients WHERE client_id = ?",
+            (client_id,),
+        )
+        return row is not None and row["revoked_at_ms"] is not None
+
     async def authenticate_bridge_token(self, token: str) -> str | None:
         if not token:
             return None
         tok_hash = sha256_hex(token)
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             "SELECT client_id, revoked_at_ms FROM bridge_clients WHERE token_hash = ?",
             (tok_hash,),
         )
-        row = await cur.fetchone()
         if row is None or row["revoked_at_ms"] is not None:
             return None
         return str(row["client_id"])
@@ -1120,12 +1180,10 @@ class OutboxRepoMixin:
         if not token:
             return None
         tok_hash = sha256_hex(token)
-        conn = self._require_reader()
-        cur = await conn.execute(
+        row = await self._read_fetchone(
             "SELECT client_id, revoked_at_ms FROM bridge_clients WHERE agent_token_hash = ?",
             (tok_hash,),
         )
-        row = await cur.fetchone()
         if row is None or row["revoked_at_ms"] is not None:
             return None
         return str(row["client_id"])

@@ -145,6 +145,14 @@ class LiveBridgeRegistry:
                     await old.websocket.close(code=4001, reason="superseded_by_new_connection")
             except _WS_SEND_EXCEPTIONS:
                 pass
+            except BaseException:
+                # If cancelled while closing old socket, avoid leaving an unready orphan
+                # and emit offline presence if the superseded socket had been ready.
+                if self._connections.get(client_id) is conn:
+                    del self._connections[client_id]
+                if old.ready:
+                    self._emit_presence(client_id, False, old.generation)
+                raise
         return conn
 
     def mark_ready(self, client_id: str, generation: int) -> bool:
@@ -345,6 +353,19 @@ def create_bridge_router(
                 ),
                 close_code=4409,
                 reason="client_id_conflict",
+                req_id=hello.req_id,
+            )
+            return
+
+        # Re-check token revocation right before registering in case credentials changed during hello.
+        recheck_client_id = await authenticate_bridge_websocket(websocket, db)
+        if recheck_client_id != authenticated_client_id:
+            await _send_error_and_close(
+                websocket,
+                code=ErrorCode.UNAUTHORIZED,
+                message="Bridge credential was revoked or rotated during handshake.",
+                close_code=4401,
+                reason="unauthorized",
                 req_id=hello.req_id,
             )
             return

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from local_artifacts.core.clock import FakeClock
@@ -162,3 +164,11 @@ def test_strip_control_chars_blocks_invisible_and_tag_block() -> None:
     json_safe = escape_prompt_json({"x": "</artifact_event>"})
     assert "</artifact_event>" not in json_safe
     assert "\\u003c/artifact_event\\u003e" in json_safe
+
+
+def test_escape_prompt_json_nfkc_round_trips_valid_json() -> None:
+    raw = {"key\uff02": "val\uff02\uff3c</artifact_event>"}
+    encoded = escape_prompt_json(raw)
+    assert "</artifact_event>" not in encoded
+    parsed = json.loads(encoded)
+    assert parsed == {'key"': 'val"\\</artifact_event>'}

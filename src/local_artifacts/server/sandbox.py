@@ -66,7 +66,9 @@ _VOID_ELEMENTS = frozenset(
     }
 )
 _HEAD_ALLOWED_TAGS = frozenset({"title", "style", "link", "meta", "noscript"})
-_RAW_TEXT_TAGS = frozenset({"script", "style", "textarea", "title", "noscript"})
+_RAW_TEXT_TAGS = frozenset(
+    {"script", "style", "textarea", "title", "noscript", "xmp", "iframe", "noembed", "noframes"}
+)
 _FOREIGN_ROOT_TAGS = frozenset({"svg", "math"})
 _HTML_INTEGRATION_TAGS = frozenset({"foreignobject", "annotation-xml"})
 _VENDOR_URL_ATTRS = frozenset({"src", "href"})
@@ -276,7 +278,17 @@ class _StructuralArtifactParser(HTMLParser):
       x-dns-prefetch-control meta, theme CSS, bootstrap payload, SDK, and vendor libs.
     """
 
-    CDATA_CONTENT_ELEMENTS = ("script", "style", "title", "textarea", "noscript")
+    CDATA_CONTENT_ELEMENTS = (
+        "script",
+        "style",
+        "title",
+        "textarea",
+        "noscript",
+        "xmp",
+        "iframe",
+        "noembed",
+        "noframes",
+    )
 
     def __init__(self, *, public_origin: str, manifest: VendorManifest) -> None:
         super().__init__(convert_charrefs=False)
@@ -371,8 +383,8 @@ class _StructuralArtifactParser(HTMLParser):
                 self._seen_body = True
                 self.body_attrs = _strip_id_attr(attrs)
             return
-        if low == "base":
-            # Always strip <base> to prevent relative URL hijacking.
+        if low in {"base", "plaintext"}:
+            # Always strip <base> (relative URL hijacking) and <plaintext> (unbounded raw-text mode).
             return
         if low == "meta" and _should_strip_meta(attrs):
             return
@@ -414,7 +426,7 @@ class _StructuralArtifactParser(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         low = tag.lower()
-        if low in {"base", "html", "head", "body"}:
+        if low in {"base", "plaintext", "html", "head", "body"}:
             return
         if low == "meta" and _should_strip_meta(attrs):
             return
@@ -443,7 +455,7 @@ class _StructuralArtifactParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         low = tag.lower()
-        if low in {"html", "body", "base"}:
+        if low in {"html", "body", "base", "plaintext"}:
             return
         if low == "head":
             if self._head_depth > 0:

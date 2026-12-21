@@ -499,6 +499,8 @@
   async function executeSubmitEvent(reqId, msg) {
     var opLoadSeq = loadSeq;
     setHostState("SAVING");
+    var clientEventId = host.makeUuid();
+    recordMutationId(clientEventId);
     var body = {
       // Explicit bridge.submit() is always tagged user_submit, even in debounced_live mode.
       event_type: "user_submit",
@@ -507,7 +509,7 @@
       state: msg.state && typeof msg.state === "object" ? msg.state : {},
       expected_revision: Number(msg.expectedRevision ?? currentRevision),
       artifact_version: currentVersion,
-      client_event_id: host.makeUuid(),
+      client_event_id: clientEventId,
     };
     var resp;
     try {

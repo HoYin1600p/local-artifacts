@@ -217,13 +217,12 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
             include_html=False,
             include_events=False,
         )
-        stream_cursor = await deps.changelog.current_cursor()
         csrf_tok = issue_csrf_token(config, subject, clock=deps.clock)
         host_cfg = {
             "mode": "viewer",
             "artifactId": artifact_id,
             "csrfToken": csrf_tok,
-            "streamCursor": stream_cursor,
+            "streamCursor": full.stream_cursor,
         }
         tpl = _read_template("artifact.html")
         rendered = _render_template(
