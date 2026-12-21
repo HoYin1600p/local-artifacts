@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.in text eol=lf
+*.ps1 text eol=crlf
+Dockerfile text eol=lf
+docker-compose.yml text eol=lf
+src/local_artifacts/resources/vendor/*.js binary
+src/local_artifacts/resources/vendor/*.css binary
