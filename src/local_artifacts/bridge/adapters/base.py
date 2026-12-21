@@ -238,6 +238,61 @@ class BaseWakeAdapter:
     def version(self) -> str:
         return self._version_str
 
+    def _rejected(
+        self,
+        diagnostic_code: str,
+        message: str = "",
+        *,
+        retryable: bool = False,
+    ) -> WakeResult:
+        return WakeResult(
+            outcome=WakeOutcome.REJECTED,
+            retryable=retryable,
+            diagnostic_code=diagnostic_code,
+            harness_version=self._version_str,
+            message=message,
+        )
+
+    def _accepted(
+        self,
+        outcome: WakeOutcome = WakeOutcome.ACCEPTED,
+        diagnostic_code: str = "ok",
+        message: str = "",
+        resolved_session_id: str | None = None,
+    ) -> WakeResult:
+        return WakeResult(
+            outcome=outcome,
+            accepted=True,
+            resolved_session_id=resolved_session_id,
+            diagnostic_code=diagnostic_code,
+            harness_version=self._version_str,
+            message=message,
+        )
+
+    def _prepare_wake_inputs(
+        self,
+        frame: DeliveryDispatchFrame,
+        cli_label: str,
+    ) -> tuple[str, str, WakeResult | None]:
+        binary = self.probe_binary()
+        if not binary:
+            return (
+                "",
+                "",
+                self._rejected(
+                    "binary_not_found",
+                    f"{cli_label} CLI binary not found",
+                    retryable=True,
+                ),
+            )
+        shim_err = self._reject_batch_shim(binary)
+        if shim_err is not None:
+            return "", "", shim_err
+        session_id, sid_err = self._validate_arg(frame.target.session_id, field_name="session_id")
+        if sid_err is not None:
+            return "", "", sid_err
+        return binary, session_id, None
+
     def _validate_arg(
         self,
         value: str,
@@ -251,16 +306,7 @@ class BaseWakeAdapter:
                 None,
             )
         except ValueError as exc:
-            return (
-                "",
-                WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=False,
-                    diagnostic_code=f"invalid_{field_name}",
-                    harness_version=self._version_str,
-                    message=str(exc),
-                ),
-            )
+            return "", self._rejected(f"invalid_{field_name}", str(exc))
 
     def _validate_resolved_session_id(self, candidate: str | None) -> str | None:
         if not candidate:
@@ -276,15 +322,9 @@ class BaseWakeAdapter:
 
     def _reject_batch_shim(self, binary_path: str) -> WakeResult | None:
         if not self.allow_batch_shim_with_query_file and is_batch_shim(binary_path):
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=False,
-                diagnostic_code="batch_shim_unsafe",
-                harness_version=self._version_str,
-                message=(
-                    f"Refusing to pass untrusted inline prompt through batch shim "
-                    f"{Path(binary_path).name}"
-                ),
+            return self._rejected(
+                "batch_shim_unsafe",
+                f"Refusing to pass untrusted inline prompt through batch shim {Path(binary_path).name}",
             )
         return None
 
@@ -308,6 +348,38 @@ class BaseWakeAdapter:
                     raise
                 return await self._runner(retry_argv, cwd=cwd, timeout_sec=timeout_sec)
             raise
+
+    async def _exec_checked(
+        self,
+        argv: list[str],
+        *,
+        timeout_sec: float,
+        label: str,
+        cwd: str | None = None,
+    ) -> tuple[SubprocessResult | None, WakeResult | None]:
+        try:
+            result = await self._exec(argv, cwd=cwd, timeout_sec=timeout_sec)
+        except FileNotFoundError:
+            return (
+                None,
+                self._rejected(
+                    "binary_not_found",
+                    f"{label} CLI executable disappeared",
+                    retryable=True,
+                ),
+            )
+        if result.timed_out:
+            return (
+                None,
+                WakeResult(
+                    outcome=WakeOutcome.UNKNOWN,
+                    retryable=False,
+                    diagnostic_code="timeout",
+                    harness_version=self._version_str,
+                    message=f"{label} timed out after {timeout_sec}s",
+                ),
+            )
+        return result, None
 
     async def wake(
         self,

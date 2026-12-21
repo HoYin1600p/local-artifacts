@@ -945,5 +945,136 @@ async def test_5b_revoke_unknown_bridge_client_inserts_tombstone(db: ArtifactDat
     assert await db.authenticate_bridge_token("fresh-token") == "ghost-node"
 
 
+async def test_refactor_invariants_archived_dup_mismatch_changelog_and_scope(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    """Verify SQLite ordering invariants preserved by tx_helpers refactor."""
+    art = await _publish_interactive(db, push_mode="debounced_live", debounce_ms=2000)
+
+    # 1. Submit event, then archive; duplicate client_event_id MUST deduplicate BEFORE lifecycle check.
+    ev1 = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"step": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="dup-arch-0001",
+        ),
+    )
+    await db.archive_artifact(
+        art.artifact_id,
+        archived=True,
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    dup_resp = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"step": 1},
+            expected_revision=99,
+            artifact_version=99,
+            client_event_id="dup-arch-0001",
+        ),
+    )
+    assert dup_resp.deduplicated is True
+    assert dup_resp.event_id == ev1.event_id
+
+    # A brand new event on the archived artifact MUST fail with ARTIFACT_ARCHIVED.
+    with pytest.raises(LocalArtifactsError) as exc_arch:
+        await db.submit_browser_event(
+            art.artifact_id,
+            BrowserEventCreateRequest(
+                state={"step": 2},
+                expected_revision=1,
+                artifact_version=1,
+                client_event_id="new-arch-0002",
+            ),
+        )
+    assert exc_arch.value.code == ErrorCode.ARTIFACT_ARCHIVED
+
+    # 2. Simultaneous version + revision mismatch MUST report VERSION_CONFLICT first.
+    art2 = await _publish_interactive(db, push_mode="debounced_live", debounce_ms=1000)
+    with pytest.raises(LocalArtifactsError) as exc_ver:
+        await db.patch_draft_state(
+            art2.artifact_id,
+            patch={"a": 1},
+            expected_revision=999,
+            artifact_version=999,
+            mutation_id="mut-mismatch-1",
+        )
+    assert exc_ver.value.code == ErrorCode.VERSION_CONFLICT
+
+    # 3. Change-log ordering when replacing retry_scheduled live delivery:
+    #    superseded entry MUST appear BEFORE the new queued delivery & status_changed entries.
+    d1 = await db.patch_draft_state(
+        art2.artifact_id,
+        patch={"a": 1},
+        expected_revision=0,
+        artifact_version=1,
+        mutation_id="mut-live-1",
+    )
+    old_dlv_id = d1["delivery_id"]
+    fake_clock.advance_ms(1500)
+    c1 = await db.claim_next_deliveries({"workstation-1": 1})
+    assert len(c1) == 1
+    await db.nack_delivery(
+        c1[0].delivery_id,
+        "workstation-1",
+        c1[0].lease_id,
+        retryable=True,
+        error="temp",
+    )
+    cursor_before = await db.current_cursor()
+    d2 = await db.patch_draft_state(
+        art2.artifact_id,
+        patch={"a": 2},
+        expected_revision=1,
+        artifact_version=1,
+        mutation_id="mut-live-2",
+    )
+    new_dlv_id = d2["delivery_id"]
+    assert new_dlv_id != old_dlv_id
+    changes, _ = await db.read_changes_after(cursor_before, artifact_id=art2.artifact_id)
+    dlv_events = [
+        (c.payload.get("delivery_id"), c.payload.get("status"))
+        for c in changes
+        if c.change_type == "delivery.status"
+    ]
+    assert dlv_events == [
+        (old_dlv_id, DeliveryStatus.SUPERSEDED.value),
+        (new_dlv_id, DeliveryStatus.QUEUED.value),
+    ]
+    assert changes[-1].change_type == "artifact.status_changed"
+
+    # 4. Reset supersedes ONLY live_state_change deliveries, leaving submit deliveries queued;
+    #    archive supersedes BOTH.
+    art3 = await _publish_interactive(db, push_mode="debounced_live", debounce_ms=1000)
+    ev_submit = await db.submit_browser_event(
+        art3.artifact_id,
+        BrowserEventCreateRequest(
+            state={"sub": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="scope-sub-0001",
+        ),
+    )
+    d_live = await db.patch_draft_state(
+        art3.artifact_id,
+        patch={"draft": 1},
+        expected_revision=1,
+        artifact_version=1,
+        mutation_id="scope-live-1",
+    )
+    await db.reset_draft_state(art3.artifact_id)
+    assert (await db.get_delivery(d_live["delivery_id"])).status == DeliveryStatus.SUPERSEDED
+    assert (await db.get_delivery(ev_submit.delivery_id)).status == DeliveryStatus.QUEUED
+
+    await db.archive_artifact(
+        art3.artifact_id,
+        archived=True,
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    assert (await db.get_delivery(ev_submit.delivery_id)).status == DeliveryStatus.SUPERSEDED
+
+
 
 

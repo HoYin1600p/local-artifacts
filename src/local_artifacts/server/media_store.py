@@ -19,12 +19,10 @@ import hashlib
 import logging
 import os
 import stat
-import struct
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Self
-from urllib.parse import unquote
 
 from local_artifacts.core.clock import Clock
 from local_artifacts.core.constants import (
@@ -43,71 +41,27 @@ from local_artifacts.core.security import (
     sanitize_media_filename,
     validate_safe_identifier,
 )
+from local_artifacts.server.media_sniff import (
+    _extract_ext_from_filename,
+    _normalize_declared_ext,
+    _normalize_declared_mime,
+    sniff_media_header,
+    validate_ext_and_mime,
+)
+
+__all__ = [
+    "AsyncFileReader",
+    "MediaLifecycleCoordinator",
+    "MediaStore",
+    "_extract_ext_from_filename",
+    "_normalize_declared_ext",
+    "_normalize_declared_mime",
+    "sniff_media_header",
+]
 
 logger = logging.getLogger(__name__)
 
 _IS_POSIX = os.name != "nt"
-
-# Common MIME aliases normalized before cross-checking against the strict 10-format allowlist.
-_MIME_ALIASES: dict[str, str] = {
-    "image/jpg": "image/jpeg",
-    "audio/mp3": "audio/mpeg",
-    "audio/x-mp3": "audio/mpeg",
-    "audio/x-mpeg": "audio/mpeg",
-    "audio/x-wav": "audio/wav",
-    "audio/wave": "audio/wav",
-    "audio/vnd.wave": "audio/wav",
-    "video/x-quicktime": "video/quicktime",
-}
-
-_MP4_BRANDS: frozenset[bytes] = frozenset(
-    {
-        b"isom",
-        b"iso2",
-        b"iso3",
-        b"iso4",
-        b"iso5",
-        b"iso6",
-        b"iso7",
-        b"iso8",
-        b"iso9",
-        b"mp41",
-        b"mp42",
-        b"avc1",
-        b"M4V ",
-        b"M4A ",
-        b"M4B ",
-        b"M4P ",
-        b"f4v ",
-        b"f4p ",
-        b"f4a ",
-        b"f4b ",
-        b"dash",
-        b"av01",
-        b"hev1",
-        b"hvc1",
-        b"mp71",
-        b"MSNV",
-    }
-)
-
-_JPEG_SOF_MARKERS: frozenset[int] = frozenset(
-    {
-        0xC0,
-        0xC1,
-        0xC2,
-        0xC3,
-        0xC5,
-        0xC6,
-        0xC7,
-        0xC9,
-        0xCA,
-        0xCB,
-        0xCD,
-        0xCE,
-        0xCF,
-    }
-)
 
 
 def _is_windows_sharing_violation(exc: BaseException) -> bool:
@@ -149,298 +103,6 @@ def _validate_media_id_segment(media_id: str) -> str:
     if not MEDIA_ID_RE.fullmatch(cleaned):
         raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, f"Invalid media_id: {media_id!r}")
     return cleaned
-
-
-def _normalize_declared_ext(declared_ext: str) -> str:
-    return (declared_ext or "").strip().lstrip(".").lower()
-
-
-def _normalize_declared_mime(declared_mime: str) -> str:
-    base = (declared_mime or "").split(";", 1)[0].strip().lower()
-    return _MIME_ALIASES.get(base, base)
-
-
-def _extract_ext_from_filename(filename: str) -> str:
-    decoded = unquote(filename or "")
-    basename = decoded.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    if "." not in basename:
-        return ""
-    return basename.rsplit(".", 1)[1].strip().lower()
-
-
-def _parse_png_dimensions(prefix: bytes) -> tuple[int | None, int | None]:
-    if len(prefix) >= 24 and prefix[12:16] == b"IHDR":
-        width, height = struct.unpack(">II", prefix[16:24])
-        if width > 0 and height > 0:
-            return int(width), int(height)
-    return None, None
-
-
-def _parse_gif_dimensions(prefix: bytes) -> tuple[int | None, int | None]:
-    if len(prefix) >= 10:
-        width, height = struct.unpack("<HH", prefix[6:10])
-        if width > 0 and height > 0:
-            return int(width), int(height)
-    return None, None
-
-
-def _parse_webp_dimensions(prefix: bytes) -> tuple[int | None, int | None]:
-    if len(prefix) < 20:
-        return None, None
-    chunk_type = prefix[12:16]
-    if chunk_type == b"VP8X" and len(prefix) >= 30:
-        width = int.from_bytes(prefix[24:27], "little") + 1
-        height = int.from_bytes(prefix[27:30], "little") + 1
-        if width > 0 and height > 0:
-            return width, height
-    elif chunk_type == b"VP8L" and len(prefix) >= 25 and prefix[20] == 0x2F:
-        bits = struct.unpack("<I", prefix[21:25])[0]
-        width = (bits & 0x3FFF) + 1
-        height = ((bits >> 14) & 0x3FFF) + 1
-        if width > 0 and height > 0:
-            return width, height
-    elif chunk_type == b"VP8 " and len(prefix) >= 30 and prefix[23:26] == b"\x9d\x01\x2a":
-        width = struct.unpack("<H", prefix[26:28])[0] & 0x3FFF
-        height = struct.unpack("<H", prefix[28:30])[0] & 0x3FFF
-        if width > 0 and height > 0:
-            return width, height
-    return None, None
-
-
-def _parse_jpeg_dimensions(prefix: bytes) -> tuple[int | None, int | None]:
-    length = len(prefix)
-    idx = 2
-    while idx < length:
-        if prefix[idx] != 0xFF:
-            idx += 1
-            continue
-        while idx < length and prefix[idx] == 0xFF:
-            idx += 1
-        if idx >= length:
-            break
-        marker = prefix[idx]
-        idx += 1
-        # Standalone markers without length payload
-        if marker in {0x00, 0x01} or 0xD0 <= marker <= 0xD8:
-            continue
-        if marker in {0xD9, 0xDA}:
-            break
-        if idx + 2 > length:
-            break
-        seg_len = struct.unpack(">H", prefix[idx : idx + 2])[0]
-        if seg_len < 2 or idx + seg_len > length:
-            break
-        if marker in _JPEG_SOF_MARKERS and seg_len >= 7:
-            height, width = struct.unpack(">HH", prefix[idx + 3 : idx + 7])
-            if width > 0 and height > 0:
-                return int(width), int(height)
-            return None, None
-        idx += seg_len
-    return None, None
-
-
-def _read_ebml_vint(data: bytes, offset: int) -> tuple[int, int] | None:
-    """Decode an EBML variable-size integer, returning ``(value, next_offset)`` or ``None``."""
-    if offset >= len(data):
-        return None
-    first = data[offset]
-    if first == 0:
-        return None
-    length = 1
-    mask = 0x80
-    while length <= 8 and not (first & mask):
-        length += 1
-        mask >>= 1
-    if length > 8 or offset + length > len(data):
-        return None
-    value = first & (mask - 1)
-    for i in range(1, length):
-        value = (value << 8) | data[offset + i]
-    return value, offset + length
-
-
-def _sniff_webm(prefix: bytes) -> bool:
-    """Check EBML header signature and verify DocType is ``webm`` within the bounded prefix."""
-    if len(prefix) < 4 or prefix[0:4] != b"\x1a\x45\xdf\xa3":
-        return False
-    size_res = _read_ebml_vint(prefix, 4)
-    if size_res is None:
-        return False
-    ebml_size, header_start = size_res
-    header_end = min(len(prefix), header_start + ebml_size)
-    pos = header_start
-    while pos + 2 <= header_end:
-        id_start = pos
-        if prefix[pos : pos + 2] == b"\x42\x82":
-            len_res = _read_ebml_vint(prefix, pos + 2)
-            if len_res is None:
-                return False
-            str_len, str_start = len_res
-            str_end = str_start + str_len
-            if str_end > len(prefix):
-                return False
-            doc_type = prefix[str_start:str_end].rstrip(b"\x00").lower()
-            return doc_type == b"webm"
-        # Advance across sibling EBML header elements if possible
-        first = prefix[pos]
-        id_len = 1
-        id_mask = 0x80
-        while id_len <= 4 and not (first & id_mask):
-            id_len += 1
-            id_mask >>= 1
-        if id_len > 4 or pos + id_len > header_end:
-            break
-        elem_len_res = _read_ebml_vint(prefix, pos + id_len)
-        if elem_len_res is None:
-            break
-        elem_size, elem_data_start = elem_len_res
-        next_pos = elem_data_start + elem_size
-        if next_pos <= id_start or next_pos > header_end:
-            break
-        pos = next_pos
-    return False
-
-
-def _sniff_ftyp(prefix: bytes) -> str | None:
-    """Distinguish ISO BMFF MP4 from Apple QuickTime MOV using ``ftyp`` major/compatible brands."""
-    if len(prefix) < 12 or prefix[4:8] != b"ftyp":
-        return None
-    box_size = struct.unpack(">I", prefix[0:4])[0]
-    major = prefix[8:12]
-    compat_start = 16
-    if box_size == 1:
-        if len(prefix) < 20:
-            return None
-        ext_size = struct.unpack(">Q", prefix[8:16])[0]
-        major = prefix[16:20]
-        compat_start = 24
-        box_end = min(len(prefix), ext_size) if ext_size >= 24 else len(prefix)
-    elif box_size == 0:
-        box_end = len(prefix)
-    elif box_size >= 12:
-        box_end = min(len(prefix), box_size)
-    else:
-        return None
-
-    compat_brands: list[bytes] = []
-    pos = compat_start
-    while pos + 4 <= box_end:
-        compat_brands.append(prefix[pos : pos + 4])
-        pos += 4
-
-    if major == b"qt  ":
-        return "video/quicktime"
-    if major in _MP4_BRANDS:
-        return "video/mp4"
-    if any(b in _MP4_BRANDS for b in compat_brands):
-        return "video/mp4"
-    if b"qt  " in compat_brands:
-        return "video/quicktime"
-    return None
-
-
-def _sniff_mp3(prefix: bytes) -> bool:
-    """Match ID3v2 header or valid MPEG audio frame sync header."""
-    if prefix.startswith(b"ID3"):
-        if len(prefix) < 10:
-            return False
-        ver_major = prefix[3]
-        ver_minor = prefix[4]
-        flags = prefix[5]
-        size_bytes = prefix[6:10]
-        return (
-            ver_major in {2, 3, 4}
-            and ver_minor < 0xFF
-            and (flags & 0x0F) == 0
-            and all(b < 0x80 for b in size_bytes)
-        )
-    if len(prefix) >= 3 and prefix[0] == 0xFF and (prefix[1] & 0xE0) == 0xE0:
-        mpeg_ver = (prefix[1] >> 3) & 0x03
-        layer = (prefix[1] >> 1) & 0x03
-        bitrate_idx = (prefix[2] >> 4) & 0x0F
-        sample_rate_idx = (prefix[2] >> 2) & 0x03
-        return mpeg_ver != 0x01 and layer != 0x00 and bitrate_idx != 0x0F and sample_rate_idx != 0x03
-    return False
-
-
-def sniff_media_header(
-    prefix: bytes,
-    declared_ext: str,
-    declared_mime: str = "",
-) -> tuple[str, str, int | None, int | None]:
-    """Validate declared ext/MIME against magic bytes using pure stdlib parsing.
-
-    Returns ``(canonical_mime, canonical_ext, width, height)``. Raises
-    ``LocalArtifactsError(ErrorCode.UNSUPPORTED_MEDIA_TYPE, ...)`` on any
-    unsupported format, empty input, or extension/MIME/magic-byte mismatch.
-
-    Note: Container header validation cannot guarantee that a browser supports
-    every internal audio/video codec inside an MP4, MOV, WebM, or OGG stream.
-    """
-    if not prefix:
-        raise LocalArtifactsError(ErrorCode.UNSUPPORTED_MEDIA_TYPE, "Empty media upload is not allowed.")
-
-    ext = _normalize_declared_ext(declared_ext)
-    if ext not in EXT_TO_MEDIA_MIME:
-        raise LocalArtifactsError(
-            ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-            f"Unsupported media file extension: {declared_ext!r}.",
-        )
-    expected_mime = EXT_TO_MEDIA_MIME[ext]
-    canonical_ext = MEDIA_MIME_TO_EXT[expected_mime]
-
-    norm_mime = _normalize_declared_mime(declared_mime)
-    if norm_mime and norm_mime != "application/octet-stream":
-        if norm_mime not in MEDIA_MIME_TO_EXT:
-            raise LocalArtifactsError(
-                ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                f"Unsupported media Content-Type: {declared_mime!r}.",
-            )
-        if norm_mime != expected_mime:
-            raise LocalArtifactsError(
-                ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                f"Content-Type {norm_mime!r} does not match file extension '.{canonical_ext}'.",
-            )
-
-    sniffed_mime: str | None = None
-    width: int | None = None
-    height: int | None = None
-
-    if prefix.startswith(b"\x89PNG\r\n\x1a\n"):
-        sniffed_mime = "image/png"
-        width, height = _parse_png_dimensions(prefix)
-    elif prefix.startswith((b"GIF87a", b"GIF89a")):
-        sniffed_mime = "image/gif"
-        width, height = _parse_gif_dimensions(prefix)
-    elif len(prefix) >= 12 and prefix[0:4] == b"RIFF" and prefix[8:12] == b"WEBP":
-        sniffed_mime = "image/webp"
-        width, height = _parse_webp_dimensions(prefix)
-    elif prefix.startswith(b"\xff\xd8\xff"):
-        sniffed_mime = "image/jpeg"
-        width, height = _parse_jpeg_dimensions(prefix)
-    elif len(prefix) >= 12 and prefix[4:8] == b"ftyp":
-        sniffed_mime = _sniff_ftyp(prefix)
-    elif prefix.startswith(b"\x1a\x45\xdf\xa3"):
-        if _sniff_webm(prefix):
-            sniffed_mime = "video/webm"
-    elif len(prefix) >= 12 and prefix[0:4] == b"RIFF" and prefix[8:12] == b"WAVE":
-        sniffed_mime = "audio/wav"
-    elif len(prefix) >= 4 and prefix[0:4] == b"OggS":
-        sniffed_mime = "audio/ogg"
-    elif _sniff_mp3(prefix):
-        sniffed_mime = "audio/mpeg"
-
-    if sniffed_mime is None:
-        raise LocalArtifactsError(
-            ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-            f"Unrecognized or unsupported media content for extension '.{canonical_ext}'.",
-        )
-    if sniffed_mime != expected_mime:
-        raise LocalArtifactsError(
-            ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-            f"Media content ({sniffed_mime}) does not match declared extension '.{canonical_ext}'.",
-        )
-    return sniffed_mime, canonical_ext, width, height
 
 
 async def _wait_task_settled(task: asyncio.Task[Any]) -> tuple[Any, BaseException | None, asyncio.CancelledError | None]:
@@ -748,6 +410,231 @@ class AsyncFileReader:
             await _wait_task_settled(close_task)
 
 
+class _StreamUploadSession:
+    """Cancellation-safe streaming upload session backing ``MediaStore.stage_upload_stream``."""
+
+    def __init__(
+        self,
+        store: MediaStore,
+        artifact_id: str,
+        filename: str,
+        meta: tuple[str, str, int],
+    ) -> None:
+        declared_ext, content_type, max_bytes = meta
+        self.store = store
+        self.clean_art = artifact_id
+        self.filename = filename
+        self.declared_ext = declared_ext
+        self.content_type = content_type
+        self.max_bytes = max_bytes
+
+        self.prefix = bytearray()
+        self.remainder_slices: list[bytes] = []
+        self.prefix_bytes_seen = 0
+        self.sniffed = False
+        self.canonical_mime = ""
+        self.canonical_ext = ""
+        self.width: int | None = None
+        self.height: int | None = None
+        self.safe_filename = ""
+        self.media_id = ""
+        self.tmp_file_path: Path | None = None
+        self.final_file_path: Path | None = None
+        self.fh: Any = None
+        self.inflight: asyncio.Task[Any] | None = None
+        self.hasher = hashlib.sha256()
+        self.size_bytes = 0
+        self.created_tmp = False
+        self._staging_entered = False
+
+    def _ensure_dirs_and_open(self, target: Path) -> Any:
+        # Retry once on FileNotFoundError if empty-dir cleanup raced between mkdir and open.
+        for attempt in range(2):
+            self.store.media_dir.mkdir(parents=True, exist_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if _IS_POSIX:
+                with contextlib.suppress(OSError):
+                    self.store.media_dir.chmod(stat.S_IRWXU)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+                    target.parent.chmod(stat.S_IRWXU)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+            try:
+                return open(target, "wb")  # noqa: SIM115
+            except FileNotFoundError:
+                if attempt == 1:
+                    raise
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _finalize_sync(handle: Any, target: Path) -> None:
+        try:
+            handle.flush()
+            os.fsync(handle.fileno())
+        finally:
+            handle.close()
+        if _IS_POSIX:
+            os.chmod(target, 0o640)
+
+    async def _write_slice(self, data: bytes) -> None:
+        if self.fh is None:
+            raise RuntimeError("Staging file handle is not open")
+        task = asyncio.create_task(asyncio.to_thread(self.fh.write, data))
+        self.inflight = task
+        _res, exc, cancelled = await _wait_task_settled(task)
+        self.inflight = None
+        if cancelled is not None:
+            raise cancelled
+        if exc is not None:
+            raise exc
+
+    async def _open_staging_file(self, tmp_path: Path) -> Any:
+        # Track staging before creating the file on disk (P0 #1).
+        self.store._enter_staging_manual(tmp_path)
+        self._staging_entered = True
+        open_task = asyncio.create_task(
+            asyncio.to_thread(self._ensure_dirs_and_open, tmp_path)
+        )
+        self.inflight = open_task
+        opened_fh, exc, cancelled = await _wait_task_settled(open_task)
+        self.inflight = None
+        if cancelled is not None:
+            if opened_fh is not None:
+                ct = asyncio.create_task(asyncio.to_thread(opened_fh.close))
+                await _wait_task_settled(ct)
+            self.created_tmp = await asyncio.to_thread(tmp_path.exists)
+            raise cancelled
+        if exc is not None:
+            self.created_tmp = await asyncio.to_thread(tmp_path.exists)
+            raise exc
+        self.created_tmp = True
+        return opened_fh
+
+    async def _open_and_flush_prefix(self) -> None:
+        (
+            self.canonical_mime,
+            self.canonical_ext,
+            self.width,
+            self.height,
+        ) = sniff_media_header(bytes(self.prefix), self.declared_ext, self.content_type)
+        self.sniffed = True
+        self.safe_filename = sanitize_media_filename(self.filename, self.canonical_ext)
+        self.media_id = generate_id("med")
+        self.tmp_file_path = self.store.tmp_path(self.clean_art, self.media_id)
+        self.final_file_path = self.store.media_path(
+            self.clean_art, self.media_id, self.canonical_ext
+        )
+        self.fh = await self._open_staging_file(self.tmp_file_path)
+
+        # Flush prefix + any leftover from the chunk that crossed 64 KiB
+        prefix_bytes = bytes(self.prefix)
+        self.hasher.update(prefix_bytes)
+        await self._write_slice(prefix_bytes)
+        self.size_bytes += len(prefix_bytes)
+        self.prefix.clear()
+        for rem in self.remainder_slices:
+            self.hasher.update(rem)
+            await self._write_slice(rem)
+            self.size_bytes += len(rem)
+        self.remainder_slices.clear()
+
+    def _raise_if_too_large(self, next_total: int) -> None:
+        if next_total > self.max_bytes:
+            raise LocalArtifactsError(
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                f"Media upload exceeds maximum allowed size of {self.max_bytes} bytes.",
+            )
+
+    async def _consume_piece(self, piece: bytes) -> None:
+        if not self.sniffed:
+            self._raise_if_too_large(self.prefix_bytes_seen + len(piece))
+            needed = MEDIA_STREAM_CHUNK_BYTES - len(self.prefix)
+            if needed > 0:
+                take = piece[:needed]
+                self.prefix.extend(take)
+                self.prefix_bytes_seen += len(take)
+                leftover = piece[needed:]
+                if leftover:
+                    self.remainder_slices.append(leftover)
+                    self.prefix_bytes_seen += len(leftover)
+            else:
+                self.remainder_slices.append(piece)
+                self.prefix_bytes_seen += len(piece)
+            if len(self.prefix) >= MEDIA_STREAM_CHUNK_BYTES:
+                await self._open_and_flush_prefix()
+            return
+
+        self._raise_if_too_large(self.size_bytes + len(piece))
+        self.hasher.update(piece)
+        await self._write_slice(piece)
+        self.size_bytes += len(piece)
+
+    async def feed_chunk(self, raw_chunk: bytes) -> None:
+        if not raw_chunk:
+            return
+        view = memoryview(raw_chunk)
+        offset = 0
+        while offset < len(view):
+            step = min(MEDIA_STREAM_CHUNK_BYTES, len(view) - offset)
+            piece = bytes(view[offset : offset + step])
+            offset += step
+            await self._consume_piece(piece)
+
+    async def finalize(self) -> StagedMediaFile:
+        if not self.sniffed:
+            if len(self.prefix) == 0:
+                raise LocalArtifactsError(
+                    ErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                    "Empty media upload is not allowed.",
+                )
+            await self._open_and_flush_prefix()
+
+        if self.fh is None or self.tmp_file_path is None or self.final_file_path is None:
+            raise RuntimeError("Staging upload state was not initialized")
+        # Transfer handle ownership before async finalization so cleanup never double-closes.
+        handle_to_finalize, self.fh = self.fh, None
+        fin_task = asyncio.create_task(
+            asyncio.to_thread(self._finalize_sync, handle_to_finalize, self.tmp_file_path)
+        )
+        self.inflight = fin_task
+        _fin_res, fin_exc, fin_cancelled = await _wait_task_settled(fin_task)
+        self.inflight = None
+        if fin_cancelled is not None:
+            raise fin_cancelled
+        if fin_exc is not None:
+            raise fin_exc
+
+        return StagedMediaFile(
+            media_id=self.media_id,
+            artifact_id=self.clean_art,
+            filename=self.safe_filename,
+            mime_type=self.canonical_mime,
+            ext=self.canonical_ext,
+            size_bytes=self.size_bytes,
+            sha256=self.hasher.hexdigest(),
+            tmp_path=self.tmp_file_path,
+            final_path=self.final_file_path,
+            width=self.width,
+            height=self.height,
+            duration_ms=None,
+        )
+
+    async def cleanup_on_error(self) -> None:
+        if self.inflight is not None:
+            res, _exc, _cancelled = await _wait_task_settled(self.inflight)
+            self.inflight = None
+            if self.fh is None and hasattr(res, "close"):
+                self.fh = res
+        if self.fh is not None:
+            handle, self.fh = self.fh, None
+            close_task = asyncio.create_task(asyncio.to_thread(handle.close))
+            await _wait_task_settled(close_task)
+        if self.created_tmp and self.tmp_file_path is not None:
+            await self.store.coordinator.remove_file_safe(self.tmp_file_path)
+
+    def exit_staging(self) -> None:
+        if self._staging_entered and self.tmp_file_path is not None:
+            self._staging_entered = False
+            self.store._exit_staging_manual(self.tmp_file_path)
+
+
 class MediaStore:
     """Disk-backed media storage under ``<db_dir>/media/<artifact_id>/<media_id>.<ext>``."""
 
@@ -815,223 +702,30 @@ class MediaStore:
         _ = clock
         clean_art = _validate_artifact_id_segment(artifact_id)
         declared_ext = _extract_ext_from_filename(filename)
-        if not declared_ext or declared_ext not in EXT_TO_MEDIA_MIME:
+        if not declared_ext:
             raise LocalArtifactsError(
                 ErrorCode.UNSUPPORTED_MEDIA_TYPE,
                 f"Unsupported media file extension in filename {filename!r}.",
             )
-        # Validate declared MIME early before acquiring slot / touching stream if clearly invalid.
-        norm_mime = _normalize_declared_mime(content_type)
-        expected_mime = EXT_TO_MEDIA_MIME[declared_ext]
-        if norm_mime and norm_mime != "application/octet-stream":
-            if norm_mime not in MEDIA_MIME_TO_EXT:
-                raise LocalArtifactsError(
-                    ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                    f"Unsupported media Content-Type: {content_type!r}.",
-                )
-            if norm_mime != expected_mime:
-                raise LocalArtifactsError(
-                    ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                    f"Content-Type {norm_mime!r} does not match extension '.{MEDIA_MIME_TO_EXT[expected_mime]}'.",
-                )
+        # Validate declared ext/MIME early before acquiring slot / touching stream.
+        validate_ext_and_mime(declared_ext, content_type)
 
         async with self.coordinator.acquire_staging_slot():
-            prefix = bytearray()
-            remainder_slices: list[bytes] = []
-            prefix_bytes_seen = 0
-            sniffed = False
-            canonical_mime = ""
-            canonical_ext = ""
-            width: int | None = None
-            height: int | None = None
-            safe_filename = ""
-            media_id = ""
-            tmp_file_path: Path | None = None
-            final_file_path: Path | None = None
-            fh: Any = None
-            inflight: asyncio.Task[Any] | None = None
-            hasher = hashlib.sha256()
-            size_bytes = 0
-            created_tmp = False
-
-            def _ensure_dirs_and_open(target: Path) -> Any:
-                # Retry once on FileNotFoundError if empty-dir cleanup raced between mkdir and open.
-                for attempt in range(2):
-                    self.media_dir.mkdir(parents=True, exist_ok=True)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if _IS_POSIX:
-                        with contextlib.suppress(OSError):
-                            self.media_dir.chmod(stat.S_IRWXU)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
-                            target.parent.chmod(stat.S_IRWXU)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
-                    try:
-                        return open(target, "wb")  # noqa: SIM115
-                    except FileNotFoundError:
-                        if attempt == 1:
-                            raise
-                raise AssertionError("unreachable")
-
-            def _finalize_sync(handle: Any, target: Path) -> None:
-                try:
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                finally:
-                    handle.close()
-                if _IS_POSIX:
-                    os.chmod(target, 0o640)
-
-            async def _write_slice(data: bytes) -> None:
-                nonlocal inflight
-                if fh is None:
-                    raise RuntimeError("Staging file handle is not open")
-                task = asyncio.create_task(asyncio.to_thread(fh.write, data))
-                inflight = task
-                _res, exc, cancelled = await _wait_task_settled(task)
-                inflight = None
-                if cancelled is not None:
-                    raise cancelled
-                if exc is not None:
-                    raise exc
-
-            async def _open_and_flush_prefix() -> None:
-                nonlocal sniffed, canonical_mime, canonical_ext, width, height
-                nonlocal safe_filename, media_id, tmp_file_path, final_file_path
-                nonlocal fh, inflight, size_bytes, created_tmp
-                canonical_mime, canonical_ext, width, height = sniff_media_header(
-                    bytes(prefix), declared_ext, content_type
-                )
-                sniffed = True
-                safe_filename = sanitize_media_filename(filename, canonical_ext)
-                media_id = generate_id("med")
-                tmp_file_path = self.tmp_path(clean_art, media_id)
-                final_file_path = self.media_path(clean_art, media_id, canonical_ext)
-                # Track staging before creating the file on disk (P0 #1).
-                self._enter_staging_manual(tmp_file_path)
-                open_task = asyncio.create_task(
-                    asyncio.to_thread(_ensure_dirs_and_open, tmp_file_path)
-                )
-                inflight = open_task
-                opened_fh, exc, cancelled = await _wait_task_settled(open_task)
-                inflight = None
-                if cancelled is not None:
-                    if opened_fh is not None:
-                        ct = asyncio.create_task(asyncio.to_thread(opened_fh.close))
-                        await _wait_task_settled(ct)
-                    created_tmp = await asyncio.to_thread(tmp_file_path.exists)
-                    raise cancelled
-                if exc is not None:
-                    created_tmp = await asyncio.to_thread(tmp_file_path.exists)
-                    raise exc
-                fh = opened_fh
-                created_tmp = True
-
-                # Flush prefix + any leftover from the chunk that crossed 64 KiB
-                prefix_bytes = bytes(prefix)
-                hasher.update(prefix_bytes)
-                await _write_slice(prefix_bytes)
-                size_bytes += len(prefix_bytes)
-                prefix.clear()
-                for rem in remainder_slices:
-                    hasher.update(rem)
-                    await _write_slice(rem)
-                    size_bytes += len(rem)
-                remainder_slices.clear()
-
+            session = _StreamUploadSession(
+                self,
+                clean_art,
+                filename,
+                (declared_ext, content_type, max_bytes),
+            )
             try:
                 async for raw_chunk in stream:
-                    if not raw_chunk:
-                        continue
-                    view = memoryview(raw_chunk)
-                    offset = 0
-                    while offset < len(view):
-                        step = min(MEDIA_STREAM_CHUNK_BYTES, len(view) - offset)
-                        piece = bytes(view[offset : offset + step])
-                        offset += step
-
-                        if not sniffed:
-                            if prefix_bytes_seen + len(piece) > max_bytes:
-                                raise LocalArtifactsError(
-                                    ErrorCode.PAYLOAD_TOO_LARGE,
-                                    f"Media upload exceeds maximum allowed size of {max_bytes} bytes.",
-                                )
-                            needed = MEDIA_STREAM_CHUNK_BYTES - len(prefix)
-                            if needed > 0:
-                                take = piece[:needed]
-                                prefix.extend(take)
-                                prefix_bytes_seen += len(take)
-                                leftover = piece[needed:]
-                                if leftover:
-                                    remainder_slices.append(leftover)
-                                    prefix_bytes_seen += len(leftover)
-                            else:
-                                remainder_slices.append(piece)
-                                prefix_bytes_seen += len(piece)
-
-                            if len(prefix) >= MEDIA_STREAM_CHUNK_BYTES:
-                                await _open_and_flush_prefix()
-                        else:
-                            if size_bytes + len(piece) > max_bytes:
-                                raise LocalArtifactsError(
-                                    ErrorCode.PAYLOAD_TOO_LARGE,
-                                    f"Media upload exceeds maximum allowed size of {max_bytes} bytes.",
-                                )
-                            hasher.update(piece)
-                            await _write_slice(piece)
-                            size_bytes += len(piece)
-
-                # Stream hit EOF before reaching 64 KiB (short valid file or empty upload)
-                if not sniffed:
-                    if len(prefix) == 0:
-                        raise LocalArtifactsError(
-                            ErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                            "Empty media upload is not allowed.",
-                        )
-                    await _open_and_flush_prefix()
-
-                if fh is None or tmp_file_path is None or final_file_path is None:
-                    raise RuntimeError("Staging upload state was not initialized")
-                handle_to_finalize = fh
-                fh = None
-                fin_task = asyncio.create_task(
-                    asyncio.to_thread(_finalize_sync, handle_to_finalize, tmp_file_path)
-                )
-                inflight = fin_task
-                _fin_res, fin_exc, fin_cancelled = await _wait_task_settled(fin_task)
-                inflight = None
-                if fin_cancelled is not None:
-                    raise fin_cancelled
-                if fin_exc is not None:
-                    raise fin_exc
-
-                return StagedMediaFile(
-                    media_id=media_id,
-                    artifact_id=clean_art,
-                    filename=safe_filename,
-                    mime_type=canonical_mime,
-                    ext=canonical_ext,
-                    size_bytes=size_bytes,
-                    sha256=hasher.hexdigest(),
-                    tmp_path=tmp_file_path,
-                    final_path=final_file_path,
-                    width=width,
-                    height=height,
-                    duration_ms=None,
-                )
+                    await session.feed_chunk(raw_chunk)
+                return await session.finalize()
             except BaseException:
-                if inflight is not None:
-                    res, _exc, _cancelled = await _wait_task_settled(inflight)
-                    inflight = None
-                    if fh is None and hasattr(res, "close"):
-                        fh = res
-                if fh is not None:
-                    close_task = asyncio.create_task(asyncio.to_thread(fh.close))
-                    await _wait_task_settled(close_task)
-                    fh = None
-                if created_tmp and tmp_file_path is not None:
-                    await self.coordinator.remove_file_safe(tmp_file_path)
+                await session.cleanup_on_error()
                 raise
             finally:
-                if tmp_file_path is not None:
-                    self._exit_staging_manual(tmp_file_path)
+                session.exit_staging()
 
     def _enter_staging_manual(self, path: Path) -> None:
         self.coordinator._active_staging.add(path.resolve())

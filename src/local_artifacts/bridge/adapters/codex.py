@@ -45,23 +45,9 @@ class CodexWakeAdapter(BaseWakeAdapter):
         *,
         timeout_sec: int,
     ) -> WakeResult:
-        binary = self.probe_binary()
-        if not binary:
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=True,
-                diagnostic_code="binary_not_found",
-                harness_version=self._version_str,
-                message="Codex CLI binary not found",
-            )
-
-        shim_err = self._reject_batch_shim(binary)
-        if shim_err is not None:
-            return shim_err
-
-        session_id, sid_err = self._validate_arg(frame.target.session_id, field_name="session_id")
-        if sid_err is not None:
-            return sid_err
+        binary, session_id, input_err = self._prepare_wake_inputs(frame, "Codex")
+        if input_err is not None:
+            return input_err
 
         argv = [
             binary,
@@ -72,43 +58,25 @@ class CodexWakeAdapter(BaseWakeAdapter):
             prompt_text,
             "--resume",
         ]
-        try:
-            result = await self._exec(argv, timeout_sec=timeout_sec)
-        except FileNotFoundError:
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=True,
-                diagnostic_code="binary_not_found",
-                harness_version=self._version_str,
-                message="Codex CLI executable disappeared",
-            )
-
-        if result.timed_out:
-            return WakeResult(
-                outcome=WakeOutcome.UNKNOWN,
-                retryable=False,
-                diagnostic_code="timeout",
-                harness_version=self._version_str,
-                message=f"Codex wake timed out after {timeout_sec}s",
-            )
+        result, exec_err = await self._exec_checked(
+            argv,
+            timeout_sec=timeout_sec,
+            label="Codex wake",
+        )
+        if exec_err is not None or result is None:
+            assert exec_err is not None
+            return exec_err
 
         if result.returncode == 0:
             # Critical gate: exit 0 with stderr resume warning MUST return QUEUED (accepted=True)
             # and NEVER auto-run `codex exec`.
             if _has_resume_warning(result.stderr):
-                return WakeResult(
-                    outcome=WakeOutcome.QUEUED,
-                    accepted=True,
-                    diagnostic_code="queued_resume_warning",
-                    harness_version=self._version_str,
-                    message="Codex queued message; resume warning reported on stderr",
+                return self._accepted(
+                    WakeOutcome.QUEUED,
+                    "queued_resume_warning",
+                    "Codex queued message; resume warning reported on stderr",
                 )
-            return WakeResult(
-                outcome=WakeOutcome.ACCEPTED,
-                accepted=True,
-                diagnostic_code="ok",
-                harness_version=self._version_str,
-            )
+            return self._accepted()
 
         fallback = frame.target.fallback_target or {}
         on_closed = str(fallback.get("on_closed", "notify_only"))
@@ -116,59 +84,31 @@ class CodexWakeAdapter(BaseWakeAdapter):
             fb_cwd = str(fallback.get("cwd", "")).strip()
             resolved_fb_cwd = resolve_allowed_cwd(fb_cwd, policy)
             if resolved_fb_cwd is None:
-                return WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=False,
-                    diagnostic_code="cwd_not_allowed",
-                    harness_version=self._version_str,
-                    message="Codex exec_fallback cwd rejected by local policy",
+                return self._rejected(
+                    "cwd_not_allowed",
+                    "Codex exec_fallback cwd rejected by local policy",
                 )
 
             fb_argv = [binary, "exec", "--cd", resolved_fb_cwd, "--", prompt_text]
-            try:
-                fb_result = await self._exec(
-                    fb_argv,
-                    cwd=resolved_fb_cwd,
-                    timeout_sec=timeout_sec,
-                )
-            except FileNotFoundError:
-                return WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=True,
-                    diagnostic_code="binary_not_found",
-                    harness_version=self._version_str,
-                    message="Codex CLI executable disappeared during fallback",
-                )
-
-            if fb_result.timed_out:
-                return WakeResult(
-                    outcome=WakeOutcome.UNKNOWN,
-                    retryable=False,
-                    diagnostic_code="timeout",
-                    harness_version=self._version_str,
-                    message=f"Codex exec_fallback timed out after {timeout_sec}s",
-                )
+            fb_result, fb_err = await self._exec_checked(
+                fb_argv,
+                cwd=resolved_fb_cwd,
+                timeout_sec=timeout_sec,
+                label="Codex exec_fallback",
+            )
+            if fb_err is not None or fb_result is None:
+                assert fb_err is not None
+                return fb_err
 
             if fb_result.returncode == 0:
-                return WakeResult(
-                    outcome=WakeOutcome.ACCEPTED,
-                    accepted=True,
-                    diagnostic_code="exec_fallback_ok",
-                    harness_version=self._version_str,
-                )
+                return self._accepted(WakeOutcome.ACCEPTED, "exec_fallback_ok")
 
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=False,
-                diagnostic_code="fallback_failed",
-                harness_version=self._version_str,
-                message=(fb_result.stderr or fb_result.stdout or "")[:300],
+            return self._rejected(
+                "fallback_failed",
+                (fb_result.stderr or fb_result.stdout or "")[:300],
             )
 
-        return WakeResult(
-            outcome=WakeOutcome.REJECTED,
-            retryable=False,
-            diagnostic_code="exit_nonzero",
-            harness_version=self._version_str,
-            message=(result.stderr or result.stdout or "")[:300],
+        return self._rejected(
+            "exit_nonzero",
+            (result.stderr or result.stdout or "")[:300],
         )

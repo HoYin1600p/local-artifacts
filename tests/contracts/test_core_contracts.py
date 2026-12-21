@@ -249,3 +249,30 @@ def test_escape_prompt_json_nfkc_round_trips_valid_json() -> None:
     assert "</artifact_event>" not in encoded
     parsed = json.loads(encoded)
     assert parsed == {'key"': 'val"\\</artifact_event>'}
+
+
+def test_token_verifiers_reject_unicode_digits_oversized_ts_and_enforce_boundaries() -> None:
+    oversized = "1" * 4400 + ".deadbeef"
+    unicode_sup = "².deadbeef"
+    for bad in (oversized, unicode_sup, "1234.", ".deadbeef", ""):
+        assert not verify_csrf_token("sec", "alice", bad, now_sec=1000)
+        assert not verify_session_cookie("sec", bad, "alice", now_sec=1000)
+        assert not verify_media_token("sec", "art_1", bad, now_sec=1000)
+
+    # CSRF & session cookie: exact TTL boundary and +60s/+61s future skew
+    csrf = sign_csrf_token("sec", "alice", issued_at_sec=1000)
+    assert verify_csrf_token("sec", "alice", csrf, ttl_sec=100, now_sec=1100)
+    assert not verify_csrf_token("sec", "alice", csrf, ttl_sec=100, now_sec=1101)
+    assert verify_csrf_token("sec", "alice", csrf, ttl_sec=100, now_sec=940)
+    assert not verify_csrf_token("sec", "alice", csrf, ttl_sec=100, now_sec=939)
+
+    cookie = sign_session_cookie("sec", "alice", issued_at_sec=1000, extra_secret="v1")
+    assert verify_session_cookie("sec", cookie, "alice", ttl_sec=100, now_sec=1100, extra_secret="v1")
+    assert not verify_session_cookie("sec", cookie, "alice", ttl_sec=100, now_sec=1101, extra_secret="v1")
+    assert verify_session_cookie("sec", cookie, "alice", ttl_sec=100, now_sec=940, extra_secret="v1")
+    assert not verify_session_cookie("sec", cookie, "alice", ttl_sec=100, now_sec=939, extra_secret="v1")
+
+    # Media token: absolute expiry semantics (no future skew window, exact exp allowed)
+    mtok = sign_media_token("sec", "art_1", expires_at_sec=2000, extra_secret="b1")
+    assert verify_media_token("sec", "art_1", mtok, now_sec=2000, extra_secret="b1")
+    assert not verify_media_token("sec", "art_1", mtok, now_sec=2001, extra_secret="b1")

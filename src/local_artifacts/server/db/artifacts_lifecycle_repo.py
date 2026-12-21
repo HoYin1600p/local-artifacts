@@ -8,7 +8,6 @@ from typing import Any
 from local_artifacts.core.clock import Clock
 from local_artifacts.core.constants import (
     MAX_PAYLOAD_BYTES,
-    DeliveryStatus,
     ErrorCode,
     EventType,
     Harness,
@@ -36,6 +35,13 @@ from local_artifacts.server.db.schema import (
     _decode_cursor,
     _encode_cursor,
     _encode_json_bounded,
+)
+from local_artifacts.server.db.tx_helpers import (
+    NewEventSpec,
+    fetch_artifact_row,
+    insert_event_row,
+    read_latest_delivery_status,
+    sync_superseded_workflow_in_tx,
 )
 
 _LIST_ARTIFACTS_SQL = """
@@ -77,12 +83,7 @@ class ArtifactsLifecycleMixin:
             if cached is not None:
                 return ArtifactSummary(**cached), True
 
-            cur = await conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,))
-            art = await cur.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
-                )
+            art = await fetch_artifact_row(conn, artifact_id)
 
             latest_user_seq = int(art["latest_user_event_seq"])
             latest_handled_seq = int(art["latest_handled_event_seq"])
@@ -106,34 +107,24 @@ class ArtifactsLifecycleMixin:
             if req.host_data is not None:
                 payload["host_data"] = req.host_data
             payload_json = _encode_json_bounded(payload, MAX_PAYLOAD_BYTES, "reply payload")
-            await conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, artifact_id, artifact_version, event_type, action,
-                    payload_json, state_snapshot_json, state_revision, actor, created_at_ms
-                ) VALUES (?, ?, ?, ?, 'reply', ?, '{}', 0, ?, ?)
-                """,
-                (
-                    event_id,
-                    artifact_id,
-                    int(art["current_version"]),
-                    EventType.AGENT_REPLIED.value,
-                    payload_json,
-                    actor,
-                    now_ms,
+            await insert_event_row(
+                conn,
+                NewEventSpec(
+                    event_id=event_id,
+                    artifact_id=artifact_id,
+                    artifact_version=int(art["current_version"]),
+                    event_type=EventType.AGENT_REPLIED.value,
+                    action="reply",
+                    payload_json=payload_json,
+                    state_snapshot_json="{}",
+                    state_revision=0,
+                    actor=actor,
+                    created_at_ms=now_ms,
                 ),
             )
 
             # Sync latest_delivery_status if the referenced delivery was transitioned to delivered
-            latest_dlv_status = art["latest_delivery_status"]
-            if art["latest_delivery_id"]:
-                cur_d = await conn.execute(
-                    "SELECT status FROM deliveries WHERE delivery_id = ?",
-                    (art["latest_delivery_id"],),
-                )
-                drow = await cur_d.fetchone()
-                if drow is not None:
-                    latest_dlv_status = drow["status"]
+            latest_dlv_status = await read_latest_delivery_status(conn, art)
 
             await conn.execute(
                 """
@@ -402,12 +393,7 @@ class ArtifactsLifecycleMixin:
                     f"Event {event_id!r} does not belong to artifact {artifact_id!r}.",
                 )
 
-            cur_a = await conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (ev_artifact_id,))
-            art = await cur_a.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {ev_artifact_id!r} not found."
-                )
+            art = await fetch_artifact_row(conn, ev_artifact_id)
 
             acked_seq = await self._mark_event_acked_in_tx(
                 conn, ev_artifact_id, event_id, note=note, now_ms=now_ms
@@ -418,15 +404,7 @@ class ArtifactsLifecycleMixin:
             if latest_handled_seq >= latest_user_seq:
                 new_workflow = status.value
 
-            latest_dlv_status = art["latest_delivery_status"]
-            if art["latest_delivery_id"]:
-                cur_d = await conn.execute(
-                    "SELECT status FROM deliveries WHERE delivery_id = ?",
-                    (art["latest_delivery_id"],),
-                )
-                drow = await cur_d.fetchone()
-                if drow is not None:
-                    latest_dlv_status = drow["status"]
+            latest_dlv_status = await read_latest_delivery_status(conn, art)
 
             # Never modify lifecycle_status; archived artifacts stay archived.
             await conn.execute(
@@ -487,12 +465,7 @@ class ArtifactsLifecycleMixin:
             if cached is not None:
                 return ArtifactSummary(**cached), True
 
-            cur = await conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,))
-            art = await cur.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
-                )
+            art = await fetch_artifact_row(conn, artifact_id)
             new_lifecycle = LifecycleStatus.ARCHIVED.value if archived else LifecycleStatus.ACTIVE.value
             archived_at = now_ms if archived else None
             await conn.execute(
@@ -514,31 +487,8 @@ class ArtifactsLifecycleMixin:
                     event_type_filter=None,
                 )
                 changes.extend(superseded_changes)
-                if superseded_changes and art["latest_delivery_id"]:
-                    cur_d = await conn.execute(
-                        "SELECT status FROM deliveries WHERE delivery_id = ?",
-                        (art["latest_delivery_id"],),
-                    )
-                    drow = await cur_d.fetchone()
-                    if drow is not None and drow["status"] == DeliveryStatus.SUPERSEDED.value:
-                        new_wf = (
-                            WorkflowStatus.WAITING_FOR_INPUT.value
-                            if bool(art["await_input"])
-                            else WorkflowStatus.IDLE.value
-                        )
-                        await conn.execute(
-                            """
-                            UPDATE artifacts
-                            SET latest_delivery_status = 'superseded',
-                                workflow_status = CASE
-                                    WHEN workflow_status = 'pending_agent' THEN ?
-                                    ELSE workflow_status
-                                END,
-                                updated_at_ms = ?
-                            WHERE artifact_id = ?
-                            """,
-                            (new_wf, now_ms, artifact_id),
-                        )
+                if superseded_changes:
+                    await sync_superseded_workflow_in_tx(conn, art, now_ms)
 
             summary = await self._fetch_summary(conn, artifact_id, public_base_url)
             changes.append(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tomllib
@@ -664,3 +665,94 @@ def test_hermes_hooks_preserves_nested_env_keys_and_rejects_block_scalar() -> No
     )
     with pytest.raises(ValueError, match="block-scalar"):
         patch_hermes_hooks_yaml(block_scalar, "/new/bin/local-artifacts-hook hermes", timeout=5)
+
+
+def test_uninstall_refuses_to_delete_edited_obsolete_manifest_entry_without_force(tmp_path: Path) -> None:
+    homes = _homes(tmp_path)
+    exe = "/opt/bin/local-artifacts-mcp"
+    install_harnesses(["codex"], harness_homes=homes, mcp_command=exe)
+
+    skill_dir = homes["codex"] / "skills" / "local-artifacts"
+    obsolete = skill_dir / "legacy-ref.md"
+    obsolete.write_text("# Old packaged content\n", encoding="utf-8")
+
+    manifest_path = skill_dir / MANIFEST_FILENAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"]["legacy-ref.md"] = hashlib.sha256(b"# Old packaged content\n").hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # User edits the obsolete manifest-tracked file
+    obsolete.write_text("# User customized obsolete file\n", encoding="utf-8")
+
+    res = install_harnesses(["codex"], harness_homes=homes, uninstall=True, force=False)
+    assert res["codex"]["skipped"] is True
+    assert res["codex"]["ok"] is False
+    assert "legacy-ref.md" in (res["codex"]["warning"] or "")
+    assert obsolete.read_text(encoding="utf-8") == "# User customized obsolete file\n"
+
+    # With force=True, obsolete tracked file is removed
+    res_force = install_harnesses(["codex"], harness_homes=homes, uninstall=True, force=True)
+    assert res_force["codex"]["ok"] is True
+    assert not obsolete.exists()
+    assert not skill_dir.exists()
+
+
+def test_uninstall_malformed_manifest_and_empty_json_vs_toml_removal(tmp_path: Path) -> None:
+    homes = _homes(tmp_path)
+    exe = "/opt/bin/local-artifacts-mcp"
+    install_harnesses(["antigravity", "codex"], harness_homes=homes, mcp_command=exe)
+
+    # Corrupt Antigravity manifest -> uninstall skips without --force
+    ag_skill_dir = homes["antigravity"] / "skills" / "local-artifacts"
+    (ag_skill_dir / MANIFEST_FILENAME).write_text("{not valid json", encoding="utf-8")
+    res_bad = install_harnesses(["antigravity"], harness_homes=homes, uninstall=True, force=False)
+    assert res_bad["antigravity"]["skipped"] is True
+    assert res_bad["antigravity"]["ok"] is False
+    assert (ag_skill_dir / "SKILL.md").is_file()
+
+    # Dry-run uninstall does not remove files on disk
+    res_dry = install_harnesses(["codex"], harness_homes=homes, uninstall=True, dry_run=True)
+    assert res_dry["codex"]["ok"] is True
+    assert res_dry["codex"]["dry_run"] is True
+    assert (homes["codex"] / "skills" / "local-artifacts" / "SKILL.md").is_file()
+    assert "local-artifacts" in (homes["codex"] / "config.toml").read_text(encoding="utf-8")
+
+    # Force uninstall on sole-entry JSON keeps empty mcpServers dict; TOML becomes empty
+    res_done = install_harnesses(["antigravity", "codex"], harness_homes=homes, uninstall=True, force=True)
+    assert all(r["ok"] and not r["skipped"] for r in res_done.values())
+    assert res_done["codex"]["changed"] is True
+    assert res_done["antigravity"]["changed"] is False
+    ag_after = json.loads((homes["antigravity"] / "mcp_config.json").read_text(encoding="utf-8"))
+    assert ag_after == {"mcpServers": {}}
+    assert (homes["codex"] / "config.toml").read_text(encoding="utf-8") == ""
+
+
+def test_uninstall_symlink_preserved_and_unmodified_obsolete_removed(tmp_path: Path) -> None:
+    homes = _homes(tmp_path)
+    homes["antigravity"].mkdir(parents=True)
+    target = tmp_path / "dotfiles" / "mcp_config.json"
+    target.parent.mkdir(parents=True)
+    target.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    link = homes["antigravity"] / "mcp_config.json"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        return
+
+    exe = "/opt/bin/local-artifacts-mcp"
+    install_harnesses(["antigravity"], harness_homes=homes, mcp_command=exe)
+    skill_dir = homes["antigravity"] / "skills" / "local-artifacts"
+    obsolete = skill_dir / "old-doc.md"
+    obsolete_bytes = b"# Unmodified old doc\n"
+    obsolete.write_bytes(obsolete_bytes)
+    manifest_path = skill_dir / MANIFEST_FILENAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"]["old-doc.md"] = hashlib.sha256(obsolete_bytes).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    res = install_harnesses(["antigravity"], harness_homes=homes, uninstall=True, force=False)
+    assert res["antigravity"]["ok"] is True
+    assert link.is_symlink()
+    assert not obsolete.exists()
+    assert not skill_dir.exists()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"mcpServers": {}}

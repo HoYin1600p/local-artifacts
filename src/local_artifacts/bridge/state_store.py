@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import aiosqlite
 from pydantic import BaseModel
@@ -89,6 +89,75 @@ CREATE TABLE IF NOT EXISTS session_inbox (
 CREATE INDEX IF NOT EXISTS idx_session_inbox_pending
     ON session_inbox(harness, session_id, injected_at_ms, acked_at_ms, created_at_ms);
 """
+
+
+_SQL_SELECT_LEDGER_BY_ID = "SELECT * FROM deliveries_ledger WHERE delivery_id = ?"
+_SQL_UPDATE_LEDGER_STATE = """
+UPDATE deliveries_ledger
+SET state = ?,
+    lease_id = COALESCE(?, lease_id),
+    outcome = COALESCE(?, outcome),
+    resolved_session_id = COALESCE(?, resolved_session_id),
+    expected_binding_revision = COALESCE(?, expected_binding_revision),
+    last_error = ?,
+    updated_at_ms = ?
+WHERE delivery_id = ?
+"""
+_SQL_LIST_PENDING_ACKS = "SELECT * FROM pending_acks ORDER BY created_at_ms ASC"
+_SQL_LIST_UNKNOWN_ENTRIES = (
+    "SELECT * FROM deliveries_ledger WHERE state = ? ORDER BY updated_at_ms ASC LIMIT ?"
+)
+_SQL_LIST_UNCERTAIN = (
+    "SELECT * FROM deliveries_ledger WHERE state IN (?, ?) ORDER BY updated_at_ms ASC"
+)
+_SQL_COUNT_PENDING_ACKS = "SELECT COUNT(*) FROM pending_acks"
+_SQL_COUNT_UNCERTAIN = "SELECT COUNT(*) FROM deliveries_ledger WHERE state = ?"
+
+
+class LedgerCompletionOptions(TypedDict, total=False):
+    """Optional fields updated during a ledger state transition."""
+
+    lease_id: str | None
+    outcome: WakeOutcome | None
+    resolved_session_id: str | None
+    expected_binding_revision: int | None
+    last_error: str | None
+
+
+async def _fetch_ledger_row(
+    conn: aiosqlite.Connection,
+    delivery_id: str,
+) -> aiosqlite.Row | None:
+    async with conn.execute(_SQL_SELECT_LEDGER_BY_ID, (delivery_id,)) as cur:
+        return await cur.fetchone()
+
+
+async def _migrate_schema(conn: aiosqlite.Connection, now_ms: int) -> None:
+    """Apply safe additive schema migrations for existing ``bridge_state.db`` files."""
+    async with conn.execute("PRAGMA table_info(deliveries_ledger)") as cur:
+        cols = {row["name"] for row in await cur.fetchall()}
+    if "last_confirm_generation" not in cols:
+        await conn.execute(
+            "ALTER TABLE deliveries_ledger ADD COLUMN last_confirm_generation INTEGER NOT NULL DEFAULT 0"
+        )
+    async with conn.execute("PRAGMA table_info(session_inbox)") as cur:
+        inbox_cols = {row["name"] for row in await cur.fetchall()}
+    if "inject_source" not in inbox_cols:
+        await conn.execute("ALTER TABLE session_inbox ADD COLUMN inject_source TEXT")
+        await conn.execute(
+            """
+            UPDATE session_inbox
+            SET inject_source = 'hook'
+            WHERE injected_at_ms IS NOT NULL
+              AND acked_at_ms IS NULL
+              AND inject_source IS NULL
+            """
+        )
+    for version in (1, 2, 3):
+        await conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)",
+            (version, now_ms),
+        )
 
 
 class LedgerEntry(BaseModel):
@@ -211,39 +280,7 @@ class BridgeStateStore:
         await conn.execute("PRAGMA wal_autocheckpoint=1000")
         await conn.execute("PRAGMA temp_store=MEMORY")
         await conn.executescript(_SCHEMA_SQL)
-        # Safe additive migration for existing bridge_state.db files
-        async with conn.execute("PRAGMA table_info(deliveries_ledger)") as cur:
-            cols = {row["name"] for row in await cur.fetchall()}
-        if "last_confirm_generation" not in cols:
-            await conn.execute(
-                "ALTER TABLE deliveries_ledger ADD COLUMN last_confirm_generation INTEGER NOT NULL DEFAULT 0"
-            )
-        async with conn.execute("PRAGMA table_info(session_inbox)") as cur:
-            inbox_cols = {row["name"] for row in await cur.fetchall()}
-        if "inject_source" not in inbox_cols:
-            await conn.execute("ALTER TABLE session_inbox ADD COLUMN inject_source TEXT")
-            await conn.execute(
-                """
-                UPDATE session_inbox
-                SET inject_source = 'hook'
-                WHERE injected_at_ms IS NOT NULL
-                  AND acked_at_ms IS NULL
-                  AND inject_source IS NULL
-                """
-            )
-        now_ms = self._clock.now_ms()
-        await conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)",
-            (now_ms,),
-        )
-        await conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (2, ?)",
-            (now_ms,),
-        )
-        await conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (3, ?)",
-            (now_ms,),
-        )
+        await _migrate_schema(conn, self._clock.now_ms())
         self._conn = conn
         logger.debug("Opened bridge state store (sqlite %s)", sqlite3.sqlite_version)
 
@@ -273,14 +310,28 @@ class BridgeStateStore:
                 raise
             return result
 
-    async def get_delivery(self, delivery_id: str) -> LedgerEntry | None:
+    async def _locked_fetchone(
+        self,
+        sql: str,
+        params: tuple[Any, ...] = (),
+    ) -> aiosqlite.Row | None:
         async with self._write_lock:
             conn = self._require_conn()
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
-                (delivery_id,),
-            ) as cur:
-                row = await cur.fetchone()
+            async with conn.execute(sql, params) as cur:
+                return await cur.fetchone()
+
+    async def _locked_fetchall(
+        self,
+        sql: str,
+        params: tuple[Any, ...] = (),
+    ) -> list[aiosqlite.Row]:
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute(sql, params) as cur:
+                return await cur.fetchall()
+
+    async def get_delivery(self, delivery_id: str) -> LedgerEntry | None:
+        row = await self._locked_fetchone(_SQL_SELECT_LEDGER_BY_ID, (delivery_id,))
         return _row_to_ledger(row) if row is not None else None
 
     async def record_received(self, frame: DeliveryDispatchFrame) -> LedgerEntry:
@@ -288,11 +339,7 @@ class BridgeStateStore:
         now_ms = self._clock.now_ms()
 
         async def _op(conn: aiosqlite.Connection) -> LedgerEntry:
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
-                (frame.delivery_id,),
-            ) as cur:
-                existing = await cur.fetchone()
+            existing = await _fetch_ledger_row(conn, frame.delivery_id)
             if existing is not None:
                 return _row_to_ledger(existing)
 
@@ -315,11 +362,7 @@ class BridgeStateStore:
                     now_ms,
                 ),
             )
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
-                (frame.delivery_id,),
-            ) as cur:
-                row = await cur.fetchone()
+            row = await _fetch_ledger_row(conn, frame.delivery_id)
             if row is None:
                 raise RuntimeError(f"Inserted delivery missing from ledger: {frame.delivery_id}")
             return _row_to_ledger(row)
@@ -365,11 +408,7 @@ class BridgeStateStore:
                         delivery_id,
                     ),
                 )
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
-                (delivery_id,),
-            ) as cur:
-                row = await cur.fetchone()
+            row = await _fetch_ledger_row(conn, delivery_id)
             if row is None:
                 raise KeyError(f"Delivery not found in ledger: {delivery_id}")
             return _row_to_ledger(row)
@@ -385,15 +424,14 @@ class BridgeStateStore:
         resolved_session_id: str | None = None,
         expected_binding_revision: int | None = None,
     ) -> LedgerEntry:
-        return await self._update_state(
-            delivery_id,
-            LedgerState.ACCEPTED,
-            lease_id=lease_id,
-            outcome=outcome,
-            resolved_session_id=resolved_session_id,
-            expected_binding_revision=expected_binding_revision,
-            last_error=None,
-        )
+        options: LedgerCompletionOptions = {
+            "lease_id": lease_id,
+            "outcome": outcome,
+            "resolved_session_id": resolved_session_id,
+            "expected_binding_revision": expected_binding_revision,
+            "last_error": None,
+        }
+        return await self._update_state_with_options(delivery_id, LedgerState.ACCEPTED, options)
 
     async def mark_completed(
         self,
@@ -404,15 +442,14 @@ class BridgeStateStore:
         resolved_session_id: str | None = None,
         expected_binding_revision: int | None = None,
     ) -> LedgerEntry:
-        return await self._update_state(
-            delivery_id,
-            LedgerState.COMPLETED,
-            lease_id=lease_id,
-            outcome=outcome,
-            resolved_session_id=resolved_session_id,
-            expected_binding_revision=expected_binding_revision,
-            last_error=None,
-        )
+        options: LedgerCompletionOptions = {
+            "lease_id": lease_id,
+            "outcome": outcome,
+            "resolved_session_id": resolved_session_id,
+            "expected_binding_revision": expected_binding_revision,
+            "last_error": None,
+        }
+        return await self._update_state_with_options(delivery_id, LedgerState.COMPLETED, options)
 
     async def mark_unknown(
         self,
@@ -421,13 +458,12 @@ class BridgeStateStore:
         lease_id: str | None = None,
         error: str = "",
     ) -> LedgerEntry:
-        return await self._update_state(
-            delivery_id,
-            LedgerState.UNKNOWN,
-            lease_id=lease_id,
-            outcome=WakeOutcome.UNKNOWN,
-            last_error=error[:1000] if error else None,
-        )
+        options: LedgerCompletionOptions = {
+            "lease_id": lease_id,
+            "outcome": WakeOutcome.UNKNOWN,
+            "last_error": error[:1000] if error else None,
+        }
+        return await self._update_state_with_options(delivery_id, LedgerState.UNKNOWN, options)
 
     async def mark_failed(
         self,
@@ -436,56 +472,38 @@ class BridgeStateStore:
         lease_id: str | None = None,
         error: str = "",
     ) -> LedgerEntry:
-        return await self._update_state(
-            delivery_id,
-            LedgerState.FAILED,
-            lease_id=lease_id,
-            outcome=WakeOutcome.REJECTED,
-            last_error=error[:1000] if error else None,
-        )
+        options: LedgerCompletionOptions = {
+            "lease_id": lease_id,
+            "outcome": WakeOutcome.REJECTED,
+            "last_error": error[:1000] if error else None,
+        }
+        return await self._update_state_with_options(delivery_id, LedgerState.FAILED, options)
 
-    async def _update_state(
+    async def _update_state_with_options(
         self,
         delivery_id: str,
         state: LedgerState,
-        *,
-        lease_id: str | None = None,
-        outcome: WakeOutcome | None = None,
-        resolved_session_id: str | None = None,
-        expected_binding_revision: int | None = None,
-        last_error: str | None = None,
+        options: LedgerCompletionOptions | None = None,
     ) -> LedgerEntry:
+        opts = options or {}
         now_ms = self._clock.now_ms()
+        outcome = opts.get("outcome")
 
         async def _op(conn: aiosqlite.Connection) -> LedgerEntry:
             await conn.execute(
-                """
-                UPDATE deliveries_ledger
-                SET state = ?,
-                    lease_id = COALESCE(?, lease_id),
-                    outcome = COALESCE(?, outcome),
-                    resolved_session_id = COALESCE(?, resolved_session_id),
-                    expected_binding_revision = COALESCE(?, expected_binding_revision),
-                    last_error = ?,
-                    updated_at_ms = ?
-                WHERE delivery_id = ?
-                """,
+                _SQL_UPDATE_LEDGER_STATE,
                 (
                     state.value,
-                    lease_id,
+                    opts.get("lease_id"),
                     outcome.value if outcome is not None else None,
-                    resolved_session_id,
-                    expected_binding_revision,
-                    last_error,
+                    opts.get("resolved_session_id"),
+                    opts.get("expected_binding_revision"),
+                    opts.get("last_error"),
                     now_ms,
                     delivery_id,
                 ),
             )
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
-                (delivery_id,),
-            ) as cur:
-                row = await cur.fetchone()
+            row = await _fetch_ledger_row(conn, delivery_id)
             if row is None:
                 raise KeyError(f"Delivery not found in ledger: {delivery_id}")
             return _row_to_ledger(row)
@@ -577,10 +595,7 @@ class BridgeStateStore:
         await self._run_write(_op)
 
     async def list_pending_acks(self) -> list[PendingAckEntry]:
-        async with self._write_lock:
-            conn = self._require_conn()
-            async with conn.execute("SELECT * FROM pending_acks ORDER BY created_at_ms ASC") as cur:
-                rows = await cur.fetchall()
+        rows = await self._locked_fetchall(_SQL_LIST_PENDING_ACKS)
         return [_row_to_pending(r) for r in rows]
 
     async def remove_pending_ack(self, delivery_id: str, lease_id: str) -> bool:
@@ -633,40 +648,25 @@ class BridgeStateStore:
         return int(await self._run_write(_op))
 
     async def list_unknown_entries(self, *, limit: int = 50) -> list[LedgerEntry]:
-        async with self._write_lock:
-            conn = self._require_conn()
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE state = ? ORDER BY updated_at_ms ASC LIMIT ?",
-                (LedgerState.UNKNOWN.value, max(1, limit)),
-            ) as cur:
-                rows = await cur.fetchall()
+        rows = await self._locked_fetchall(
+            _SQL_LIST_UNKNOWN_ENTRIES,
+            (LedgerState.UNKNOWN.value, max(1, limit)),
+        )
         return [_row_to_ledger(r) for r in rows]
 
     async def list_uncertain(self) -> list[LedgerEntry]:
-        async with self._write_lock:
-            conn = self._require_conn()
-            async with conn.execute(
-                "SELECT * FROM deliveries_ledger WHERE state IN (?, ?) ORDER BY updated_at_ms ASC",
-                (LedgerState.INVOKING.value, LedgerState.UNKNOWN.value),
-            ) as cur:
-                rows = await cur.fetchall()
+        rows = await self._locked_fetchall(
+            _SQL_LIST_UNCERTAIN,
+            (LedgerState.INVOKING.value, LedgerState.UNKNOWN.value),
+        )
         return [_row_to_ledger(r) for r in rows]
 
     async def count_pending_acks(self) -> int:
-        async with self._write_lock:
-            conn = self._require_conn()
-            async with conn.execute("SELECT COUNT(*) FROM pending_acks") as cur:
-                row = await cur.fetchone()
+        row = await self._locked_fetchone(_SQL_COUNT_PENDING_ACKS)
         return int(row[0]) if row else 0
 
     async def count_uncertain(self) -> int:
-        async with self._write_lock:
-            conn = self._require_conn()
-            async with conn.execute(
-                "SELECT COUNT(*) FROM deliveries_ledger WHERE state = ?",
-                (LedgerState.UNKNOWN.value,),
-            ) as cur:
-                row = await cur.fetchone()
+        row = await self._locked_fetchone(_SQL_COUNT_UNCERTAIN, (LedgerState.UNKNOWN.value,))
         return int(row[0]) if row else 0
 
     async def upsert_inbox_event(

@@ -1,10 +1,11 @@
-/* local-artifacts Artifact Viewer Controller */
+/* local-artifacts Artifact Viewer Controller (ES5) */
 (function () {
   "use strict";
 
   var host = window.LocalArtifactsHost;
   var sync = window.LAViewerSync;
-  if (!host || !sync || host.cfg.mode === "hub") return;
+  var ui = window.LAViewerUI;
+  if (!host || !sync || !ui || host.cfg.mode === "hub") return;
 
   var CHANNEL = host.CHANNEL;
   var MAX_MSG_BYTES = host.MAX_MSG_BYTES;
@@ -50,6 +51,10 @@
     conn: byId("viewer-conn"),
   };
 
+  var chrome = ui.createChromeController({ doc: document, host: host, artifactId: artifactId, els: els });
+  var api = ui.createViewerApi(host, apiBase);
+  var mutations = ui.createMutationTracker(64);
+
   var lifecycleState = "BOOTING";
   var frameNonce = "";
   var hostNonce = "";
@@ -72,7 +77,7 @@
   var deferredDuringSubmitVersion = null;
   var submitExemptActive = false;
   var submitStartedAt = 0;
-  var beforeReloadAckResolver = null;
+  var pendingBeforeReload = null;
   var lastHostInteractionAt = 0;
   var hostInteractionGen = 0;
   var frameInteractionGen = 0;
@@ -88,34 +93,14 @@
   var renderStartReqSeq = 0;
   var renderStreamCursor = 0;
   var rateState = sync.createRateState();
-  var dismissedReplyText = "";
-  var recentMutationIds = [];
   var viewerSse = null;
   var lightbox = window.LALightbox
     ? window.LALightbox.create({ artifactId: artifactId, origin: window.location.origin })
     : null;
 
-  function numOrDefault(val, fallback) {
-    return val !== undefined && val !== null ? Number(val) : fallback;
-  }
-
-  function recordMutationId(id) {
-    if (!id) return;
-    recentMutationIds.push(id);
-    if (recentMutationIds.length > 64) recentMutationIds.shift();
-  }
-
-  function isSelfMutation(id) {
-    return Boolean(id && recentMutationIds.indexOf(String(id)) !== -1);
-  }
-
   function setHostState(next) {
     lifecycleState = next;
-    if (!els.life) return;
-    els.life.textContent = next;
-    els.life.className = next === "CONFLICT" ? "badge badge-err"
-      : (next === "UPDATE_AVAILABLE" || next === "DIRTY") ? "badge badge-warn"
-      : (next === "SAVING" || next === "BOOTING") ? "badge badge-info" : "badge badge-ok";
+    chrome.setHostState(next);
   }
 
   function postToFrame(type, payload) {
@@ -129,16 +114,13 @@
     if (reqId) postToFrame("host.response", Object.assign({ reqId: reqId, ok: Boolean(ok) }, fields || {}));
   }
 
-  function setRenderError(message) {
-    if (!els.renderErrBanner) return;
-    els.renderErrBanner.hidden = !message;
-    if (message && els.renderErrText) els.renderErrText.textContent = message;
-  }
-
-  function showReplyBanner(message) {
-    if (!message || !els.replyBanner || !els.replyText || message === dismissedReplyText) return;
-    els.replyText.textContent = message;
-    els.replyBanner.hidden = false;
+  function syncSummary(summary, delivery) {
+    var applied = chrome.updateSummaryChrome(summary, delivery);
+    if (!applied) return;
+    pushMode = applied.pushMode;
+    originClientId = applied.originClientId;
+    latestVersion = Math.max(latestVersion, applied.version);
+    latestDelivery = applied.latestDelivery;
   }
 
   function recordBootUpdate(ver) {
@@ -156,51 +138,7 @@
       pendingUpdateVersion = pendingUpdateVersion === null ? parsedVer : Math.max(pendingUpdateVersion, parsedVer);
     }
     if (lifecycleState === "CLEAN" || lifecycleState === "READY") setHostState("UPDATE_AVAILABLE");
-    if (els.updateBanner && els.updateText) {
-      els.updateText.textContent = customMessage || (pendingUpdateVersion
-        ? "Update available (v" + pendingUpdateVersion + ") — Reload when ready."
-        : "Update available — Reload when ready.");
-      els.updateBanner.hidden = false;
-    }
-  }
-
-  function syncArchiveButtons(archived) {
-    var label = archived ? "Unarchive" : "Archive";
-    var flag = archived ? "1" : "0";
-    if (els.archiveBtn) { els.archiveBtn.textContent = label; els.archiveBtn.dataset.archived = flag; }
-    if (els.archiveMobile) { els.archiveMobile.textContent = label; els.archiveMobile.dataset.archived = flag; }
-  }
-
-  function closeMobileMenu() {
-    if (els.mobileMenu) els.mobileMenu.hidden = true;
-    if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
-  }
-
-  function setConnBadge(ok, text) {
-    if (!els.conn) return;
-    els.conn.className = ok ? "badge badge-ok" : "badge badge-warn";
-    els.conn.textContent = text;
-  }
-
-  function extractTokenInfo(data) {
-    if (!data || !data.media_token) return null;
-    return { mediaToken: String(data.media_token), expiresAt: data.media_token_expires_at || null };
-  }
-
-  async function apiJson(suffix, opts) {
-    try {
-      var resp = await host.apiFetch(apiBase + suffix, opts);
-      var data = null;
-      try { data = await resp.json(); } catch (_j) { data = null; }
-      return { ok: resp.ok, status: resp.status, data: data, networkError: null };
-    } catch (err) {
-      return { ok: false, status: 0, data: null, networkError: err };
-    }
-  }
-
-  function errDetails(res, fallbackCode, fallbackMsg) {
-    var err = res.data && res.data.error;
-    return { code: (err && err.code) || fallbackCode, error: (err && err.message) || fallbackMsg };
+    chrome.showUpdateBanner(pendingUpdateVersion, customMessage);
   }
 
   function handleReconciledMedia(items, diff, tokenInfo) {
@@ -220,58 +158,6 @@
         mediaToken: tokenInfo.mediaToken,
         expiresAt: tokenInfo.expiresAt,
       });
-    }
-  }
-
-  var syncController = sync.createSyncController({
-    getGeneration: function () { return loadSeq; },
-    fetchMedia: async function () {
-      var res = await apiJson("/media", { method: "GET" });
-      return res.ok ? res.data : null;
-    },
-    fetchMeta: async function () {
-      var res = await apiJson("/meta", { method: "GET" });
-      return res.ok ? res.data : null;
-    },
-    onMediaSnapshot: handleReconciledMedia,
-    onMetaSnapshot: applyMetaPayload,
-  });
-
-  host.setupThemeButton(function (nextTheme) { postToFrame("host.theme", { theme: nextTheme }); });
-
-  function updateSummaryChrome(summary, delivery) {
-    if (!summary) return;
-    if (els.title) {
-      els.title.textContent = summary.title || artifactId;
-      document.title = (summary.title || artifactId) + " — Local Artifacts";
-    }
-    if (els.status) {
-      els.status.className = host.badgeClassFor(summary.display_badge);
-      els.status.textContent = summary.display_badge;
-    }
-    pushMode = summary.push_mode || "explicit_submit";
-    if (els.pushMode) {
-      var live = pushMode === "debounced_live";
-      els.pushMode.className = live ? "badge badge-warn" : "badge badge-info";
-      els.pushMode.textContent = live ? "Live auto-sync (" + (summary.debounce_ms || 2000) + "ms)" : "Manual submit";
-    }
-    if (els.bridge) {
-      originClientId = String(summary.origin_client_id || "");
-      els.bridge.className = summary.bridge_online ? "badge badge-ok" : "badge";
-      els.bridge.textContent = summary.bridge_online ? "Bridge online" : "Bridge offline";
-    }
-    if (els.version) els.version.textContent = "v" + summary.version;
-    latestVersion = Math.max(latestVersion, Number(summary.version || 0));
-    if (summary.last_agent_reply) showReplyBanner(summary.last_agent_reply);
-    syncArchiveButtons(summary.lifecycle_status === "archived");
-
-    latestDelivery = delivery || null;
-    if (els.retryBanner) {
-      var retryable = Boolean(latestDelivery && (latestDelivery.status === "dead_letter" || latestDelivery.status === "uncertain"));
-      els.retryBanner.hidden = !retryable;
-      if (retryable && els.retryBtn) {
-        els.retryBtn.textContent = latestDelivery.status === "uncertain" ? "Re-send (confirm uncertain)" : "Retry delivery";
-      }
     }
   }
 
@@ -305,7 +191,7 @@
 
   function applyMetaPayload(data) {
     if (!data || typeof data !== "object") return;
-    updateSummaryChrome(data.artifact, data.latest_delivery);
+    syncSummary(data.artifact, data.latest_delivery);
     var metaVer = data.artifact ? Number(data.artifact.version || 0) : 0;
     if (metaVer > currentVersion) {
       if (currentVersion === 0 || lifecycleState === "BOOTING") recordBootUpdate(metaVer);
@@ -315,21 +201,43 @@
     reconcileRemoteState(data, { onlyIfNewer: true });
   }
 
+  var syncController = sync.createSyncController({
+    getGeneration: function () { return loadSeq; },
+    fetchMedia: function () {
+      return api.json("/media", { method: "GET" }).then(function (res) {
+        return res.ok ? res.data : null;
+      });
+    },
+    fetchMeta: function () {
+      return api.json("/meta", { method: "GET" }).then(function (res) {
+        return res.ok ? res.data : null;
+      });
+    },
+    onMediaSnapshot: handleReconciledMedia,
+    onMetaSnapshot: applyMetaPayload,
+  });
+
+  host.setupThemeButton(function (nextTheme) { postToFrame("host.theme", { theme: nextTheme }); });
+
   function cancelPendingActivityQuery() {
     if (!pendingActivityQuery) return;
     clearTimeout(pendingActivityQuery.timer);
     pendingActivityQuery = null;
   }
 
+  function resolvePendingBeforeReload() {
+    if (!pendingBeforeReload) return;
+    var cur = pendingBeforeReload;
+    pendingBeforeReload = null;
+    clearTimeout(cur.timer);
+    cur.resolve();
+  }
+
   function invalidateFrame(reason) {
     if (lightbox) lightbox.close();
     cancelPendingActivityQuery();
     postToFrame("host.dispose", { reason: reason || "reload" });
-    if (beforeReloadAckResolver) {
-      var resolveAck = beforeReloadAckResolver;
-      beforeReloadAckResolver = null;
-      resolveAck();
-    }
+    resolvePendingBeforeReload();
     frameNonce = "";
     hostNonce = "";
     frameBootstrapped = false;
@@ -345,78 +253,57 @@
     sync.resetRateState(rateState);
     if (pendingSubmit) {
       pendingSubmit = null;
-      if (els.confirmBanner) els.confirmBanner.hidden = true;
+      chrome.hideConfirmBanner();
     }
   }
 
   function notifyBeforeReload(newVersion) {
     if (!frameBootstrapped || !hostNonce) return Promise.resolve();
+    resolvePendingBeforeReload();
     return new Promise(function (resolve) {
+      var reqId = host.makeUuid();
       var done = false;
+      var entry = null;
       function finish() {
         if (done) return;
         done = true;
-        if (beforeReloadAckResolver === finish) beforeReloadAckResolver = null;
+        if (entry) clearTimeout(entry.timer);
+        if (pendingBeforeReload === entry) pendingBeforeReload = null;
         resolve();
       }
-      beforeReloadAckResolver = finish;
-      postToFrame("host.before_reload", { reqId: host.makeUuid(), newVersion: Number(newVersion || latestVersion || currentVersion) });
-      setTimeout(finish, 600);
+      entry = { reqId: reqId, resolve: finish, timer: setTimeout(finish, 600) };
+      pendingBeforeReload = entry;
+      postToFrame("host.before_reload", {
+        reqId: reqId,
+        newVersion: Number(newVersion || latestVersion || currentVersion),
+      });
     });
   }
 
   function handleRenderFailure(message) {
     setHostState("DIRTY");
-    setRenderError(message);
+    chrome.setRenderError(message);
     host.showToast(message, "error");
-    if (manualReloadRequired && els.updateBanner) els.updateBanner.hidden = false;
+    if (manualReloadRequired) chrome.showUpdateBanner();
   }
 
-  async function loadArtifactFrame(version, opts) {
-    var seq = ++loadSeq;
-    var explicit = Boolean(opts && opts.explicit);
-    cancelPendingActivityQuery();
-    syncController.onNewGeneration(seq);
-    pendingBootUpdateVersion = null;
-    deferredStateUpdate = false;
-    setHostState("BOOTING");
-    setRenderError("");
-    if (els.conflictBanner) els.conflictBanner.hidden = true;
-    await notifyBeforeReload(pendingUpdateVersion || currentVersion);
-    if (seq !== loadSeq) return;
-    invalidateFrame("loading_new_version");
-
-    viewingVersion = String(version || "latest");
-    renderStartReqSeq = syncController.nextRequestSeq();
-    var res = await apiJson(
-      "/render?version=" + encodeURIComponent(viewingVersion) + "&theme=" + encodeURIComponent(host.getTheme()),
-      { method: "GET" }
-    );
-    if (seq !== loadSeq) return;
-    if (res.networkError) return handleRenderFailure("Network error while loading artifact.");
-    if (!res.ok) {
-      if (res.status === 401) { window.location.href = "/login"; return; }
-      return handleRenderFailure("Failed to load artifact (HTTP " + res.status + ").");
-    }
-    var data = res.data;
-    if (!data) return handleRenderFailure("Invalid server response while loading artifact.");
-
+  function installRenderedFrame(data, explicit) {
     frameNonce = String(data.frame_nonce || "");
     hostNonce = String(data.host_nonce || "");
     var installedVersion = Number(data.rendered_version || (data.artifact && data.artifact.version) || 1);
     currentVersion = installedVersion;
     currentRevision = Number(data.state_revision || 0);
     initialMedia = Array.isArray(data.media) ? data.media : [];
-    initialTokenInfo = extractTokenInfo(data);
+    initialTokenInfo = ui.extractTokenInfo(data);
     renderStreamCursor = typeof data.stream_cursor === "number" ? data.stream_cursor : 0;
 
     if ((pendingUpdateVersion !== null && installedVersion >= pendingUpdateVersion) || (pendingUpdateVersion === null && explicit)) {
       manualReloadRequired = false;
       pendingUpdateVersion = null;
-      if (els.updateBanner) els.updateBanner.hidden = true;
+      chrome.hideUpdateBanner();
     }
 
-    updateSummaryChrome(data.artifact, data.latest_delivery);
+    syncSummary(data.artifact, data.latest_delivery);
     if (latestVersion > installedVersion) recordBootUpdate(latestVersion);
     if (typeof data.stream_cursor === "number" && viewerSse) viewerSse.setCursor(data.stream_cursor);
 
@@ -428,6 +315,37 @@
       els.iframe.setAttribute("referrerpolicy", "no-referrer");
       els.iframe.srcdoc = String(data.srcdoc || "");
     }
+  }
+
+  function loadArtifactFrame(version, opts) {
+    var seq = ++loadSeq;
+    var explicit = Boolean(opts && opts.explicit);
+    cancelPendingActivityQuery();
+    syncController.onNewGeneration(seq);
+    pendingBootUpdateVersion = null;
+    deferredStateUpdate = false;
+    setHostState("BOOTING");
+    chrome.setRenderError("");
+    chrome.setConflictVisible(false);
+
+    return notifyBeforeReload(pendingUpdateVersion || currentVersion).then(function () {
+      if (seq !== loadSeq) return;
+      invalidateFrame("loading_new_version");
+      viewingVersion = String(version || "latest");
+      renderStartReqSeq = syncController.nextRequestSeq();
+      var url = "/render?version=" + encodeURIComponent(viewingVersion) + "&theme=" + encodeURIComponent(host.getTheme());
+      return api.json(url, { method: "GET" }).then(function (res) {
+        if (seq !== loadSeq) return;
+        if (res.networkError) { handleRenderFailure("Network error while loading artifact."); return; }
+        if (!res.ok) {
+          if (res.status === 401) { window.location.href = "/login"; return; }
+          handleRenderFailure("Failed to load artifact (HTTP " + res.status + ").");
+          return;
+        }
+        if (!res.data) { handleRenderFailure("Invalid server response while loading artifact."); return; }
+        installRenderedFrame(res.data, explicit);
+      });
+    });
   }
 
   if (els.iframe) {
@@ -542,13 +460,13 @@
     }
     if (res.status === 409) {
       setHostState("CONFLICT");
-      if (els.conflictBanner) els.conflictBanner.hidden = false;
-      respondToFrame(reqId, false, errDetails(res, "STATE_CONFLICT", "State conflict"));
+      chrome.setConflictVisible(true);
+      respondToFrame(reqId, false, ui.errDetails(res, "STATE_CONFLICT", "State conflict"));
       return true;
     }
     if (!res.ok) {
       if (remainingSaves === 0 && lifecycleState !== "CONFLICT") setHostState("DIRTY");
-      var info = errDetails(res, fallbackCode, fallbackMsg);
+      var info = ui.errDetails(res, fallbackCode, fallbackMsg);
       respondToFrame(reqId, false, info);
       if (toast) host.showToast(info.error, "error");
       return true;
@@ -556,32 +474,33 @@
     return false;
   }
 
-  async function executeSaveState(reqId, msg) {
+  function executeSaveState(reqId, msg) {
     var opLoadSeq = loadSeq;
     savesInFlight += 1;
     setHostState("SAVING");
     var isMerge = msg.merge !== false;
     var mutationId = host.makeUuid();
-    recordMutationId(mutationId);
+    mutations.record(mutationId);
     var body = {
-      expected_revision: numOrDefault(msg.expectedRevision, currentRevision),
+      expected_revision: ui.numOrDefault(msg.expectedRevision, currentRevision),
       artifact_version: currentVersion,
       mutation_id: mutationId,
     };
     var dataObj = msg.data && typeof msg.data === "object" ? msg.data : {};
     if (isMerge) body.patch = dataObj; else body.state = dataObj;
 
-    var res = await apiJson("/state", { method: isMerge ? "PATCH" : "PUT", body: JSON.stringify(body) });
-    if (opLoadSeq !== loadSeq) return;
-    savesInFlight = Math.max(0, savesInFlight - 1);
-    if (handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false, savesInFlight)) return;
+    return api.json("/state", { method: isMerge ? "PATCH" : "PUT", body: JSON.stringify(body) }).then(function (res) {
+      if (opLoadSeq !== loadSeq) return;
+      savesInFlight = Math.max(0, savesInFlight - 1);
+      if (handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false, savesInFlight)) return;
 
-    var serverRev = numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
-    currentRevision = Math.max(currentRevision, serverRev);
-    if (savesInFlight === 0 && lifecycleState === "SAVING") setHostState("CLEAN");
-    var authState = res.data && res.data.state && typeof res.data.state === "object" ? res.data.state
-      : (res.data && res.data.draft_state && typeof res.data.draft_state === "object" ? res.data.draft_state : undefined);
-    respondToFrame(reqId, true, { stateRevision: currentRevision, state: authState, result: { stateRevision: currentRevision } });
+      var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
+      currentRevision = Math.max(currentRevision, serverRev);
+      if (savesInFlight === 0 && lifecycleState === "SAVING") setHostState("CLEAN");
+      var authState = res.data && res.data.state && typeof res.data.state === "object" ? res.data.state
+        : (res.data && res.data.draft_state && typeof res.data.draft_state === "object" ? res.data.draft_state : undefined);
+      respondToFrame(reqId, true, { stateRevision: currentRevision, state: authState, result: { stateRevision: currentRevision } });
+    });
   }
 
   function settleSubmit(opLoadSeq) {
@@ -592,7 +511,7 @@
     if (deferred !== null) handleVersionUpdate(deferred, { fromSettledSubmit: true });
   }
 
-  async function executeSubmitEvent(reqId, msg) {
+  function executeSubmitEvent(reqId, msg) {
     var opLoadSeq = loadSeq;
     submitInFlight = true;
     submitExemptActive = false;
@@ -601,52 +520,53 @@
     submitFrameInteractionGen = frameInteractionGen;
     setHostState("SAVING");
     var clientEventId = host.makeUuid();
-    recordMutationId(clientEventId);
+    mutations.record(clientEventId);
     var body = {
       event_type: "user_submit",
       action: String(msg.action || "submit"),
       payload: msg.payload && typeof msg.payload === "object" ? msg.payload : {},
       state: msg.state && typeof msg.state === "object" ? msg.state : {},
-      expected_revision: numOrDefault(msg.expectedRevision, currentRevision),
+      expected_revision: ui.numOrDefault(msg.expectedRevision, currentRevision),
       artifact_version: currentVersion,
       client_event_id: clientEventId,
     };
-    var res = await apiJson("/events", { method: "POST", body: JSON.stringify(body) });
-    if (opLoadSeq !== loadSeq) return;
-    if (handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true, savesInFlight)) {
-      submitExemptActive = false;
-      settleSubmit(opLoadSeq);
-      return;
-    }
-    var serverRev = numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
-    currentRevision = Math.max(currentRevision, serverRev);
-    if (savesInFlight === 0 && lifecycleState === "SAVING") setHostState("CLEAN");
-    submitExemptActive = (hostInteractionGen === submitHostInteractionGen && frameInteractionGen === submitFrameInteractionGen);
-    host.showToast("Sent to agent.", "success");
-    respondToFrame(reqId, true, {
-      stateRevision: currentRevision,
-      state: msg.state && typeof msg.state === "object" ? msg.state : undefined,
-      result: {
-        eventId: res.data && res.data.event_id,
-        deliveryId: res.data && res.data.delivery_id,
+    return api.json("/events", { method: "POST", body: JSON.stringify(body) }).then(function (res) {
+      if (opLoadSeq !== loadSeq) return;
+      if (handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true, savesInFlight)) {
+        submitExemptActive = false;
+        settleSubmit(opLoadSeq);
+        return;
+      }
+      var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
+      currentRevision = Math.max(currentRevision, serverRev);
+      if (savesInFlight === 0 && lifecycleState === "SAVING") setHostState("CLEAN");
+      submitExemptActive = (hostInteractionGen === submitHostInteractionGen && frameInteractionGen === submitFrameInteractionGen);
+      host.showToast("Sent to agent.", "success");
+      respondToFrame(reqId, true, {
         stateRevision: currentRevision,
-        workflowStatus: res.data && res.data.workflow_status,
-      },
+        state: msg.state && typeof msg.state === "object" ? msg.state : undefined,
+        result: {
+          eventId: res.data && res.data.event_id,
+          deliveryId: res.data && res.data.delivery_id,
+          stateRevision: currentRevision,
+          workflowStatus: res.data && res.data.workflow_status,
+        },
+      });
+      settleSubmit(opLoadSeq);
+      refreshMetadata();
     });
-    settleSubmit(opLoadSeq);
-    refreshMetadata();
   }
 
   function cancelPendingSubmit() {
     if (!pendingSubmit) return;
     var cur = pendingSubmit;
     pendingSubmit = null;
-    if (els.confirmBanner) els.confirmBanner.hidden = true;
+    chrome.hideConfirmBanner();
     respondToFrame(cur.reqId, false, { code: "USER_CANCELLED", error: "Submission cancelled by user in host confirmation bar" });
   }
 
   function requestSubmitConfirmation(reqId, msg) {
-    if (pushMode === "debounced_live" || Boolean(els.autoConfirm && els.autoConfirm.checked)) {
+    if (pushMode === "debounced_live" || chrome.isAutoConfirmChecked()) {
       executeSubmitEvent(reqId, msg);
       return;
     }
@@ -655,59 +575,44 @@
       return;
     }
     pendingSubmit = { reqId: reqId, msg: Object.assign({}, msg), openedRevision: currentRevision };
-    if (els.confirmBanner && els.confirmText) {
-      els.confirmText.textContent = "Confirm send to agent (action: " + String(msg.action || "submit") + ")?";
-      els.confirmBanner.hidden = false;
-      if (els.confirmSend && typeof els.confirmSend.focus === "function") els.confirmSend.focus();
-    }
+    chrome.showConfirmBanner(msg.action);
   }
 
-  if (els.confirmSend) {
-    els.confirmSend.addEventListener("click", async function () {
-      if (!pendingSubmit) return;
-      var cur = pendingSubmit;
-      if (currentRevision !== cur.openedRevision) {
-        if (els.confirmText) {
-          els.confirmText.textContent = "Draft state changed (rev " + cur.openedRevision + " → " + currentRevision + "). Refreshing latest state — click Confirm send again to submit.";
-        }
-        try {
-          var fresh = await refreshStateFromServer();
+  function handleConfirmSendClick() {
+    if (!pendingSubmit) return;
+    var cur = pendingSubmit;
+    if (currentRevision !== cur.openedRevision) {
+      chrome.setConfirmText(
+        "Draft state changed (rev " + cur.openedRevision + " → " + currentRevision + "). Refreshing latest state — click Confirm send again to submit."
+      );
+      refreshStateFromServer().then(
+        function (fresh) {
           if (fresh && pendingSubmit === cur) {
             cur.openedRevision = fresh.stateRevision;
             cur.msg.expectedRevision = fresh.stateRevision;
             if (fresh.state && typeof fresh.state === "object") cur.msg.state = fresh.state;
           }
-        } catch (_err) { /* Keep banner open so user can retry or cancel. */ }
-        return;
-      }
-      pendingSubmit = null;
-      if (els.confirmBanner) els.confirmBanner.hidden = true;
-      executeSubmitEvent(cur.reqId, cur.msg);
-    });
+        },
+        function () { /* Keep banner open so user can retry or cancel. */ }
+      );
+      return;
+    }
+    pendingSubmit = null;
+    chrome.hideConfirmBanner();
+    executeSubmitEvent(cur.reqId, cur.msg);
   }
 
+  if (els.confirmSend) els.confirmSend.addEventListener("click", handleConfirmSendClick);
   if (els.confirmCancel) els.confirmCancel.addEventListener("click", cancelPendingSubmit);
-  if (els.dismissReply) {
-    els.dismissReply.addEventListener("click", function () {
-      if (els.replyText) dismissedReplyText = els.replyText.textContent || "";
-      if (els.replyBanner) els.replyBanner.hidden = true;
-    });
-  }
+  if (els.dismissReply) els.dismissReply.addEventListener("click", chrome.dismissReply);
   if (els.reloadBtn) els.reloadBtn.addEventListener("click", function () { loadArtifactFrame("latest", { explicit: true }); });
   if (els.conflictReload) els.conflictReload.addEventListener("click", function () { loadArtifactFrame(viewingVersion, { explicit: true }); });
   if (els.renderRetry) els.renderRetry.addEventListener("click", function () { loadArtifactFrame(viewingVersion, { explicit: true }); });
 
-  async function runAction(suffix, opts, label, onSuccess) {
-    var res = await apiJson(suffix, opts);
-    if (res.networkError) { host.showToast(label + " failed (network error).", "error"); return; }
-    if (!res.ok) { host.showToast(label + " failed (HTTP " + res.status + ")", "error"); return; }
-    onSuccess();
-  }
-
   if (els.retryBtn) {
     els.retryBtn.addEventListener("click", function () {
       if (!latestDelivery || !latestDelivery.delivery_id) return;
-      runAction("/retry-delivery", {
+      api.runAction("/retry-delivery", {
         method: "POST",
         body: JSON.stringify({ delivery_id: latestDelivery.delivery_id, confirm_uncertain: latestDelivery.status === "uncertain" }),
       }, "Retry", function () { host.showToast("Delivery re-queued.", "success"); refreshMetadata(); });
@@ -715,18 +620,18 @@
   }
 
   function handleArchiveClick() {
-    closeMobileMenu();
-    var currentlyArchived = Boolean(els.archiveBtn && els.archiveBtn.dataset.archived === "1");
-    runAction("/archive", { method: "POST", body: JSON.stringify({ archived: !currentlyArchived }) }, "Archive update", function () {
+    chrome.closeMobileMenu();
+    var currentlyArchived = chrome.isArchived();
+    api.runAction("/archive", { method: "POST", body: JSON.stringify({ archived: !currentlyArchived }) }, "Archive update", function () {
       host.showToast(currentlyArchived ? "Artifact unarchived." : "Artifact archived.", "info");
       refreshMetadata();
     });
   }
 
   function handleDeleteClick() {
-    closeMobileMenu();
+    chrome.closeMobileMenu();
     if (!window.confirm("Delete this artifact permanently?")) return;
-    runAction("", { method: "DELETE" }, "Delete", function () { window.location.href = "/"; });
+    api.runAction("", { method: "DELETE" }, "Delete", function () { window.location.href = "/"; });
   }
 
   if (els.archiveBtn) els.archiveBtn.addEventListener("click", handleArchiveClick);
@@ -736,25 +641,21 @@
 
   if (els.moreMenuBtn && els.mobileMenu) {
     els.moreMenuBtn.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      var open = els.mobileMenu.hidden;
-      els.mobileMenu.hidden = !open;
-      els.moreMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      chrome.toggleMobileMenu();
     });
   }
 
   document.addEventListener("keydown", function (ev) {
     noteHostInteraction();
     if (ev.key !== "Escape" || (lightbox && lightbox.isOpen())) return;
-    if (els.mobileMenu && !els.mobileMenu.hidden) closeMobileMenu();
+    if (chrome.isMobileMenuOpen()) chrome.closeMobileMenu();
     if (pendingSubmit) cancelPendingSubmit();
   });
 
   document.addEventListener("pointerdown", function (ev) {
     noteHostInteraction();
-    if (els.mobileMenu && !els.mobileMenu.hidden && !els.mobileMenu.contains(ev.target) && ev.target !== els.moreMenuBtn) {
-      closeMobileMenu();
-    }
+    if (chrome.isClickOutsideMobileMenu(ev.target)) chrome.closeMobileMenu();
   });
 
   function onBridgeReady() {
@@ -765,8 +666,8 @@
       startReqSeq: renderStartReqSeq,
       streamCursor: renderStreamCursor,
     });
-    if (manualReloadRequired && els.updateBanner) {
-      els.updateBanner.hidden = false;
+    if (manualReloadRequired) {
+      chrome.showUpdateBanner();
     } else if (pendingBootUpdateVersion !== null && pendingBootUpdateVersion > currentVersion) {
       var bootVer = pendingBootUpdateVersion;
       pendingBootUpdateVersion = null;
@@ -778,39 +679,47 @@
     }
   }
 
+  function handleBridgeDirty(data) {
+    if (data.dirty && (lifecycleState === "CLEAN" || lifecycleState === "DIRTY" || lifecycleState === "UPDATE_AVAILABLE")) {
+      setHostState("DIRTY");
+    } else if (!data.dirty && lifecycleState === "DIRTY") {
+      setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
+    }
+  }
+
+  function handleBridgeActivityReply(data) {
+    recordFrameActivity(data);
+    if (pendingActivityQuery && data.reqId === pendingActivityQuery.reqId) {
+      clearTimeout(pendingActivityQuery.timer);
+      pendingActivityQuery.finalize();
+    }
+  }
+
+  function handleBeforeReloadAck(data) {
+    if (!pendingBeforeReload) return;
+    var ackReqId = typeof data.reqId === "string" ? data.reqId : "";
+    if (!ackReqId || ackReqId !== pendingBeforeReload.reqId) return;
+    resolvePendingBeforeReload();
+  }
+
+  var bridgeHandlers = Object.create(null);
+  bridgeHandlers["bridge.ready"] = onBridgeReady;
+  bridgeHandlers["bridge.dirty"] = handleBridgeDirty;
+  bridgeHandlers["bridge.activity"] = recordFrameActivity;
+  bridgeHandlers["bridge.activity_reply"] = handleBridgeActivityReply;
+  bridgeHandlers["bridge.notify"] = function (data) { host.showToast(data.message, data.level); };
+  bridgeHandlers["bridge.save_state"] = function (data) { executeSaveState(data.reqId, data); };
+  bridgeHandlers["bridge.submit"] = function (data) { requestSubmitConfirmation(data.reqId, data); };
+  bridgeHandlers["bridge.open_lightbox"] = function (data) {
+    if (lightbox) lightbox.open({ items: data.items, index: data.index });
+  };
+  bridgeHandlers["media.refresh_token"] = function (data) { executeRefreshMediaToken(data.reqId); };
+  bridgeHandlers["bridge.before_reload_ack"] = handleBeforeReloadAck;
+
   function handleBridgeMessage(data) {
     var type = String(data.type || "");
-    if (type === "bridge.ready") {
-      onBridgeReady();
-    } else if (type === "bridge.dirty") {
-      if (data.dirty && (lifecycleState === "CLEAN" || lifecycleState === "DIRTY" || lifecycleState === "UPDATE_AVAILABLE")) {
-        setHostState("DIRTY");
-      } else if (!data.dirty && lifecycleState === "DIRTY") {
-        setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
-      }
-    } else if (type === "bridge.activity") {
-      recordFrameActivity(data);
-    } else if (type === "bridge.activity_reply") {
-      recordFrameActivity(data);
-      if (pendingActivityQuery && data.reqId === pendingActivityQuery.reqId) {
-        clearTimeout(pendingActivityQuery.timer);
-        pendingActivityQuery.finalize();
-      }
-    } else if (type === "bridge.notify") {
-      host.showToast(data.message, data.level);
-    } else if (type === "bridge.save_state") {
-      executeSaveState(data.reqId, data);
-    } else if (type === "bridge.submit") {
-      requestSubmitConfirmation(data.reqId, data);
-    } else if (type === "bridge.open_lightbox" && lightbox) {
-      lightbox.open({ items: data.items, index: data.index });
-    } else if (type === "media.refresh_token") {
-      executeRefreshMediaToken(data.reqId);
-    } else if (type === "bridge.before_reload_ack" && beforeReloadAckResolver) {
-      var finishAck = beforeReloadAckResolver;
-      beforeReloadAckResolver = null;
-      finishAck();
-    }
+    if (!Object.prototype.hasOwnProperty.call(bridgeHandlers, type)) return;
+    bridgeHandlers[type](data);
   }
 
   window.addEventListener("message", function (event) {
@@ -832,104 +741,119 @@
     handleBridgeMessage(check.data);
   });
 
-  async function executeRefreshMediaToken(reqId) {
+  function executeRefreshMediaToken(reqId) {
     var opLoadSeq = loadSeq;
-    var res = await apiJson("/media-token", { method: "POST", body: "{}" });
-    if (opLoadSeq !== loadSeq) return;
-    if (res.networkError) {
-      postToFrame("host.media_token", { reqId: reqId || "", ok: false, error: "Network error while refreshing media token" });
-      return;
-    }
-    if (!res.ok) {
-      postToFrame("host.media_token", { reqId: reqId || "", ok: false, error: "Failed to refresh media token (HTTP " + res.status + ")" });
-      return;
-    }
-    var tok = String((res.data && res.data.media_token) || "");
-    var exp = res.data && res.data.media_token_expires_at ? res.data.media_token_expires_at : null;
-    var accepted = syncController.acceptTokenCandidate(tok, exp);
-    if (accepted) {
-      postToFrame("host.media_token", { reqId: reqId || "", ok: true, mediaToken: accepted.mediaToken, expiresAt: accepted.expiresAt });
-    } else if (reqId) {
-      postToFrame("host.media_token", {
-        reqId: reqId,
-        ok: true,
-        mediaToken: syncController.getMediaToken(),
-        expiresAt: syncController.getMediaTokenExpiresAt() || null,
-      });
-    }
+    return api.json("/media-token", { method: "POST", body: "{}" }).then(function (res) {
+      if (opLoadSeq !== loadSeq) return;
+      if (res.networkError) {
+        postToFrame("host.media_token", { reqId: reqId || "", ok: false, error: "Network error while refreshing media token" });
+        return;
+      }
+      if (!res.ok) {
+        postToFrame("host.media_token", { reqId: reqId || "", ok: false, error: "Failed to refresh media token (HTTP " + res.status + ")" });
+        return;
+      }
+      var tok = String((res.data && res.data.media_token) || "");
+      var exp = res.data && res.data.media_token_expires_at ? res.data.media_token_expires_at : null;
+      var accepted = syncController.acceptTokenCandidate(tok, exp);
+      if (accepted) {
+        postToFrame("host.media_token", { reqId: reqId || "", ok: true, mediaToken: accepted.mediaToken, expiresAt: accepted.expiresAt });
+      } else if (reqId) {
+        postToFrame("host.media_token", {
+          reqId: reqId,
+          ok: true,
+          mediaToken: syncController.getMediaToken(),
+          expiresAt: syncController.getMediaTokenExpiresAt() || null,
+        });
+      }
+    });
   }
 
-  async function refreshMetadata() {
+  function refreshMetadata() {
     var opLoadSeq = loadSeq;
     var startReqSeq = syncController.nextRequestSeq();
-    var res = await apiJson("/meta", { method: "GET" });
-    if (!res.ok || !res.data || opLoadSeq !== loadSeq) return;
-    applyMetaPayload(res.data);
-    syncController.applyMetaSnapshot(res.data, startReqSeq);
+    return api.json("/meta", { method: "GET" }).then(function (res) {
+      if (!res.ok || !res.data || opLoadSeq !== loadSeq) return false;
+      return syncController.applyMetaSnapshot(res.data, startReqSeq);
+    });
   }
 
-  async function refreshStateFromServer(opts) {
+  function refreshStateFromServer(opts) {
     var opLoadSeq = loadSeq;
-    var res = await apiJson("/state", { method: "GET" });
-    if (!res.ok || !res.data || opLoadSeq !== loadSeq) return null;
-    return reconcileRemoteState(res.data, opts);
+    return api.json("/state", { method: "GET" }).then(function (res) {
+      if (!res.ok || !res.data || opLoadSeq !== loadSeq) return null;
+      return reconcileRemoteState(res.data, opts);
+    });
   }
 
-  function handleSseChange(evName, data) {
-    var payload = (data && data.payload) || {};
-    if (evName === "artifact.media_changed") {
-      syncController.notifyMediaChanged({ action: payload.action || null, mediaId: payload.media_id || null });
-    } else if (evName === "artifact.replied") {
-      var replyMsg = payload.message || "";
-      if (replyMsg) showReplyBanner(replyMsg);
-      postToFrame("host.message", {
-        payload: {
-          type: "agent_reply",
-          message: replyMsg,
-          status: payload.status || payload.workflow_status || "replied",
-          hostData: payload.host_data !== undefined ? payload.host_data : null,
-          artifactVersion: Number(payload.version || currentVersion || 1),
-          timestamp: Number(data.created_at_ms || Date.now()),
-        },
-      });
-      refreshMetadata();
-    } else if (evName === "artifact.updated") {
-      var nextVer = Number(payload.version || 0);
-      if (nextVer > 0 && (currentVersion === 0 || lifecycleState === "BOOTING")) {
-        recordBootUpdate(nextVer);
-      } else if (nextVer > currentVersion && currentVersion > 0) {
-        handleVersionUpdate(nextVer);
-      } else {
-        refreshMetadata();
-      }
-    } else if (evName === "artifact.state_changed") {
-      if (isSelfMutation(payload.mutation_id)) return;
-      var nextRev = typeof payload.state_revision === "number" ? payload.state_revision : null;
-      if (nextRev !== null && nextRev > currentRevision) refreshStateFromServer({ onlyIfNewer: true });
-    } else if (evName === "artifact.deleted") {
-      host.showToast("This artifact was deleted.", "warn");
-      window.location.href = "/";
+  function handleSseReplied(payload, data) {
+    var replyMsg = payload.message || "";
+    if (replyMsg) chrome.showReplyBanner(replyMsg);
+    postToFrame("host.message", {
+      payload: {
+        type: "agent_reply",
+        message: replyMsg,
+        status: payload.status || payload.workflow_status || "replied",
+        hostData: payload.host_data !== undefined ? payload.host_data : null,
+        artifactVersion: Number(payload.version || currentVersion || 1),
+        timestamp: Number(data.created_at_ms || Date.now()),
+      },
+    });
+    refreshMetadata();
+  }
+
+  function handleSseUpdated(payload) {
+    var nextVer = Number(payload.version || 0);
+    if (nextVer > 0 && (currentVersion === 0 || lifecycleState === "BOOTING")) {
+      recordBootUpdate(nextVer);
+    } else if (nextVer > currentVersion && currentVersion > 0) {
+      handleVersionUpdate(nextVer);
     } else {
       refreshMetadata();
     }
   }
 
+  function handleSseStateChanged(payload) {
+    if (mutations.isSelf(payload.mutation_id)) return;
+    var nextRev = typeof payload.state_revision === "number" ? payload.state_revision : null;
+    if (nextRev !== null && nextRev > currentRevision) refreshStateFromServer({ onlyIfNewer: true });
+  }
+
+  var sseHandlers = Object.create(null);
+  sseHandlers["artifact.media_changed"] = function (payload) {
+    syncController.notifyMediaChanged({ action: payload.action || null, mediaId: payload.media_id || null });
+  };
+  sseHandlers["artifact.replied"] = handleSseReplied;
+  sseHandlers["artifact.updated"] = handleSseUpdated;
+  sseHandlers["artifact.state_changed"] = handleSseStateChanged;
+  sseHandlers["artifact.deleted"] = function () {
+    host.showToast("This artifact was deleted.", "warn");
+    window.location.href = "/";
+  };
+
+  function handleSseChange(evName, data) {
+    var key = String(evName || "");
+    var payload = (data && data.payload) || {};
+    if (Object.prototype.hasOwnProperty.call(sseHandlers, key)) {
+      sseHandlers[key](payload, data);
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(Object.prototype, key)) return;
+    refreshMetadata();
+  }
+
   viewerSse = host.createSseManager("/api/v1/browser/stream?artifact_id=" + encodeURIComponent(artifactId), {
     initialCursor: Number(host.cfg.streamCursor || 0),
     staleHeartbeatMs: Number(host.cfg.staleHeartbeatMs || 0) || undefined,
-    onOpen: function () { setConnBadge(true, "Live"); },
-    onHeartbeat: function () { setConnBadge(true, "Live"); },
-    onError: function () { setConnBadge(false, "Reconnecting"); },
+    onOpen: function () { chrome.setConnBadge(true, "Live"); },
+    onHeartbeat: function () { chrome.setConnBadge(true, "Live"); },
+    onError: function () { chrome.setConnBadge(false, "Reconnecting"); },
     onReset: function () { syncController.scheduleWakeCatchUp(); refreshStateFromServer({ onlyIfNewer: true }); },
     onCatchUp: function () { syncController.scheduleWakeCatchUp(); },
     onPresence: function (data) {
-      setConnBadge(true, "Live");
-      if (!els.bridge) return;
+      chrome.setConnBadge(true, "Live");
       var isOnline = sync.resolveBridgePresence(originClientId, data);
-      if (isOnline !== null) {
-        els.bridge.className = isOnline ? "badge badge-ok" : "badge";
-        els.bridge.textContent = isOnline ? "Bridge online" : "Bridge offline";
-      }
+      if (isOnline !== null) chrome.setBridgeBadge(isOnline);
     },
     onChange: handleSseChange,
   });

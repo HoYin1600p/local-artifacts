@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 
 import aiosqlite
 
@@ -41,6 +42,54 @@ from local_artifacts.server.db.schema import (
     NackDeliveryResult,
     _artifact_url,
 )
+from local_artifacts.server.db.tx_helpers import update_latest_artifact_delivery
+
+
+@dataclass(frozen=True)
+class _LeaseInfo:
+    """Internal lease metadata bundled for constructing a dispatch frame."""
+
+    lease_id: str
+    attempt_num: int
+    expires_at_ms: int
+    deadline_at_ms: int
+    base_url: str
+
+
+def _build_dispatch_frame(row: aiosqlite.Row, lease: _LeaseInfo) -> DeliveryDispatchFrame:
+    """Construct a ``DeliveryDispatchFrame`` from a candidate SQL row and lease timing."""
+    return DeliveryDispatchFrame(
+        delivery_id=row["delivery_id"],
+        lease_id=lease.lease_id,
+        attempt=lease.attempt_num,
+        confirm_generation=int(row["confirm_generation"]),
+        lease_expires_at_ms=lease.expires_at_ms,
+        lease_deadline_at_ms=lease.deadline_at_ms,
+        artifact=DispatchArtifactInfo(
+            artifact_id=row["artifact_id"],
+            title=row["artifact_title"],
+            url=_artifact_url(lease.base_url, row["artifact_id"]),
+            version=int(row["artifact_version"]),
+        ),
+        target=DispatchTargetInfo(
+            binding_id=row["binding_id"],
+            binding_revision=int(row["binding_revision"]),
+            harness=Harness(row["harness"]),
+            session_id=row["current_session_id"],
+            profile=row["binding_profile"],
+            fallback_target=json.loads(row["fallback_target_json"] or "{}"),
+        ),
+        event=DispatchEventInfo(
+            event_id=row["event_id"],
+            seq=int(row["seq"]),
+            event_type=row["event_type"],
+            action=row["event_action"],
+            payload=json.loads(row["event_payload_json"] or "{}"),
+            state_snapshot=json.loads(row["event_state_json"] or "{}"),
+            state_revision=int(row["event_state_revision"]),
+            created_at_ms=int(row["event_created_at_ms"]),
+        ),
+    )
 
 
 class OutboxRepoMixin(BridgeClientsMixin):
@@ -259,13 +308,8 @@ class OutboxRepoMixin(BridgeClientsMixin):
                     """,
                     (delivery_id, lease_id, attempt_num, cid, now_ms, lease_expires_at_ms),
                 )
-                await conn.execute(
-                    """
-                    UPDATE artifacts
-                    SET latest_delivery_status = 'in_flight', updated_at_ms = ?
-                    WHERE artifact_id = ? AND latest_delivery_id = ?
-                    """,
-                    (now_ms, row["artifact_id"], delivery_id),
+                await update_latest_artifact_delivery(
+                    conn, row["artifact_id"], delivery_id, DeliveryStatus.IN_FLIGHT.value, now_ms
                 )
                 changes.append(
                     await self._insert_change(
@@ -282,43 +326,14 @@ class OutboxRepoMixin(BridgeClientsMixin):
                     )
                 )
 
-                dispatches.append(
-                    (
-                        cid,
-                        DeliveryDispatchFrame(
-                            delivery_id=delivery_id,
-                            lease_id=lease_id,
-                            attempt=attempt_num,
-                            confirm_generation=int(row["confirm_generation"]),
-                            lease_expires_at_ms=lease_expires_at_ms,
-                            lease_deadline_at_ms=lease_deadline_at_ms,
-                            artifact=DispatchArtifactInfo(
-                                artifact_id=row["artifact_id"],
-                                title=row["artifact_title"],
-                                url=_artifact_url(base_url, row["artifact_id"]),
-                                version=int(row["artifact_version"]),
-                            ),
-                            target=DispatchTargetInfo(
-                                binding_id=bid,
-                                binding_revision=int(row["binding_revision"]),
-                                harness=Harness(row["harness"]),
-                                session_id=row["current_session_id"],
-                                profile=row["binding_profile"],
-                                fallback_target=json.loads(row["fallback_target_json"] or "{}"),
-                            ),
-                            event=DispatchEventInfo(
-                                event_id=row["event_id"],
-                                seq=int(row["seq"]),
-                                event_type=row["event_type"],
-                                action=row["event_action"],
-                                payload=json.loads(row["event_payload_json"] or "{}"),
-                                state_snapshot=json.loads(row["event_state_json"] or "{}"),
-                                state_revision=int(row["event_state_revision"]),
-                                created_at_ms=int(row["event_created_at_ms"]),
-                            ),
-                        ),
-                    )
+                lease_info = _LeaseInfo(
+                    lease_id=lease_id,
+                    attempt_num=attempt_num,
+                    expires_at_ms=lease_expires_at_ms,
+                    deadline_at_ms=lease_deadline_at_ms,
+                    base_url=base_url,
                 )
+                dispatches.append((cid, _build_dispatch_frame(row, lease_info)))
                 client_credits[cid] -= 1
                 claimed_bindings.add(bid)
 
@@ -391,13 +406,8 @@ class OutboxRepoMixin(BridgeClientsMixin):
                 """,
                 (now_ms, error[:1000], lease_id),
             )
-            await conn.execute(
-                """
-                UPDATE artifacts
-                SET latest_delivery_status = 'queued', updated_at_ms = ?
-                WHERE artifact_id = ? AND latest_delivery_id = ?
-                """,
-                (now_ms, row["artifact_id"], delivery_id),
+            await update_latest_artifact_delivery(
+                conn, row["artifact_id"], delivery_id, DeliveryStatus.QUEUED.value, now_ms
             )
             changes.append(
                 await self._insert_change(
@@ -416,6 +426,71 @@ class OutboxRepoMixin(BridgeClientsMixin):
         self._emit_entries(changes)
         return True
 
+    async def _fail_or_expire_inflight_rows(
+        self,
+        conn: aiosqlite.Connection,
+        rows: list[aiosqlite.Row],
+        reason: str,
+        now_ms: int,
+    ) -> tuple[list[str], list[ChangeLogEntry]]:
+        """Transition in_flight delivery rows to retry_scheduled or dead_letter."""
+        affected: list[str] = []
+        changes: list[ChangeLogEntry] = []
+        bounded_reason = reason[:1000]
+        for row in rows:
+            did = str(row["delivery_id"])
+            attempt_count = int(row["attempt_count"])
+            max_attempts = int(row["max_attempts"])
+            if attempt_count < max_attempts:
+                new_status = DeliveryStatus.RETRY_SCHEDULED.value
+                next_attempt = now_ms + self._compute_backoff_ms(attempt_count)
+            else:
+                new_status = DeliveryStatus.DEAD_LETTER.value
+                next_attempt = now_ms
+
+            await conn.execute(
+                """
+                UPDATE deliveries
+                SET status = ?,
+                    lease_id = NULL,
+                    last_error = ?,
+                    next_attempt_at_ms = ?,
+                    updated_at_ms = ?
+                WHERE delivery_id = ? AND status = 'in_flight'
+                """,
+                (new_status, bounded_reason, next_attempt, now_ms, did),
+            )
+            if row["lease_id"]:
+                await conn.execute(
+                    """
+                    UPDATE delivery_attempts
+                    SET completed_at_ms = COALESCE(completed_at_ms, ?),
+                        outcome = COALESCE(outcome, ?),
+                        error = COALESCE(error, ?)
+                    WHERE lease_id = ?
+                    """,
+                    (now_ms, reason, bounded_reason, row["lease_id"]),
+                )
+            await update_latest_artifact_delivery(
+                conn, row["artifact_id"], did, new_status, now_ms
+            )
+            changes.append(
+                await self._insert_change(
+                    conn,
+                    row["artifact_id"],
+                    SSE_DELIVERY_STATUS,
+                    {
+                        "delivery_id": did,
+                        "event_id": row["event_id"],
+                        "status": new_status,
+                        "reason": reason,
+                    },
+                    now_ms,
+                )
+            )
+            affected.append(did)
+        return affected, changes
+
     async def fail_in_flight_leases_for_client(
         self,
         client_id: str,
@@ -423,8 +498,6 @@ class OutboxRepoMixin(BridgeClientsMixin):
         reason: str = "credential_rotated",
     ) -> list[str]:
         """Fail all active in_flight leases for a client as retryable (or dead_letter if exhausted)."""
-        affected: list[str] = []
-        changes: list[ChangeLogEntry] = []
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
             cur = await conn.execute(
@@ -436,63 +509,9 @@ class OutboxRepoMixin(BridgeClientsMixin):
                 (client_id,),
             )
             rows = await cur.fetchall()
-            for row in rows:
-                did = str(row["delivery_id"])
-                attempt_count = int(row["attempt_count"])
-                max_attempts = int(row["max_attempts"])
-                if attempt_count < max_attempts:
-                    new_status = DeliveryStatus.RETRY_SCHEDULED.value
-                    next_attempt = now_ms + self._compute_backoff_ms(attempt_count)
-                else:
-                    new_status = DeliveryStatus.DEAD_LETTER.value
-                    next_attempt = now_ms
-
-                await conn.execute(
-                    """
-                    UPDATE deliveries
-                    SET status = ?,
-                        lease_id = NULL,
-                        last_error = ?,
-                        next_attempt_at_ms = ?,
-                        updated_at_ms = ?
-                    WHERE delivery_id = ? AND status = 'in_flight'
-                    """,
-                    (new_status, reason[:1000], next_attempt, now_ms, did),
-                )
-                if row["lease_id"]:
-                    await conn.execute(
-                        """
-                        UPDATE delivery_attempts
-                        SET completed_at_ms = COALESCE(completed_at_ms, ?),
-                            outcome = COALESCE(outcome, ?),
-                            error = COALESCE(error, ?)
-                        WHERE lease_id = ?
-                        """,
-                        (now_ms, reason, reason[:1000], row["lease_id"]),
-                    )
-                await conn.execute(
-                    """
-                    UPDATE artifacts
-                    SET latest_delivery_status = ?, updated_at_ms = ?
-                    WHERE artifact_id = ? AND latest_delivery_id = ?
-                    """,
-                    (new_status, now_ms, row["artifact_id"], did),
-                )
-                changes.append(
-                    await self._insert_change(
-                        conn,
-                        row["artifact_id"],
-                        SSE_DELIVERY_STATUS,
-                        {
-                            "delivery_id": did,
-                            "event_id": row["event_id"],
-                            "status": new_status,
-                            "reason": reason,
-                        },
-                        now_ms,
-                    )
-                )
-                affected.append(did)
+            affected, changes = await self._fail_or_expire_inflight_rows(
+                conn, rows, reason, now_ms
+            )
         if changes:
             self._emit_entries(changes, wake_scheduler=True)
         return affected
@@ -718,13 +737,8 @@ class OutboxRepoMixin(BridgeClientsMixin):
             )
 
             # Never touch lifecycle_status; archived artifacts stay archived on delayed ACK!
-            await conn.execute(
-                """
-                UPDATE artifacts
-                SET latest_delivery_status = ?, updated_at_ms = ?
-                WHERE artifact_id = ? AND latest_delivery_id = ?
-                """,
-                (new_status, now_ms, drow["artifact_id"], delivery_id),
+            await update_latest_artifact_delivery(
+                conn, drow["artifact_id"], delivery_id, new_status, now_ms
             )
 
             final_rev, lineage_conflict = await self._apply_lineage_rotation_in_tx(
@@ -843,13 +857,8 @@ class OutboxRepoMixin(BridgeClientsMixin):
                 """,
                 (now_ms, att_outcome, error[:1000], lease_id),
             )
-            await conn.execute(
-                """
-                UPDATE artifacts
-                SET latest_delivery_status = ?, updated_at_ms = ?
-                WHERE artifact_id = ? AND latest_delivery_id = ?
-                """,
-                (new_status, now_ms, drow["artifact_id"], delivery_id),
+            await update_latest_artifact_delivery(
+                conn, drow["artifact_id"], delivery_id, new_status, now_ms
             )
             changes.append(
                 await self._insert_change(
@@ -876,8 +885,6 @@ class OutboxRepoMixin(BridgeClientsMixin):
 
     async def reclaim_expired_leases(self) -> list[str]:
         """Reclaim all in_flight deliveries whose lease has expired."""
-        reclaimed: list[str] = []
-        changes: list[ChangeLogEntry] = []
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
             cur = await conn.execute(
@@ -889,63 +896,9 @@ class OutboxRepoMixin(BridgeClientsMixin):
                 (now_ms,),
             )
             rows = await cur.fetchall()
-            for row in rows:
-                did = row["delivery_id"]
-                attempt_count = int(row["attempt_count"])
-                max_attempts = int(row["max_attempts"])
-                if attempt_count < max_attempts:
-                    new_status = DeliveryStatus.RETRY_SCHEDULED.value
-                    next_attempt = now_ms + self._compute_backoff_ms(attempt_count)
-                else:
-                    new_status = DeliveryStatus.DEAD_LETTER.value
-                    next_attempt = now_ms
-
-                await conn.execute(
-                    """
-                    UPDATE deliveries
-                    SET status = ?,
-                        lease_id = NULL,
-                        last_error = 'lease_expired',
-                        next_attempt_at_ms = ?,
-                        updated_at_ms = ?
-                    WHERE delivery_id = ? AND status = 'in_flight'
-                    """,
-                    (new_status, next_attempt, now_ms, did),
-                )
-                if row["lease_id"]:
-                    await conn.execute(
-                        """
-                        UPDATE delivery_attempts
-                        SET completed_at_ms = COALESCE(completed_at_ms, ?),
-                            outcome = COALESCE(outcome, 'lease_expired'),
-                            error = COALESCE(error, 'lease_expired')
-                        WHERE lease_id = ?
-                        """,
-                        (now_ms, row["lease_id"]),
-                    )
-                await conn.execute(
-                    """
-                    UPDATE artifacts
-                    SET latest_delivery_status = ?, updated_at_ms = ?
-                    WHERE artifact_id = ? AND latest_delivery_id = ?
-                    """,
-                    (new_status, now_ms, row["artifact_id"], did),
-                )
-                changes.append(
-                    await self._insert_change(
-                        conn,
-                        row["artifact_id"],
-                        SSE_DELIVERY_STATUS,
-                        {
-                            "delivery_id": did,
-                            "event_id": row["event_id"],
-                            "status": new_status,
-                            "reason": "lease_expired",
-                        },
-                        now_ms,
-                    )
-                )
-                reclaimed.append(did)
+            reclaimed, changes = await self._fail_or_expire_inflight_rows(
+                conn, rows, "lease_expired", now_ms
+            )
 
         self._emit_entries(changes)
         return reclaimed

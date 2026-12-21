@@ -237,6 +237,17 @@ async def test_replay_invoking_reconciles_acked_event_as_completed(tmp_path: Pat
         entry = await store.get_delivery("del_crash_acked")
         assert entry is not None
         assert entry.state == LedgerState.COMPLETED
+        assert entry.outcome == WakeOutcome.COMPLETED
+
+        # A second replay MUST still send WakeOutcome.COMPLETED without re-invoking the adapter
+        frame_replay = _make_dispatch("del_crash_acked", event_id="evt_acked", lease_id="lease_3", attempt=3)
+        await dispatcher.dispatch(frame_replay)
+        assert len(adapter.calls) == 0
+        assert len(nacks) == 0
+        assert acks == [
+            ("del_crash_acked", "lease_2", WakeOutcome.COMPLETED),
+            ("del_crash_acked", "lease_3", WakeOutcome.COMPLETED),
+        ]
     finally:
         await store.close()
 

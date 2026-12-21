@@ -21,7 +21,7 @@ from local_artifacts.bridge import discovery as disc_mod
 from local_artifacts.core.config import ClientConfig
 from local_artifacts.core.constants import MEDIA_STREAM_CHUNK_BYTES, ErrorCode, Harness
 from local_artifacts.core.errors import LocalArtifactsError, error_envelope
-from local_artifacts.mcp_client import cli, cli_ops
+from local_artifacts.mcp_client import cli, cli_ops, client_base
 from local_artifacts.mcp_client.client import (
     ArtifactClient,
     SyncArtifactClient,
@@ -29,6 +29,7 @@ from local_artifacts.mcp_client.client import (
     parse_media_spec,
     substitute_media_placeholders,
 )
+from local_artifacts.mcp_client.client_base import _reject_unknown_kwargs
 from local_artifacts.mcp_client.mcp_server import _import_mcp_server, create_mcp_server
 from local_artifacts.mcp_client.session_detect import resolve_session_context
 
@@ -1610,3 +1611,146 @@ def test_cli_media_commands_and_publish_update_flags(
     ) == 0
     capsys.readouterr()
     assert updated_bodies[0]["html"] == '<img src="/media/art_cli/med_cccccccccccccccc">'
+
+
+async def test_client_base_options_unknown_kwargs_zero_retry_and_terminal_failure(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(TypeError, match="bogus"):
+        _reject_unknown_kwargs("demo", {"ok": 1, "bogus": 2}, frozenset({"ok"}))
+
+    # Unknown kwargs rejected by public constructors, from_config, and option-dict helpers
+    with pytest.raises(TypeError):
+        ArtifactClient("https://artifacts.example.ts.net", unknown_opt=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        SyncArtifactClient.from_config(unknown_opt=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="bogus"):
+        ArtifactClient._spec_get_artifact("art_1", {"bogus": 1})  # type: ignore[typeddict-item]
+    with pytest.raises(TypeError, match="bogus"):
+        ArtifactClient._spec_list_artifacts({"bogus": 1})  # type: ignore[typeddict-item]
+    with pytest.raises(TypeError, match="bogus"):
+        ArtifactClient._spec_ack_event("evt_1", {"bogus": 1})  # type: ignore[typeddict-item]
+
+    # Default omission in option-dict spec builders
+    get_spec = ArtifactClient._spec_get_artifact("art_1")
+    assert get_spec.params == {"include_html": "false", "include_events": "true", "events_limit": 20}
+    list_spec = ArtifactClient._spec_list_artifacts()
+    assert list_spec.params == {
+        "lifecycle_status": None,
+        "workflow_status": None,
+        "harness": None,
+        "session_id": None,
+        "limit": 20,
+        "cursor": None,
+    }
+
+    # Zero-delay retries (0.0 must NOT be treated as falsy stop) + terminal transport failure
+    async_attempts = 0
+
+    def always_fail(request: httpx.Request) -> httpx.Response:
+        nonlocal async_attempts
+        async_attempts += 1
+        raise httpx.ConnectError("down", request=request)
+
+    async with ArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(always_fail),
+    ) as client:
+        assert client._next_retry_delay(0) == 0.0
+        assert client._next_retry_delay(1, 503) == 0.0
+        assert client._next_retry_delay(1, 400) is None
+        assert client._next_retry_delay(2) is None
+        with pytest.raises(LocalArtifactsError) as exc_async:
+            await client.health()
+        assert exc_async.value.status_code == 503
+        assert async_attempts == 3
+
+    sync_attempts = 0
+
+    def always_fail_sync(request: httpx.Request) -> httpx.Response:
+        nonlocal sync_attempts
+        sync_attempts += 1
+        raise httpx.ConnectError("down", request=request)
+
+    with SyncArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(always_fail_sync),
+    ) as sclient:
+        with pytest.raises(LocalArtifactsError) as exc_sync:
+            sclient.health()
+        assert exc_sync.value.status_code == 503
+        assert sync_attempts == 3
+
+    # Upload media terminal transport failure & unknown upload options
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"png-bytes")
+    with pytest.raises(TypeError, match="bogus"):
+        ArtifactClient("https://artifacts.example.ts.net")._prepare_upload_target(
+            "art_1", img, {"bogus": 1}  # type: ignore[typeddict-item]
+        )
+
+
+async def test_client_sync_async_local_ack_and_update_with_media_without_html(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acked_calls: list[tuple[str, Path | None]] = []
+    monkeypatch.setattr(
+        client_base,
+        "mark_event_acked_local",
+        lambda event_id, db_path=None: acked_calls.append((event_id, db_path)),
+    )
+
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"pic-bytes")
+    patch_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/media"):
+            return httpx.Response(201, json=_sample_media("art_p", media_id="med_dddddddddddddddd", filename="pic.png"))
+        if request.method == "PATCH" and path == "/api/v1/artifacts/art_p":
+            patch_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json=_sample_summary("art_p", version=2))
+        if request.method == "POST" and path == "/api/v1/artifacts/art_p/reply":
+            return httpx.Response(200, json=_sample_summary("art_p", version=2))
+        if request.method == "POST" and path.endswith("/ack"):
+            return httpx.Response(200, json=_sample_summary("art_p", version=2))
+        return httpx.Response(404)
+
+    db_path = tmp_path / "bridge.db"
+    async with ArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        bridge_db_path=db_path,
+        transport=httpx.MockTransport(handler),
+    ) as aclient:
+        await aclient.update_with_media("art_p", {"title": "No HTML", "ack_event_id": "evt_u_a"}, [str(img)])
+        await aclient.reply("art_p", {"message": "ok", "ack_event_id": "evt_r_a"})
+        await aclient.ack_event("evt_k_a", status="idle")
+
+    with SyncArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        bridge_db_path=db_path,
+        transport=httpx.MockTransport(handler),
+    ) as sclient:
+        sclient.update_with_media("art_p", {"title": "No HTML Sync", "ack_event_id": "evt_u_s"}, [str(img)])
+        sclient.reply("art_p", {"message": "ok", "ack_event_id": "evt_r_s"})
+        sclient.ack_event("evt_k_s", status="idle")
+
+    assert all("html" not in body for body in patch_bodies)
+    assert acked_calls == [
+        ("evt_u_a", db_path),
+        ("evt_r_a", db_path),
+        ("evt_k_a", db_path),
+        ("evt_u_s", db_path),
+        ("evt_r_s", db_path),
+        ("evt_k_s", db_path),
+    ]

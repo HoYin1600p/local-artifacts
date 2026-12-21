@@ -135,25 +135,39 @@ def _validated_artifact_id(artifact_id: str | None) -> str | None:
     return validate_safe_identifier(artifact_id, field_name="artifact_id", allow_empty=False)
 
 
-def sandbox_csp_meta_content(public_origin: str, artifact_id: str | None = None) -> str:
-    """Return the exact strict CSP injected as the first child of iframe ``<head>``."""
+def _build_artifact_csp(
+    public_origin: str,
+    artifact_id: str | None = None,
+    *,
+    parent_doc: bool,
+) -> str:
+    """Build exact CSP string for either the sandboxed iframe meta tag or parent viewer header."""
     origin = origin_of(public_origin)
     vendor = f"{origin}/vendor/"
     safe_aid = _validated_artifact_id(artifact_id)
     media_scope = f" {origin}/media/{safe_aid}/" if safe_aid else ""
+    self_tok = "'self' " if parent_doc else ""
+    self_val = "'self'" if parent_doc else "'none'"
+    ancestors = "frame-ancestors 'none'; " if parent_doc else ""
     return (
-        "default-src 'none'; "
-        f"script-src 'unsafe-inline' {vendor}; "
-        f"style-src 'unsafe-inline' {vendor}; "
-        f"img-src data: blob: {vendor}{media_scope}; "
-        f"font-src data: {vendor}; "
-        f"media-src data: blob:{media_scope}; "
-        "connect-src 'none'; "
-        "frame-src 'none'; "
+        f"default-src {self_val}; "
+        f"script-src {self_tok}'unsafe-inline' {vendor}; "
+        f"style-src {self_tok}'unsafe-inline' {vendor}; "
+        f"img-src {self_tok}data: blob: {vendor}{media_scope}; "
+        f"font-src {self_tok}data: {vendor}; "
+        f"media-src {self_tok}data: blob:{media_scope}; "
+        f"connect-src {self_val}; "
+        f"frame-src {self_val}; "
         "object-src 'none'; "
-        "base-uri 'none'; "
-        "form-action 'none';"
+        f"{ancestors}"
+        f"base-uri {self_val}; "
+        f"form-action {self_val};"
     )
+
+
+def sandbox_csp_meta_content(public_origin: str, artifact_id: str | None = None) -> str:
+    """Return the exact strict CSP injected as the first child of iframe ``<head>``."""
+    return _build_artifact_csp(public_origin, artifact_id, parent_doc=False)
 
 
 def strict_host_csp_header(public_origin: str) -> str:
@@ -187,24 +201,7 @@ def parent_csp_header(public_origin: str, artifact_id: str | None = None) -> str
     Pages without an artifact iframe (``/login``, ``/``) use
     :func:`strict_host_csp_header` without ``'unsafe-inline'``.
     """
-    origin = origin_of(public_origin)
-    vendor = f"{origin}/vendor/"
-    safe_aid = _validated_artifact_id(artifact_id)
-    media_scope = f" {origin}/media/{safe_aid}/" if safe_aid else ""
-    return (
-        "default-src 'self'; "
-        f"script-src 'self' 'unsafe-inline' {vendor}; "
-        f"style-src 'self' 'unsafe-inline' {vendor}; "
-        f"img-src 'self' data: blob: {vendor}{media_scope}; "
-        f"font-src 'self' data: {vendor}; "
-        f"media-src 'self' data: blob:{media_scope}; "
-        "connect-src 'self'; "
-        "frame-src 'self'; "
-        "object-src 'none'; "
-        "frame-ancestors 'none'; "
-        "base-uri 'self'; "
-        "form-action 'self';"
-    )
+    return _build_artifact_csp(public_origin, artifact_id, parent_doc=True)
 
 
 def _format_attr(name: str, value: str | None) -> str:
@@ -276,6 +273,42 @@ def rewrite_media_url(
     return urlunsplit((parsed_origin.scheme, parsed_origin.netloc, path, query, parsed.fragment))
 
 
+def _consume_srcset_separator(value: str, pos: int) -> int:
+    """Advance past ASCII whitespace and commas between ``srcset`` candidates."""
+    n = len(value)
+    while pos < n and (value[pos] in _ASCII_WS or value[pos] == ","):
+        pos += 1
+    return pos
+
+
+def _consume_srcset_url_token(value: str, pos: int) -> tuple[str, int, int]:
+    """Read a ``srcset`` candidate URL token, returning ``(url_token, trailing_commas, next_pos)``."""
+    n = len(value)
+    url_start = pos
+    while pos < n and value[pos] not in _ASCII_WS:
+        pos += 1
+    raw_token = value[url_start:pos]
+    trimmed = raw_token.rstrip(",")
+    return trimmed, len(raw_token) - len(trimmed), pos
+
+
+def _consume_srcset_descriptor(value: str, pos: int) -> int:
+    """Advance through a ``srcset`` descriptor until an unparenthesized comma or EOF."""
+    n = len(value)
+    in_parens = False
+    while pos < n:
+        ch = value[pos]
+        if in_parens:
+            if ch == ")":
+                in_parens = False
+        elif ch == "(":
+            in_parens = True
+        elif ch == ",":
+            break
+        pos += 1
+    return pos
+
+
 def rewrite_srcset(
     value: str,
     public_origin: str,
@@ -292,23 +325,14 @@ def rewrite_srcset(
     changed = False
 
     while pos < n:
-        sep_start = pos
-        while pos < n and (value[pos] in _ASCII_WS or value[pos] == ","):
-            pos += 1
-        if pos > sep_start:
-            out.append(value[sep_start:pos])
+        sep_end = _consume_srcset_separator(value, pos)
+        if sep_end > pos:
+            out.append(value[pos:sep_end])
+        pos = sep_end
         if pos >= n:
             break
 
-        url_start = pos
-        while pos < n and value[pos] not in _ASCII_WS:
-            pos += 1
-        raw_url_token = value[url_start:pos]
-        trailing_commas = 0
-        if raw_url_token.endswith(","):
-            trimmed_token = raw_url_token.rstrip(",")
-            trailing_commas = len(raw_url_token) - len(trimmed_token)
-            raw_url_token = trimmed_token
+        raw_url_token, trailing_commas, pos = _consume_srcset_url_token(value, pos)
         rewritten_url = (
             rewrite_media_url(raw_url_token, public_origin, safe_aid, media_token)
             if raw_url_token
@@ -321,22 +345,10 @@ def rewrite_srcset(
             out.append("," * trailing_commas)
             continue
 
-        # Parse descriptor until unparenthesized comma (WHATWG "in descriptor" / "in parens").
-        desc_start = pos
-        in_parens = False
-        while pos < n:
-            ch = value[pos]
-            if in_parens:
-                if ch == ")":
-                    in_parens = False
-            else:
-                if ch == "(":
-                    in_parens = True
-                elif ch == ",":
-                    break
-            pos += 1
-        if pos > desc_start:
-            out.append(value[desc_start:pos])
+        desc_end = _consume_srcset_descriptor(value, pos)
+        if desc_end > pos:
+            out.append(value[pos:desc_end])
+        pos = desc_end
 
     return "".join(out) if changed else value
 
@@ -529,18 +541,45 @@ class _StructuralArtifactParser(HTMLParser):
             return
         self.body_parts.append(data)
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        low = tag.lower()
+    def _filter_and_rewrite_tag(
+        self,
+        low: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> list[tuple[str, str | None]] | None:
+        """Strip forbidden tags or return rewritten attrs (empty list is kept, ``None`` strips)."""
+        if low in {"base", "plaintext"}:
+            return None
+        if low == "meta" and _should_strip_meta(attrs):
+            return None
+        rewritten, rewrote_vendor = _rewrite_attrs(
+            low,
+            attrs,
+            public_origin=self.public_origin,
+            manifest=self.manifest,
+            used_vendor_aliases=self.used_vendor_aliases,
+            artifact_id=self.artifact_id,
+            media_token=self.media_token,
+        )
+        if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
+            return None
+        return rewritten
+
+    def _handle_structural_starttag(
+        self,
+        low: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> bool:
+        """Handle ``<html>``, ``<head>``, and ``<body>`` open tags; return True if consumed."""
         if low == "html":
             if not self._seen_html:
                 self._seen_html = True
                 self.html_attrs = _sanitize_html_attrs(attrs)
-            return
+            return True
         if low == "head":
             self._head_depth += 1
             if not self._in_body:
                 self._in_head = True
-            return
+            return True
         if low == "body":
             self._in_head = False
             self._head_depth = 0
@@ -548,66 +587,53 @@ class _StructuralArtifactParser(HTMLParser):
             if not self._seen_body:
                 self._seen_body = True
                 self.body_attrs = _strip_id_attr(attrs)
-            return
-        if low in {"base", "plaintext"}:
-            # Always strip <base> (relative URL hijacking) and <plaintext> (unbounded raw-text mode).
-            return
-        if low == "meta" and _should_strip_meta(attrs):
-            return
+            return True
+        return False
 
-        rewritten, rewrote_vendor = _rewrite_attrs(
-            low,
-            attrs,
-            public_origin=self.public_origin,
-            manifest=self.manifest,
-            used_vendor_aliases=self.used_vendor_aliases,
-            artifact_id=self.artifact_id,
-            media_token=self.media_token,
-        )
-        if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
-            return
-
-        serialized = _serialize_start_tag(tag, rewritten, self_closing=False)
-
-        if self._in_head and not self._in_body:
-            if low == "script" and not self._in_foreign_content():
-                self._script_in_head_depth += 1
+    def _emit_head_starttag(self, low: str, serialized: str) -> bool:
+        """Route a start tag encountered while in ``<head>``; return True if handled."""
+        if low == "script" and not self._in_foreign_content():
+            self._script_in_head_depth += 1
+            self._raw_tag_stack.append(low)
+            self.deferred_head_scripts.append(serialized)
+            return True
+        if low in _HEAD_ALLOWED_TAGS:
+            if low in _RAW_TEXT_TAGS and not self._in_foreign_content():
                 self._raw_tag_stack.append(low)
-                self.deferred_head_scripts.append(serialized)
-                return
-            if low in _HEAD_ALLOWED_TAGS:
-                if low in _RAW_TEXT_TAGS and not self._in_foreign_content():
-                    self._raw_tag_stack.append(low)
-                self.head_parts.append(serialized)
-                return
-            # Fragment / malformed HTML placed a body element before </head>; move it to body.
-            self._in_head = False
-            self._in_body = True
+            self.head_parts.append(serialized)
+            return True
+        # Fragment / malformed HTML placed a body element before </head>; move it to body.
+        self._in_head = False
+        self._in_body = True
+        return False
 
+    def _track_body_open_tag(self, low: str) -> None:
         if low in _FOREIGN_ROOT_TAGS:
             self._ns_stack.append(("foreign", low))
         elif low in _HTML_INTEGRATION_TAGS and self._in_foreign_content():
             self._ns_stack.append(("html", low))
         elif low in _RAW_TEXT_TAGS and not self._in_foreign_content():
             self._raw_tag_stack.append(low)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if self._handle_structural_starttag(low, attrs):
+            return
+        rewritten = self._filter_and_rewrite_tag(low, attrs)
+        if rewritten is None:
+            return
+        serialized = _serialize_start_tag(tag, rewritten, self_closing=False)
+        if self._in_head and not self._in_body and self._emit_head_starttag(low, serialized):
+            return
+        self._track_body_open_tag(low)
         self.body_parts.append(serialized)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         low = tag.lower()
-        if low in {"base", "plaintext", "html", "head", "body"}:
+        if low in {"html", "head", "body"}:
             return
-        if low == "meta" and _should_strip_meta(attrs):
-            return
-        rewritten, rewrote_vendor = _rewrite_attrs(
-            low,
-            attrs,
-            public_origin=self.public_origin,
-            manifest=self.manifest,
-            used_vendor_aliases=self.used_vendor_aliases,
-            artifact_id=self.artifact_id,
-            media_token=self.media_token,
-        )
-        if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
+        rewritten = self._filter_and_rewrite_tag(low, attrs)
+        if rewritten is None:
             return
         # HTML5 has no self-closing <script/>; expand it to <script></script>.
         if low == "script" and not self._in_foreign_content():

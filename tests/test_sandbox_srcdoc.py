@@ -1645,3 +1645,90 @@ assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=3000.n
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "ALL_SDK_V1_1_EXT_TESTS_OK" in proc.stdout
+
+
+def test_sandbox_csp_exact_strings_empty_attrs_and_foreign_stack() -> None:
+    """Verify exact byte-for-byte CSP output, empty rewritten attrs, self-closing scripts, and foreign stack."""
+    origin = "https://artifacts.example.ts.net"
+    aid = "art_csp99"
+
+    assert sandbox_csp_meta_content(origin) == (
+        "default-src 'none'; "
+        f"script-src 'unsafe-inline' {origin}/vendor/; "
+        f"style-src 'unsafe-inline' {origin}/vendor/; "
+        f"img-src data: blob: {origin}/vendor/; "
+        f"font-src data: {origin}/vendor/; "
+        "media-src data: blob:; "
+        "connect-src 'none'; "
+        "frame-src 'none'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'none';"
+    )
+    assert sandbox_csp_meta_content(origin, aid) == (
+        "default-src 'none'; "
+        f"script-src 'unsafe-inline' {origin}/vendor/; "
+        f"style-src 'unsafe-inline' {origin}/vendor/; "
+        f"img-src data: blob: {origin}/vendor/ {origin}/media/{aid}/; "
+        f"font-src data: {origin}/vendor/; "
+        f"media-src data: blob: {origin}/media/{aid}/; "
+        "connect-src 'none'; "
+        "frame-src 'none'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'none';"
+    )
+    assert parent_csp_header(origin) == (
+        "default-src 'self'; "
+        f"script-src 'self' 'unsafe-inline' {origin}/vendor/; "
+        f"style-src 'self' 'unsafe-inline' {origin}/vendor/; "
+        f"img-src 'self' data: blob: {origin}/vendor/; "
+        f"font-src 'self' data: {origin}/vendor/; "
+        "media-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "frame-src 'self'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self';"
+    )
+    assert parent_csp_header(origin, aid) == (
+        "default-src 'self'; "
+        f"script-src 'self' 'unsafe-inline' {origin}/vendor/; "
+        f"style-src 'self' 'unsafe-inline' {origin}/vendor/; "
+        f"img-src 'self' data: blob: {origin}/vendor/ {origin}/media/{aid}/; "
+        f"font-src 'self' data: {origin}/vendor/; "
+        f"media-src 'self' data: blob: {origin}/media/{aid}/; "
+        "connect-src 'self'; "
+        "frame-src 'self'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self';"
+    )
+
+    # Empty attribute list [] must NOT be mistaken for None (stripped tag).
+    manifest = load_vendor_manifest()
+    parser = _StructuralArtifactParser(public_origin=origin, manifest=manifest, artifact_id=aid)
+    assert parser._filter_and_rewrite_tag("div", []) == []
+    assert parser._filter_and_rewrite_tag("base", []) is None
+    assert parser._filter_and_rewrite_tag("plaintext", []) is None
+
+    # Self-closing <script/> in body expands to <script></script>.
+    srcdoc_body_sc = assemble_srcdoc(
+        '<div><script src="/vendor/chartjs.js" /></div>',
+        public_origin=origin,
+        artifact_id=aid,
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+    )
+    chart_file = manifest.libraries["chartjs"].filename
+    assert f'<script src="{origin}/vendor/{chart_file}" crossorigin="anonymous"></script>' in srcdoc_body_sc
+
+    # Foreign-content stack tracks <svg> -> <foreignObject> -> HTML -> pop back to foreign.
+    p_fc = _StructuralArtifactParser(public_origin=origin, manifest=manifest, artifact_id=aid)
+    p_fc.feed('<svg><style></style><foreignObject><style>div{color:red}</style></foreignObject><style></style></svg>')
+    p_fc.close()
+    assert not p_fc._in_foreign_content()
+    assert p_fc._ns_stack == []

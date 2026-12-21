@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import aiosqlite
@@ -35,6 +36,30 @@ from local_artifacts.core.protocol import (
 )
 from local_artifacts.core.security import generate_id, rfc7396_merge_patch
 from local_artifacts.server.db.schema import _encode_json_bounded
+from local_artifacts.server.db.tx_helpers import (
+    NewDeliverySpec,
+    NewEventSpec,
+    assert_version_and_revision,
+    fetch_artifact_row,
+    fetch_binding_target,
+    insert_event_row,
+    insert_queued_delivery_row,
+    sync_superseded_workflow_in_tx,
+)
+
+
+@dataclass(frozen=True)
+class _LiveQueueRecordSpec:
+    """Internal spec for finalizing a queued or coalesced debounced live delivery."""
+
+    artifact_id: str
+    delivery_id: str
+    event_id: str
+    event_seq: int
+    coalesce_key: str
+    due_at_ms: int
+    now_ms: int
+    coalesced: bool = False
 
 
 class BrowserStateRepoMixin:
@@ -111,6 +136,58 @@ class BrowserStateRepoMixin:
             )
         return changes
 
+    async def _finalize_live_queue_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        spec: _LiveQueueRecordSpec,
+    ) -> list[ChangeLogEntry]:
+        """Update artifact/state pointers and record change-log entries for a live delivery."""
+        await conn.execute(
+            """
+            UPDATE artifacts
+            SET workflow_status = 'pending_agent',
+                latest_user_event_seq = ?,
+                latest_delivery_id = ?,
+                latest_delivery_status = 'queued',
+                updated_at_ms = ?
+            WHERE artifact_id = ?
+            """,
+            (spec.event_seq, spec.delivery_id, spec.now_ms, spec.artifact_id),
+        )
+        await conn.execute(
+            """
+            UPDATE artifact_state
+            SET debounce_due_at_ms = ?, debounce_dirty = 1
+            WHERE artifact_id = ?
+            """,
+            (spec.due_at_ms, spec.artifact_id),
+        )
+        status_payload: dict[str, Any] = {
+            "delivery_id": spec.delivery_id,
+            "event_id": spec.event_id,
+            "status": DeliveryStatus.QUEUED.value,
+            "next_attempt_at_ms": spec.due_at_ms,
+            "coalesce_key": spec.coalesce_key,
+        }
+        if spec.coalesced:
+            status_payload["coalesced"] = True
+        return [
+            await self._insert_change(
+                conn, spec.artifact_id, SSE_DELIVERY_STATUS, status_payload, spec.now_ms
+            ),
+            await self._insert_change(
+                conn,
+                spec.artifact_id,
+                SSE_ARTIFACT_STATUS_CHANGED,
+                {
+                    "workflow_status": WorkflowStatus.PENDING_AGENT.value,
+                    "latest_delivery_status": DeliveryStatus.QUEUED.value,
+                    "latest_user_event_seq": spec.event_seq,
+                },
+                spec.now_ms,
+            ),
+        ]
+
     async def _schedule_debounced_live_delivery(
         self,
         conn: aiosqlite.Connection,
@@ -176,53 +253,19 @@ class BrowserStateRepoMixin:
                 """,
                 (due_at_ms, now_ms, delivery_id),
             )
-            await conn.execute(
-                """
-                UPDATE artifacts
-                SET workflow_status = 'pending_agent',
-                    latest_user_event_seq = ?,
-                    latest_delivery_id = ?,
-                    latest_delivery_status = 'queued',
-                    updated_at_ms = ?
-                WHERE artifact_id = ?
-                """,
-                (event_seq, delivery_id, now_ms, artifact_id),
-            )
-            await conn.execute(
-                """
-                UPDATE artifact_state
-                SET debounce_due_at_ms = ?, debounce_dirty = 1
-                WHERE artifact_id = ?
-                """,
-                (due_at_ms, artifact_id),
-            )
-            changes.append(
-                await self._insert_change(
+            changes.extend(
+                await self._finalize_live_queue_in_tx(
                     conn,
-                    artifact_id,
-                    SSE_DELIVERY_STATUS,
-                    {
-                        "delivery_id": delivery_id,
-                        "event_id": event_id,
-                        "status": DeliveryStatus.QUEUED.value,
-                        "next_attempt_at_ms": due_at_ms,
-                        "coalesce_key": coalesce_key,
-                        "coalesced": True,
-                    },
-                    now_ms,
-                )
-            )
-            changes.append(
-                await self._insert_change(
-                    conn,
-                    artifact_id,
-                    SSE_ARTIFACT_STATUS_CHANGED,
-                    {
-                        "workflow_status": WorkflowStatus.PENDING_AGENT.value,
-                        "latest_delivery_status": DeliveryStatus.QUEUED.value,
-                        "latest_user_event_seq": event_seq,
-                    },
-                    now_ms,
+                    _LiveQueueRecordSpec(
+                        artifact_id=artifact_id,
+                        delivery_id=delivery_id,
+                        event_id=event_id,
+                        event_seq=event_seq,
+                        coalesce_key=coalesce_key,
+                        due_at_ms=due_at_ms,
+                        now_ms=now_ms,
+                        coalesced=True,
+                    ),
                 )
             )
             return delivery_id, changes
@@ -238,113 +281,59 @@ class BrowserStateRepoMixin:
             )
         )
 
-        cur_b = await conn.execute(
-            "SELECT client_id, harness, current_session_id FROM session_bindings WHERE binding_id = ?",
-            (binding_id,),
-        )
-        binding = await cur_b.fetchone()
+        binding = await fetch_binding_target(conn, binding_id)
         if binding is None:
             return None, changes
 
         event_id = generate_id("evt")
         delivery_id = generate_id("dlv")
-        cur_e = await conn.execute(
-            """
-            INSERT INTO events (
-                event_id, artifact_id, artifact_version, event_type, action,
-                payload_json, state_snapshot_json, state_revision, client_event_id,
-                actor, created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event_id,
-                artifact_id,
-                version,
-                EventType.LIVE_STATE_CHANGE.value,
-                "state_change",
-                "{}",
-                state_json,
-                state_revision,
-                None,
-                actor,
-                now_ms,
+        event_seq = await insert_event_row(
+            conn,
+            NewEventSpec(
+                event_id=event_id,
+                artifact_id=artifact_id,
+                artifact_version=version,
+                event_type=EventType.LIVE_STATE_CHANGE.value,
+                action="state_change",
+                payload_json="{}",
+                state_snapshot_json=state_json,
+                state_revision=state_revision,
+                actor=actor,
+                created_at_ms=now_ms,
             ),
         )
-        event_seq = int(cur_e.lastrowid)
-
-        await conn.execute(
-            """
-            INSERT INTO deliveries (
-                delivery_id, event_id, seq, artifact_id, binding_id,
-                target_client_id, harness, session_id, fallback_target_json,
-                event_type, coalesce_key, status, attempt_count, max_attempts,
-                next_attempt_at_ms, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)
-            """,
-            (
-                delivery_id,
-                event_id,
-                event_seq,
-                artifact_id,
-                binding_id,
-                binding["client_id"],
-                binding["harness"],
-                binding["current_session_id"],
-                artifact_row["fallback_target_json"],
-                EventType.LIVE_STATE_CHANGE.value,
-                coalesce_key,
-                self.max_delivery_attempts,
-                due_at_ms,
-                now_ms,
-                now_ms,
+        await insert_queued_delivery_row(
+            conn,
+            NewDeliverySpec(
+                delivery_id=delivery_id,
+                event_id=event_id,
+                seq=event_seq,
+                artifact_id=artifact_id,
+                binding_id=binding_id,
+                target_client_id=binding["client_id"],
+                harness=binding["harness"],
+                session_id=binding["current_session_id"],
+                fallback_target_json=artifact_row["fallback_target_json"],
+                event_type=EventType.LIVE_STATE_CHANGE.value,
+                coalesce_key=coalesce_key,
+                max_attempts=self.max_delivery_attempts,
+                next_attempt_at_ms=due_at_ms,
+                now_ms=now_ms,
             ),
         )
-        await conn.execute(
-            """
-            UPDATE artifacts
-            SET workflow_status = 'pending_agent',
-                latest_user_event_seq = ?,
-                latest_delivery_id = ?,
-                latest_delivery_status = 'queued',
-                updated_at_ms = ?
-            WHERE artifact_id = ?
-            """,
-            (event_seq, delivery_id, now_ms, artifact_id),
-        )
-        await conn.execute(
-            """
-            UPDATE artifact_state
-            SET debounce_due_at_ms = ?, debounce_dirty = 1
-            WHERE artifact_id = ?
-            """,
-            (due_at_ms, artifact_id),
-        )
-        changes.append(
-            await self._insert_change(
+        changes.extend(
+            await self._finalize_live_queue_in_tx(
                 conn,
-                artifact_id,
-                SSE_DELIVERY_STATUS,
-                {
-                    "delivery_id": delivery_id,
-                    "event_id": event_id,
-                    "status": DeliveryStatus.QUEUED.value,
-                    "next_attempt_at_ms": due_at_ms,
-                    "coalesce_key": coalesce_key,
-                },
-                now_ms,
-            )
-        )
-        changes.append(
-            await self._insert_change(
-                conn,
-                artifact_id,
-                SSE_ARTIFACT_STATUS_CHANGED,
-                {
-                    "workflow_status": WorkflowStatus.PENDING_AGENT.value,
-                    "latest_delivery_status": DeliveryStatus.QUEUED.value,
-                    "latest_user_event_seq": event_seq,
-                },
-                now_ms,
+                _LiveQueueRecordSpec(
+                    artifact_id=artifact_id,
+                    delivery_id=delivery_id,
+                    event_id=event_id,
+                    event_seq=event_seq,
+                    coalesce_key=coalesce_key,
+                    due_at_ms=due_at_ms,
+                    now_ms=now_ms,
+                    coalesced=False,
+                ),
             )
         )
         return delivery_id, changes
@@ -364,17 +353,7 @@ class BrowserStateRepoMixin:
 
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
-            cur_a = await conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,))
-            art = await cur_a.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
-                )
-            if art["lifecycle_status"] == LifecycleStatus.ARCHIVED.value:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_ARCHIVED,
-                    f"Artifact {artifact_id!r} is archived and read-only.",
-                )
+            art = await fetch_artifact_row(conn, artifact_id, require_active=True)
 
             cur_s = await conn.execute(
                 "SELECT * FROM artifact_state WHERE artifact_id = ?",
@@ -394,19 +373,12 @@ class BrowserStateRepoMixin:
                     "deduplicated": True,
                 }
 
-            current_version = int(art["current_version"])
-            if artifact_version != current_version:
-                raise LocalArtifactsError(
-                    ErrorCode.VERSION_CONFLICT,
-                    f"Artifact version mismatch: expected {current_version}, got {artifact_version}.",
-                    details={"current_version": current_version, "artifact_version": artifact_version},
-                )
-            if expected_revision != current_rev:
-                raise LocalArtifactsError(
-                    ErrorCode.STATE_CONFLICT,
-                    f"State revision conflict: expected {current_rev}, got {expected_revision}.",
-                    details={"current_revision": current_rev, "expected_revision": expected_revision},
-                )
+            current_version = assert_version_and_revision(
+                art,
+                current_rev,
+                expected_version=artifact_version,
+                expected_revision=expected_revision,
+            )
 
             new_state = compute_new_state(current_state)
             new_state_json = _encode_json_bounded(new_state, MAX_STATE_BYTES, "draft_state")
@@ -503,17 +475,7 @@ class BrowserStateRepoMixin:
         changes: list[ChangeLogEntry] = []
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
-            cur_a = await conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,))
-            art = await cur_a.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
-                )
-            if art["lifecycle_status"] == LifecycleStatus.ARCHIVED.value:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_ARCHIVED,
-                    f"Artifact {artifact_id!r} is archived and read-only.",
-                )
+            art = await fetch_artifact_row(conn, artifact_id, require_active=True)
             cur_s = await conn.execute(
                 "SELECT * FROM artifact_state WHERE artifact_id = ?",
                 (artifact_id,),
@@ -536,68 +498,38 @@ class BrowserStateRepoMixin:
                         conn, artifact_id, art["binding_id"], now_ms
                     )
                 )
-            if art["latest_delivery_id"]:
-                cur_d = await conn.execute(
-                    "SELECT status FROM deliveries WHERE delivery_id = ?",
-                    (art["latest_delivery_id"],),
+            new_wf = await sync_superseded_workflow_in_tx(conn, art, now_ms)
+            if new_wf is not None:
+                changes.append(
+                    await self._insert_change(
+                        conn,
+                        artifact_id,
+                        SSE_ARTIFACT_STATUS_CHANGED,
+                        {
+                            "workflow_status": new_wf,
+                            "latest_delivery_status": DeliveryStatus.SUPERSEDED.value,
+                            "display_badge": derive_display_badge(
+                                LifecycleStatus(art["lifecycle_status"]),
+                                WorkflowStatus(new_wf),
+                                DeliveryStatus.SUPERSEDED,
+                            ),
+                        },
+                        now_ms,
+                    )
                 )
-                drow = await cur_d.fetchone()
-                if drow is not None and drow["status"] == DeliveryStatus.SUPERSEDED.value:
-                    prev_wf = str(art["workflow_status"])
-                    new_wf = (
-                        (
-                            WorkflowStatus.WAITING_FOR_INPUT.value
-                            if bool(art["await_input"])
-                            else WorkflowStatus.IDLE.value
-                        )
-                        if prev_wf == WorkflowStatus.PENDING_AGENT.value
-                        else prev_wf
-                    )
-                    await conn.execute(
-                        """
-                        UPDATE artifacts
-                        SET latest_delivery_status = 'superseded',
-                            workflow_status = ?,
-                            updated_at_ms = ?
-                        WHERE artifact_id = ?
-                        """,
-                        (new_wf, now_ms, artifact_id),
-                    )
-                    changes.append(
-                        await self._insert_change(
-                            conn,
-                            artifact_id,
-                            SSE_ARTIFACT_STATUS_CHANGED,
-                            {
-                                "workflow_status": new_wf,
-                                "latest_delivery_status": DeliveryStatus.SUPERSEDED.value,
-                                "display_badge": derive_display_badge(
-                                    LifecycleStatus(art["lifecycle_status"]),
-                                    WorkflowStatus(new_wf),
-                                    DeliveryStatus.SUPERSEDED,
-                                ),
-                            },
-                            now_ms,
-                        )
-                    )
-            await conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, artifact_id, artifact_version, event_type, action,
-                    payload_json, state_snapshot_json, state_revision, actor, created_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    generate_id("evt"),
-                    artifact_id,
-                    int(art["current_version"]),
-                    EventType.DRAFT_RESET.value,
-                    "hard_reset" if hard else "reset",
-                    "{}",
-                    target_json,
-                    new_rev,
-                    actor,
-                    now_ms,
+            await insert_event_row(
+                conn,
+                NewEventSpec(
+                    event_id=generate_id("evt"),
+                    artifact_id=artifact_id,
+                    artifact_version=int(art["current_version"]),
+                    event_type=EventType.DRAFT_RESET.value,
+                    action="hard_reset" if hard else "reset",
+                    payload_json="{}",
+                    state_snapshot_json=target_json,
+                    state_revision=new_rev,
+                    actor=actor,
+                    created_at_ms=now_ms,
                 ),
             )
             changes.append(
@@ -659,36 +591,19 @@ class BrowserStateRepoMixin:
                 )
 
             # 2. Fetch artifact and validate lifecycle / version / state revision
-            cur_a = await conn.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,))
-            art = await cur_a.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
-                )
-            if art["lifecycle_status"] == LifecycleStatus.ARCHIVED.value:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_ARCHIVED,
-                    f"Artifact {artifact_id!r} is archived and read-only.",
-                )
-            current_version = int(art["current_version"])
-            if req.artifact_version != current_version:
-                raise LocalArtifactsError(
-                    ErrorCode.VERSION_CONFLICT,
-                    f"Artifact version mismatch: expected {current_version}, got {req.artifact_version}.",
-                    details={"current_version": current_version, "artifact_version": req.artifact_version},
-                )
+            art = await fetch_artifact_row(conn, artifact_id, require_active=True)
             cur_s = await conn.execute(
                 "SELECT state_revision FROM artifact_state WHERE artifact_id = ?",
                 (artifact_id,),
             )
             st = await cur_s.fetchone()
             current_rev = int(st["state_revision"])
-            if req.expected_revision != current_rev:
-                raise LocalArtifactsError(
-                    ErrorCode.STATE_CONFLICT,
-                    f"State revision conflict: expected {current_rev}, got {req.expected_revision}.",
-                    details={"current_revision": current_rev, "expected_revision": req.expected_revision},
-                )
+            current_version = assert_version_and_revision(
+                art,
+                current_rev,
+                expected_version=req.artifact_version,
+                expected_revision=req.expected_revision,
+            )
 
             new_rev = current_rev + 1
 
@@ -709,29 +624,22 @@ class BrowserStateRepoMixin:
 
             # 4. Insert event
             event_id = generate_id("evt")
-            cur_e = await conn.execute(
-                """
-                INSERT INTO events (
-                    event_id, artifact_id, artifact_version, event_type, action,
-                    payload_json, state_snapshot_json, state_revision, client_event_id,
-                    actor, created_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_id,
-                    artifact_id,
-                    current_version,
-                    req.event_type.value,
-                    req.action,
-                    payload_json,
-                    state_json,
-                    new_rev,
-                    req.client_event_id,
-                    actor,
-                    now_ms,
+            event_seq = await insert_event_row(
+                conn,
+                NewEventSpec(
+                    event_id=event_id,
+                    artifact_id=artifact_id,
+                    artifact_version=current_version,
+                    event_type=req.event_type.value,
+                    action=req.action,
+                    payload_json=payload_json,
+                    state_snapshot_json=state_json,
+                    state_revision=new_rev,
+                    actor=actor,
+                    created_at_ms=now_ms,
+                    client_event_id=req.client_event_id,
                 ),
             )
-            event_seq = int(cur_e.lastrowid)
 
             binding_id = art["binding_id"]
             await_input = bool(art["await_input"])
@@ -743,11 +651,7 @@ class BrowserStateRepoMixin:
                 changes.extend(
                     await self._supersede_pending_live_deliveries(conn, artifact_id, binding_id, now_ms)
                 )
-                cur_b = await conn.execute(
-                    "SELECT client_id, harness, current_session_id FROM session_bindings WHERE binding_id = ?",
-                    (binding_id,),
-                )
-                binding = await cur_b.fetchone()
+                binding = await fetch_binding_target(conn, binding_id)
                 if binding is not None:
                     created_delivery_id = generate_id("dlv")
                     coalesce_key = (
@@ -760,31 +664,23 @@ class BrowserStateRepoMixin:
                         if req.event_type == EventType.LIVE_STATE_CHANGE
                         else now_ms
                     )
-                    await conn.execute(
-                        """
-                        INSERT INTO deliveries (
-                            delivery_id, event_id, seq, artifact_id, binding_id,
-                            target_client_id, harness, session_id, fallback_target_json,
-                            event_type, coalesce_key, status, attempt_count, max_attempts,
-                            next_attempt_at_ms, created_at_ms, updated_at_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)
-                        """,
-                        (
-                            created_delivery_id,
-                            event_id,
-                            event_seq,
-                            artifact_id,
-                            binding_id,
-                            binding["client_id"],
-                            binding["harness"],
-                            binding["current_session_id"],
-                            art["fallback_target_json"],
-                            req.event_type.value,
-                            coalesce_key,
-                            self.max_delivery_attempts,
-                            next_attempt_at_ms,
-                            now_ms,
-                            now_ms,
+                    await insert_queued_delivery_row(
+                        conn,
+                        NewDeliverySpec(
+                            delivery_id=created_delivery_id,
+                            event_id=event_id,
+                            seq=event_seq,
+                            artifact_id=artifact_id,
+                            binding_id=binding_id,
+                            target_client_id=binding["client_id"],
+                            harness=binding["harness"],
+                            session_id=binding["current_session_id"],
+                            fallback_target_json=art["fallback_target_json"],
+                            event_type=req.event_type.value,
+                            coalesce_key=coalesce_key,
+                            max_attempts=self.max_delivery_attempts,
+                            next_attempt_at_ms=next_attempt_at_ms,
+                            now_ms=now_ms,
                         ),
                     )
                     new_workflow = WorkflowStatus.PENDING_AGENT.value
@@ -874,21 +770,7 @@ class BrowserStateRepoMixin:
         changes: list[ChangeLogEntry] = []
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
-            cur_a = await conn.execute(
-                "SELECT lifecycle_status FROM artifacts WHERE artifact_id = ?",
-                (artifact_id,),
-            )
-            art = await cur_a.fetchone()
-            if art is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND,
-                    f"Artifact {artifact_id!r} not found.",
-                )
-            if art["lifecycle_status"] == LifecycleStatus.ARCHIVED.value:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_ARCHIVED,
-                    f"Artifact {artifact_id!r} is archived and read-only.",
-                )
+            await fetch_artifact_row(conn, artifact_id, require_active=True)
 
             cur = await conn.execute(
                 "SELECT * FROM deliveries WHERE delivery_id = ? AND artifact_id = ?",

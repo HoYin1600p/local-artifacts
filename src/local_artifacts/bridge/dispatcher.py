@@ -282,7 +282,11 @@ class DeliveryDispatcher:
             if acked:
                 logger.info("Reconciled delivery_id=%s as already acked by agent", delivery_id)
                 await self._state.mark_inbox_acked(frame.event.event_id)
-                await self._state.mark_completed(delivery_id, lease_id=lease_id)
+                await self._state.mark_completed(
+                    delivery_id,
+                    lease_id=lease_id,
+                    outcome=WakeOutcome.COMPLETED,
+                )
                 await self._send_ack_or_enqueue(
                     delivery_id,
                     lease_id,

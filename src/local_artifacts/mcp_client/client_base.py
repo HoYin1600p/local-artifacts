@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import quote
 
 import httpx
 
+from local_artifacts.core.config import ClientConfig
 from local_artifacts.core.constants import (
     EXT_TO_MEDIA_MIME,
     MEDIA_MIME_TO_EXT,
@@ -33,6 +34,109 @@ from local_artifacts.inbox_sync import mark_event_acked_local
 RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 _MEDIA_ALIAS_SPEC_RE = re.compile(r"^([A-Za-z0-9._-]+)=(.*)$")
+
+_INIT_OPTION_KEYS = frozenset(
+    {"timeout_sec", "max_retries", "retry_backoff_sec", "transport", "bridge_db_path"}
+)
+_FROM_CONFIG_OPTION_KEYS = frozenset(
+    {"timeout_sec", "max_retries", "retry_backoff_sec", "transport"}
+)
+_GET_ARTIFACT_OPTION_KEYS = frozenset(
+    {"include_html", "version", "include_events", "events_limit", "event_id"}
+)
+_LIST_ARTIFACTS_OPTION_KEYS = frozenset(
+    {"lifecycle_status", "workflow_status", "harness", "session_id", "limit", "cursor"}
+)
+_ACK_EVENT_OPTION_KEYS = frozenset({"note", "status", "artifact_id", "idempotency_key"})
+_UPLOAD_MEDIA_OPTION_KEYS = frozenset({"filename", "content_type", "idempotency_key"})
+
+
+class AsyncClientInitOptions(TypedDict, total=False):
+    """Keyword options accepted by :class:`ArtifactClient`."""
+
+    timeout_sec: float
+    max_retries: int
+    retry_backoff_sec: float
+    transport: httpx.AsyncBaseTransport | None
+    bridge_db_path: Path | None
+
+
+class SyncClientInitOptions(TypedDict, total=False):
+    """Keyword options accepted by :class:`SyncArtifactClient`."""
+
+    timeout_sec: float
+    max_retries: int
+    retry_backoff_sec: float
+    transport: httpx.BaseTransport | None
+    bridge_db_path: Path | None
+
+
+class AsyncFromConfigOptions(TypedDict, total=False):
+    """Keyword options accepted by :meth:`ArtifactClient.from_config`."""
+
+    timeout_sec: float
+    max_retries: int
+    retry_backoff_sec: float
+    transport: httpx.AsyncBaseTransport | None
+
+
+class SyncFromConfigOptions(TypedDict, total=False):
+    """Keyword options accepted by :meth:`SyncArtifactClient.from_config`."""
+
+    timeout_sec: float
+    max_retries: int
+    retry_backoff_sec: float
+    transport: httpx.BaseTransport | None
+
+
+class GetArtifactOptions(TypedDict, total=False):
+    """Keyword options accepted by ``get_artifact``."""
+
+    include_html: bool
+    version: int | None
+    include_events: bool
+    events_limit: int
+    event_id: str | None
+
+
+class ListArtifactsOptions(TypedDict, total=False):
+    """Keyword options accepted by ``list_artifacts``."""
+
+    lifecycle_status: str | None
+    workflow_status: str | None
+    harness: str | None
+    session_id: str | None
+    limit: int
+    cursor: str | None
+
+
+class AckEventOptions(TypedDict, total=False):
+    """Keyword options accepted by ``ack_event``."""
+
+    note: str
+    status: str
+    artifact_id: str | None
+    idempotency_key: str | None
+
+
+class UploadMediaOptions(TypedDict, total=False):
+    """Keyword options accepted by ``upload_media``."""
+
+    filename: str | None
+    content_type: str | None
+    idempotency_key: str | None
+
+
+def _reject_unknown_kwargs(
+    fn_name: str,
+    kwargs: Mapping[str, Any],
+    allowed: frozenset[str],
+) -> None:
+    """Raise ``TypeError`` if ``kwargs`` contains any key outside ``allowed``."""
+    unknown = set(kwargs) - allowed
+    if unknown:
+        names = ", ".join(repr(k) for k in sorted(unknown))
+        raise TypeError(f"{fn_name}() got unexpected keyword argument(s): {names}")
 
 
 def parse_media_spec(raw: str) -> tuple[str, Path]:
@@ -297,6 +401,8 @@ class _RequestSpec:
 class _BaseArtifactClient:
     """Shared request-spec builders and response handling for sync/async clients."""
 
+    _client: Any
+
     def __init__(
         self,
         base_url: str,
@@ -311,6 +417,139 @@ class _BaseArtifactClient:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
         self._bridge_db_path = Path(bridge_db_path) if bridge_db_path is not None else None
+
+    def _init_http_client(
+        self,
+        base_url: str,
+        agent_token: str | None,
+        options: Mapping[str, Any],
+        client_cls: type[Any],
+    ) -> None:
+        _reject_unknown_kwargs(type(self).__name__, options, _INIT_OPTION_KEYS)
+        _BaseArtifactClient.__init__(
+            self,
+            base_url,
+            agent_token,
+            max_retries=options.get("max_retries", 3),
+            retry_backoff_sec=options.get("retry_backoff_sec", 0.25),
+            bridge_db_path=options.get("bridge_db_path"),
+        )
+        self._client = client_cls(
+            base_url=self.base_url,
+            timeout=options.get("timeout_sec", 30.0),
+            transport=options.get("transport"),
+        )
+
+    @classmethod
+    def _build_from_config(
+        cls,
+        config: ClientConfig | None,
+        options: Mapping[str, Any],
+    ) -> Any:
+        _reject_unknown_kwargs(f"{cls.__name__}.from_config", options, _FROM_CONFIG_OPTION_KEYS)
+        cfg = config or ClientConfig.load()
+        return cls(
+            cfg.server_url,
+            cfg.agent_token,
+            timeout_sec=options.get("timeout_sec", 30.0),
+            max_retries=options.get("max_retries", 3),
+            retry_backoff_sec=options.get("retry_backoff_sec", 0.25),
+            transport=options.get("transport"),
+            bridge_db_path=cfg.bridge_db_path,
+        )
+
+    def _next_retry_delay(self, attempt: int, status_code: int | None = None) -> float | None:
+        """Return backoff delay in seconds (including ``0.0``), or ``None`` to stop retrying."""
+        if attempt >= self.max_retries:
+            return None
+        if status_code is not None and status_code not in RETRYABLE_STATUS_CODES:
+            return None
+        return _backoff_seconds(self.retry_backoff_sec, attempt)
+
+    def _network_error(self, path: str, exc: Exception) -> LocalArtifactsError:
+        return LocalArtifactsError(
+            ErrorCode.INTERNAL_ERROR,
+            f"Network error contacting {self.base_url}{path}: {exc}",
+            status_code=503,
+        )
+
+    def _exhausted_error(self, label: str, last_exc: Exception | None) -> LocalArtifactsError:
+        return LocalArtifactsError(
+            ErrorCode.INTERNAL_ERROR,
+            f"{label} failed after {self.max_retries + 1} attempts: {last_exc}",
+            status_code=503,
+        )
+
+    def _prepare_upload_target(
+        self,
+        artifact_id: str,
+        file_path: str | Path,
+        options: UploadMediaOptions | Mapping[str, Any] | None = None,
+    ) -> tuple[Path, str, dict[str, str]]:
+        opts = options or {}
+        _reject_unknown_kwargs("upload_media", opts, _UPLOAD_MEDIA_OPTION_KEYS)
+        resolved, effective_mime, display_name, size_bytes = _prepare_media_upload(
+            file_path,
+            filename=opts.get("filename"),
+            content_type=opts.get("content_type"),
+        )
+        path = _artifact_path(artifact_id, "/media")
+        headers = self._prepare_media_headers(
+            mime_type=effective_mime,
+            display_name=display_name,
+            size_bytes=size_bytes,
+            idempotency_key=opts.get("idempotency_key"),
+        )
+        return resolved, path, headers
+
+    @staticmethod
+    def _record_uploaded_media(
+        replacements: dict[str, str],
+        alias: str,
+        display_name: str,
+        uploaded: dict[str, Any],
+    ) -> None:
+        src = str(uploaded["src"])
+        replacements[alias] = src
+        replacements.setdefault(display_name, src)
+
+    @staticmethod
+    def _prepare_publish_media(
+        req: PublishArtifactRequest | dict[str, Any],
+        media_specs: Sequence[str] | None,
+    ) -> tuple[PublishArtifactRequest, list[tuple[str, Path, str, str]] | None]:
+        model = req if isinstance(req, PublishArtifactRequest) else PublishArtifactRequest(**req)
+        if not media_specs:
+            return model, None
+        return model, _validate_media_specs(media_specs)
+
+    @staticmethod
+    def _finalize_publish_media(
+        model: PublishArtifactRequest,
+        reserved_id: str,
+        replacements: dict[str, str],
+    ) -> PublishArtifactRequest:
+        updated_html = substitute_media_placeholders(model.html, replacements)
+        return model.model_copy(update={"html": updated_html, "reserved_artifact_id": reserved_id})
+
+    @staticmethod
+    def _prepare_update_media(
+        req: UpdateArtifactRequest | dict[str, Any],
+        media_specs: Sequence[str] | None,
+    ) -> tuple[UpdateArtifactRequest, list[tuple[str, Path, str, str]] | None]:
+        model = req if isinstance(req, UpdateArtifactRequest) else UpdateArtifactRequest(**req)
+        if not media_specs:
+            return model, None
+        return model, _validate_media_specs(media_specs)
+
+    @staticmethod
+    def _finalize_update_media(
+        model: UpdateArtifactRequest,
+        replacements: dict[str, str],
+    ) -> UpdateArtifactRequest:
+        if model.html is None:
+            return model
+        return model.model_copy(update={"html": substitute_media_placeholders(model.html, replacements)})
 
     def _prepare_request(
         self, spec: _RequestSpec
@@ -403,41 +642,36 @@ class _BaseArtifactClient:
     @staticmethod
     def _spec_get_artifact(
         artifact_id: str,
-        *,
-        include_html: bool = False,
-        version: int | None = None,
-        include_events: bool = True,
-        events_limit: int = 20,
+        options: GetArtifactOptions | Mapping[str, Any] | None = None,
     ) -> _RequestSpec:
+        opts = options or {}
+        _reject_unknown_kwargs("get_artifact", opts, _GET_ARTIFACT_OPTION_KEYS)
         params: dict[str, Any] = {
-            "include_html": str(bool(include_html)).lower(),
-            "include_events": str(bool(include_events)).lower(),
-            "events_limit": int(events_limit),
+            "include_html": str(bool(opts.get("include_html", False))).lower(),
+            "include_events": str(bool(opts.get("include_events", True))).lower(),
+            "events_limit": int(opts.get("events_limit", 20)),
         }
+        version = opts.get("version")
         if version is not None:
             params["version"] = int(version)
         return _RequestSpec("GET", _artifact_path(artifact_id), params=params)
 
     @staticmethod
     def _spec_list_artifacts(
-        *,
-        lifecycle_status: str | None = None,
-        workflow_status: str | None = None,
-        harness: str | None = None,
-        session_id: str | None = None,
-        limit: int = 20,
-        cursor: str | None = None,
+        options: ListArtifactsOptions | Mapping[str, Any] | None = None,
     ) -> _RequestSpec:
+        opts = options or {}
+        _reject_unknown_kwargs("list_artifacts", opts, _LIST_ARTIFACTS_OPTION_KEYS)
         return _RequestSpec(
             "GET",
             "/api/v1/artifacts",
             params={
-                "lifecycle_status": lifecycle_status,
-                "workflow_status": workflow_status,
-                "harness": harness,
-                "session_id": session_id,
-                "limit": int(limit),
-                "cursor": cursor,
+                "lifecycle_status": opts.get("lifecycle_status"),
+                "workflow_status": opts.get("workflow_status"),
+                "harness": opts.get("harness"),
+                "session_id": opts.get("session_id"),
+                "limit": int(opts.get("limit", 20)),
+                "cursor": opts.get("cursor"),
             },
         )
 
@@ -448,20 +682,22 @@ class _BaseArtifactClient:
     @staticmethod
     def _spec_ack_event(
         event_id: str,
-        *,
-        note: str = "",
-        status: str = "replied",
-        artifact_id: str | None = None,
-        idempotency_key: str | None = None,
+        options: AckEventOptions | Mapping[str, Any] | None = None,
     ) -> _RequestSpec:
-        model = AckEventRequest(note=note, status=status)  # type: ignore[arg-type]
+        opts = options or {}
+        _reject_unknown_kwargs("ack_event", opts, _ACK_EVENT_OPTION_KEYS)
+        model = AckEventRequest(
+            note=opts.get("note", ""),
+            status=opts.get("status", "replied"),  # type: ignore[arg-type]
+        )
+        artifact_id = opts.get("artifact_id")
         params = {"artifact_id": artifact_id} if artifact_id else None
         return _RequestSpec(
             "POST",
             _event_path(event_id, "/ack"),
             json_body=_model_to_dict(model),
             params=params,
-            idempotency_key=idempotency_key,
+            idempotency_key=opts.get("idempotency_key"),
         )
 
     @staticmethod

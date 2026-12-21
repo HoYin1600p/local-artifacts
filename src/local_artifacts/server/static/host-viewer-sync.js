@@ -324,6 +324,8 @@
     var mediaInvalidationSeq = 0;
     var lastAppliedMediaReqSeq = 0;
     var lastAppliedStreamCursor = 0;
+    var lastAppliedMetaReqSeq = 0;
+    var lastAppliedMetaStreamCursor = 0;
     var dirtyMedia = false;
     var pendingTrigger = null;
     var pendingSnapshot = null;
@@ -469,19 +471,51 @@
       return true;
     }
 
+    function isMetaSnapshotStale(reqSeq, cursor) {
+      if (cursor > 0 && lastAppliedMetaStreamCursor > 0) {
+        if (cursor < lastAppliedMetaStreamCursor) {
+          return true;
+        }
+        if (cursor > lastAppliedMetaStreamCursor) {
+          return false;
+        }
+      }
+      if (reqSeq > 0 && lastAppliedMetaReqSeq > 0 && reqSeq < lastAppliedMetaReqSeq) {
+        return true;
+      }
+      return false;
+    }
+
     function applyMetaSnapshot(meta, startReqSeq, startInvSeq) {
       if (!meta || typeof meta !== "object") {
-        return;
+        return false;
       }
+      var opGen = generation;
       var reqSeq = typeof startReqSeq === "number" ? startReqSeq : nextRequestSeq();
       var hasInvWatermark = typeof startInvSeq === "number";
+      var cursor = typeof meta.stream_cursor === "number" ? meta.stream_cursor : 0;
+      var metaApplied = false;
+
+      if (!isMetaSnapshotStale(reqSeq, cursor)) {
+        if (reqSeq > lastAppliedMetaReqSeq) {
+          lastAppliedMetaReqSeq = reqSeq;
+        }
+        if (cursor > lastAppliedMetaStreamCursor) {
+          lastAppliedMetaStreamCursor = cursor;
+        }
+        metaApplied = true;
+        onMetaSnapshot(meta);
+        if (opGen !== generation || opGen !== getGeneration()) {
+          return true;
+        }
+      }
+
       var tInfo = meta.media_token
         ? {
             mediaToken: String(meta.media_token),
             expiresAt: meta.media_token_expires_at || null,
           }
         : null;
-      var cursor = typeof meta.stream_cursor === "number" ? meta.stream_cursor : 0;
 
       if (Array.isArray(meta.media)) {
         var canClearDirty = hasInvWatermark && mediaInvalidationSeq === startInvSeq;
@@ -500,6 +534,7 @@
           onMediaSnapshot(lastItems.slice(), { changed: false, action: "sync", mediaId: null }, rotated, null);
         }
       }
+      return metaApplied;
     }
 
     function scheduleRetry(opGen) {
@@ -594,6 +629,8 @@
       mediaInvalidationSeq = 0;
       lastAppliedMediaReqSeq = 0;
       lastAppliedStreamCursor = 0;
+      lastAppliedMetaReqSeq = 0;
+      lastAppliedMetaStreamCursor = 0;
       dirtyMedia = false;
       pendingTrigger = null;
       pendingSnapshot = null;
@@ -620,6 +657,12 @@
       }
       if (rCursor > lastAppliedStreamCursor) {
         lastAppliedStreamCursor = rCursor;
+      }
+      if (rReq > lastAppliedMetaReqSeq) {
+        lastAppliedMetaReqSeq = rReq;
+      }
+      if (rCursor > lastAppliedMetaStreamCursor) {
+        lastAppliedMetaStreamCursor = rCursor;
       }
       if (initialTokenInfo && initialTokenInfo.mediaToken) {
         acceptTokenCandidate(initialTokenInfo.mediaToken, initialTokenInfo.expiresAt);
@@ -679,13 +722,15 @@
       }
       promise.then(
         function (meta) {
-          wakeInFlight = false;
           if (opGen !== generation || opGen !== getGeneration()) {
             return;
           }
+          wakeInFlight = false;
           if (meta && typeof meta === "object") {
-            onMetaSnapshot(meta);
             applyMetaSnapshot(meta, startReqSeq, startInvSeq);
+            if (opGen !== generation || opGen !== getGeneration()) {
+              return;
+            }
           }
           if (dirtyMedia && ready && !mediaInFlight) {
             startMediaFetch();
@@ -696,10 +741,10 @@
           }
         },
         function () {
-          wakeInFlight = false;
           if (opGen !== generation || opGen !== getGeneration()) {
             return;
           }
+          wakeInFlight = false;
           if (wakeQueued) {
             wakeQueued = false;
             runWakeCatchUp();

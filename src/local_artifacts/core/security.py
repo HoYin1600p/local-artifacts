@@ -73,10 +73,41 @@ def request_hash(value: Any) -> str:
     return sha256_hex(canonical_json_dumps(value))
 
 
+_MAX_EPOCH_DIGITS = 20
+_MAX_ISSUED_FUTURE_SKEW_SEC = 60
+
+
+def _epoch_sec(override: int | None) -> int:
+    return int(time.time()) if override is None else int(override)
+
+
+def _hmac_hex(key: bytes, message: str) -> str:
+    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _split_epoch_token(token: str) -> tuple[int, str] | None:
+    if not token or "." not in token:
+        return None
+    ts_str, _, sig = token.partition(".")
+    if not sig or not ts_str.isascii() or not ts_str.isdigit() or len(ts_str) > _MAX_EPOCH_DIGITS:
+        return None
+    return int(ts_str), sig
+
+
+def _parse_valid_ttl_ts(token: str, ttl_sec: int, now_sec: int | None) -> int | None:
+    parsed = _split_epoch_token(token)
+    if parsed is None:
+        return None
+    ts, _ = parsed
+    current = _epoch_sec(now_sec)
+    if ts > current + _MAX_ISSUED_FUTURE_SKEW_SEC or current - ts > ttl_sec:
+        return None
+    return ts
+
+
 def sign_csrf_token(secret: str, subject: str, *, issued_at_sec: int | None = None) -> str:
-    ts = int(time.time()) if issued_at_sec is None else int(issued_at_sec)
-    payload = f"{subject}:{ts}"
-    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    ts = _epoch_sec(issued_at_sec)
+    sig = _hmac_hex(secret.encode("utf-8"), f"{subject}:{ts}")
     return f"{ts}.{sig}"
 
 
@@ -88,14 +119,10 @@ def verify_csrf_token(
     ttl_sec: int = 86_400,
     now_sec: int | None = None,
 ) -> bool:
-    if not secret or not token or "." not in token:
+    if not secret:
         return False
-    ts_str, _, sig = token.partition(".")
-    if not ts_str.isdigit() or not sig:
-        return False
-    ts = int(ts_str)
-    current = int(time.time()) if now_sec is None else int(now_sec)
-    if ts > current + 60 or current - ts > ttl_sec:
+    ts = _parse_valid_ttl_ts(token, ttl_sec, now_sec)
+    if ts is None:
         return False
     expected = sign_csrf_token(secret, subject, issued_at_sec=ts)
     return constant_time_equals(token, expected)
@@ -114,10 +141,9 @@ def sign_session_cookie(
     issued_at_sec: int | None = None,
     extra_secret: str | None = None,
 ) -> str:
-    ts = int(time.time()) if issued_at_sec is None else int(issued_at_sec)
-    msg = f"browser:{subject}:{ts}"
+    ts = _epoch_sec(issued_at_sec)
     key = _derive_session_key(secret, extra_secret)
-    sig = hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    sig = _hmac_hex(key, f"browser:{subject}:{ts}")
     return f"{ts}.{sig}"
 
 
@@ -130,14 +156,10 @@ def verify_session_cookie(
     now_sec: int | None = None,
     extra_secret: str | None = None,
 ) -> bool:
-    if not secret or not cookie_val or "." not in cookie_val:
+    if not secret:
         return False
-    ts_str, _, sig = cookie_val.partition(".")
-    if not ts_str.isdigit() or not sig:
-        return False
-    ts = int(ts_str)
-    current = int(time.time()) if now_sec is None else int(now_sec)
-    if ts > current + 60 or current - ts > ttl_sec:
+    ts = _parse_valid_ttl_ts(cookie_val, ttl_sec, now_sec)
+    if ts is None:
         return False
     expected = sign_session_cookie(secret, subject, issued_at_sec=ts, extra_secret=extra_secret)
     return constant_time_equals(cookie_val, expected)
@@ -154,7 +176,7 @@ def media_token_bucket_expiry(
     bucket_sec: int = 300,
 ) -> int:
     """Snap capability expiry to a coarse bucket so repeated renders share browser caches."""
-    now = int(time.time()) if now_sec is None else int(now_sec)
+    now = _epoch_sec(now_sec)
     bucket = max(1, int(bucket_sec))
     raw_exp = now + max(60, int(ttl_sec))
     return ((raw_exp + bucket - 1) // bucket) * bucket
@@ -169,9 +191,8 @@ def sign_media_token(
 ) -> str:
     """Sign a domain-separated, per-artifact media capability token (``<exp>.<sig>``)."""
     exp = int(expires_at_sec)
-    msg = f"media:{artifact_id}:{exp}"
     key = _derive_media_key(secret, extra_secret)
-    sig = hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    sig = _hmac_hex(key, f"media:{artifact_id}:{exp}")
     return f"{exp}.{sig}"
 
 
@@ -184,13 +205,13 @@ def verify_media_token(
     extra_secret: str = "",
 ) -> bool:
     """Verify a per-artifact media capability token without accepting expired or cross-artifact tokens."""
-    if not secret or not artifact_id or not token or "." not in token:
+    if not secret or not artifact_id:
         return False
-    exp_str, _, sig = token.partition(".")
-    if not exp_str.isascii() or not exp_str.isdigit() or not sig:
+    parsed = _split_epoch_token(token)
+    if parsed is None:
         return False
-    exp = int(exp_str)
-    current = int(time.time()) if now_sec is None else int(now_sec)
+    exp, _ = parsed
+    current = _epoch_sec(now_sec)
     if current > exp:
         return False
     expected = sign_media_token(secret, artifact_id, expires_at_sec=exp, extra_secret=extra_secret)

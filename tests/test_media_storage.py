@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import hashlib
 import os
@@ -25,10 +26,12 @@ from local_artifacts.core.errors import LocalArtifactsError
 from local_artifacts.core.models import PublishArtifactRequest, UpdateArtifactRequest
 from local_artifacts.core.protocol import SSE_ARTIFACT_UPDATED, SSE_MEDIA_CHANGED
 from local_artifacts.server.db import SCHEMA_V1_SQL, ArtifactDatabase
+from local_artifacts.server.media_sniff import validate_ext_and_mime
 from local_artifacts.server.media_store import (
     AsyncFileReader,
     MediaLifecycleCoordinator,
     MediaStore,
+    _StreamUploadSession,
     sniff_media_header,
 )
 from local_artifacts.server.pubsub import InMemoryEventBus
@@ -1259,3 +1262,131 @@ async def test_media_equal_timestamp_orders_deterministically_by_media_id(media_
     expected_order = sorted(uploaded_ids)
     assert [m.media_id for m in listed.items] == expected_order
     assert [m.media_id for m in full.media] == expected_order
+
+
+async def test_stream_upload_exact_limit_and_boundary_crossing_chunk(media_env) -> None:
+    """Chunk crossing 64 KiB boundary and exact max_bytes limit must succeed cleanly."""
+    db, store, coord, _clock = media_env
+    art_id = await _publish_art(db)
+
+    payload = _make_png(16, 16, extra=b"B" * (MEDIA_STREAM_CHUNK_BYTES + 250))
+
+    async def _crossing_chunks() -> AsyncIterator[bytes]:
+        # First chunk stops 10 bytes short of 64 KiB; second crosses 64 KiB by 100 bytes.
+        split1 = MEDIA_STREAM_CHUNK_BYTES - 10
+        split2 = MEDIA_STREAM_CHUNK_BYTES + 100
+        yield payload[:split1]
+        yield payload[split1:split2]
+        yield payload[split2:]
+
+    staged = await store.stage_upload_stream(
+        art_id,
+        _crossing_chunks(),
+        filename="exact.png",
+        content_type="image/png",
+        max_bytes=len(payload),
+    )
+    assert staged.size_bytes == len(payload)
+    assert staged.sha256 == hashlib.sha256(payload).hexdigest()
+    assert staged.tmp_path.exists()
+    assert not coord.is_active_staging(staged.tmp_path)
+
+    # One byte smaller than payload must reject with PAYLOAD_TOO_LARGE and clean up.
+    with pytest.raises(LocalArtifactsError) as exc:
+        await store.stage_upload_stream(
+            art_id,
+            _crossing_chunks(),
+            filename="one_over.png",
+            content_type="image/png",
+            max_bytes=len(payload) - 1,
+        )
+    assert exc.value.code == ErrorCode.PAYLOAD_TOO_LARGE
+    assert len(list((db.media_dir / art_id).glob("*.tmp"))) == 1
+
+
+async def test_stream_upload_cancel_during_open_write_and_fsync(
+    media_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling during open, write, or fsync must settle worker, close FD, unlink .tmp, and release slot."""
+    db, store, coord, _clock = media_env
+    art_id = await _publish_art(db)
+    art_dir = store.artifact_dir(art_id)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    png = _make_png(12, 12, extra=b"C" * (MEDIA_STREAM_CHUNK_BYTES + 64))
+
+    # 1. Cancel during open()
+    entered_open = asyncio.Event()
+    real_open = builtins.open
+
+    def slow_open(file, mode="r", *args, **kwargs):
+        if mode == "wb" and str(file).endswith(".tmp"):
+            entered_open.set()
+            time.sleep(0.05)
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", slow_open)
+    t_open = asyncio.create_task(
+        store.stage_upload_stream(art_id, _chunks_from(png, len(png)), filename="c_open.png")
+    )
+    await asyncio.wait_for(entered_open.wait(), timeout=2.0)
+    t_open.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_open
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert list(art_dir.glob("*.tmp")) == []
+    assert not coord.has_active_staging_under(art_dir)
+
+    # 2. Cancel during write()
+    entered_write = asyncio.Event()
+    orig_write_slice = _StreamUploadSession._write_slice
+
+    async def slow_write(self: _StreamUploadSession, data: bytes) -> None:
+        entered_write.set()
+        await asyncio.sleep(5.0)
+        await orig_write_slice(self, data)
+
+    monkeypatch.setattr(_StreamUploadSession, "_write_slice", slow_write)
+    t_write = asyncio.create_task(
+        store.stage_upload_stream(art_id, _chunks_from(png, len(png)), filename="c_write.png")
+    )
+    await asyncio.wait_for(entered_write.wait(), timeout=2.0)
+    t_write.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_write
+    monkeypatch.setattr(_StreamUploadSession, "_write_slice", orig_write_slice)
+    assert list(art_dir.glob("*.tmp")) == []
+    assert not coord.has_active_staging_under(art_dir)
+
+    # 3. Cancel during fsync (inside _finalize_sync)
+    entered_fsync = asyncio.Event()
+    real_fsync = os.fsync
+
+    def slow_fsync(fd: int) -> None:
+        entered_fsync.set()
+        time.sleep(0.05)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", slow_fsync)
+    t_fin = asyncio.create_task(
+        store.stage_upload_stream(art_id, _chunks_from(png, len(png)), filename="c_fsync.png")
+    )
+    await asyncio.wait_for(entered_fsync.wait(), timeout=2.0)
+    t_fin.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_fin
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert list(art_dir.glob("*.tmp")) == []
+    assert not coord.has_active_staging_under(art_dir)
+
+    # Semaphore capacity must be fully restored after all three cancellations.
+    assert coord.acquire_staging_slot()._value == 4
+
+
+def test_validate_ext_and_mime_accepts_bare_extension() -> None:
+    """Shared validator must handle bare extensions like 'png' (not just filenames)."""
+    assert validate_ext_and_mime("png", "image/png") == ("image/png", "png")
+    assert validate_ext_and_mime(".JPEG", "image/jpg; charset=utf-8") == ("image/jpeg", "jpg")
+    assert validate_ext_and_mime("webp", "application/octet-stream") == ("image/webp", "webp")
+    with pytest.raises(LocalArtifactsError) as exc:
+        validate_ext_and_mime("svg", "image/svg+xml")
+    assert exc.value.code == ErrorCode.UNSUPPORTED_MEDIA_TYPE

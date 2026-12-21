@@ -41,6 +41,7 @@ def test_asset_version_hash_and_template_cache_busting() -> None:
         key=lambda p: p.relative_to(STATIC_DIR).as_posix(),
     )
     assert any(p.name == "host-viewer-sync.js" for p in assets)
+    assert any(p.name == "host-viewer-ui.js" for p in assets)
     for asset in assets:
         expected.update(asset.relative_to(STATIC_DIR).as_posix().encode("utf-8"))
         expected.update(b"\0")
@@ -68,8 +69,10 @@ def test_asset_version_hash_and_template_cache_busting() -> None:
     assert f'/static/host-common.js?v={expected_v}' in rendered_artifact
     assert f'/static/host-lightbox.js?v={expected_v}' in rendered_artifact
     assert f'/static/host-viewer-sync.js?v={expected_v}' in rendered_artifact
+    assert f'/static/host-viewer-ui.js?v={expected_v}' in rendered_artifact
     assert f'/static/host-viewer.js?v={expected_v}' in rendered_artifact
-    assert rendered_artifact.index("host-viewer-sync.js") < rendered_artifact.index("host-viewer.js")
+    assert rendered_artifact.index("host-viewer-sync.js") < rendered_artifact.index("host-viewer-ui.js")
+    assert rendered_artifact.index("host-viewer-ui.js") < rendered_artifact.index("host-viewer.js")
     assert "{{ASSET_V}}" not in rendered_artifact
 
     hub_tpl = (TEMPLATES_DIR / "hub.html").read_text(encoding="utf-8")
@@ -95,7 +98,28 @@ def test_asset_version_hash_and_template_cache_busting() -> None:
     nloc = sum(
         1 for line in viewer_js.splitlines() if line.strip() and not line.strip().startswith("//")
     )
-    assert nloc < 920, f"host-viewer.js NLOC {nloc} must stay strictly < 920"
+    assert nloc < 900, f"host-viewer.js NLOC {nloc} must stay strictly < 900"
+
+    viewer_ui_js = (STATIC_DIR / "host-viewer-ui.js").read_text(encoding="utf-8")
+    ui_nloc = sum(
+        1 for line in viewer_ui_js.splitlines() if line.strip() and not line.strip().startswith("//")
+    )
+    assert ui_nloc < 450, f"host-viewer-ui.js NLOC {ui_nloc} must stay strictly < 450"
+    assert ui_nloc < 900, f"host-viewer-ui.js NLOC {ui_nloc} must stay strictly < 900"
+
+    node = shutil.which("node")
+    if node:
+        for js_file in sorted(STATIC_DIR.rglob("*.js")):
+            proc = subprocess.run(
+                [node, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            assert proc.returncode == 0, (
+                f"node --check failed for {js_file}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
 
 
 def test_sync_pure_helpers_and_envelope_validation() -> None:
@@ -394,6 +418,78 @@ async function flushMicrotasks() {{
   await flushMicrotasks();
   assert.strictEqual(snapshots.length, snapBeforeGen2);
 
+  // 8. Obsolete wake promise settling (resolve AND reject) after onNewGeneration() MUST NOT clear newer wakeInFlight!
+  let metaSeen = [];
+  const wakeCtrl = ctx.LAViewerSync.createSyncController({{
+    getGeneration: () => gen,
+    fetchMedia: () => Promise.resolve(null),
+    fetchMeta: () => {{
+      const d = deferred();
+      metaQueue.push(d);
+      return d.promise;
+    }},
+    onMetaSnapshot: (m) => metaSeen.push(m),
+    debounceMs: 100,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  }});
+  gen = 10;
+  wakeCtrl.onNewGeneration(10);
+  wakeCtrl.runWakeCatchUp();
+  const gen10Wake = metaQueue.shift();
+  gen = 11;
+  wakeCtrl.onNewGeneration(11);
+  wakeCtrl.runWakeCatchUp();
+  const gen11Wake = metaQueue.shift();
+  const callsAfterGen11Start = metaQueue.length;
+  // Settle obsolete Gen 10 wake (resolve) -> MUST NOT clear Gen 11 wakeInFlight!
+  gen10Wake.resolve({{ stream_cursor: 999, artifact: {{ title: "stale-gen10" }} }});
+  await flushMicrotasks();
+  assert.strictEqual(metaSeen.length, 0);
+  // Triggering another wake in Gen 11 while gen11Wake is still pending MUST queue, NOT fire a duplicate fetchMeta!
+  wakeCtrl.runWakeCatchUp();
+  assert.strictEqual(metaQueue.length, callsAfterGen11Start);
+  // Settle Gen 11 wake -> applies Gen 11 meta AND immediately runs the single queued follow-up wake!
+  gen11Wake.resolve({{ stream_cursor: 20, artifact: {{ title: "gen11-ok" }} }});
+  await flushMicrotasks();
+  assert.strictEqual(metaSeen.length, 1);
+  assert.strictEqual(metaSeen[0].artifact.title, "gen11-ok");
+  assert.strictEqual(metaQueue.length, callsAfterGen11Start + 1);
+  const gen11Queued = metaQueue.shift();
+  gen11Queued.resolve({{ stream_cursor: 21, artifact: {{ title: "gen11-queued" }} }});
+  await flushMicrotasks();
+  assert.strictEqual(metaSeen.length, 2);
+
+  // Also verify obsolete wake REJECTION after generation bump leaves newer wakeInFlight intact!
+  wakeCtrl.runWakeCatchUp();
+  const gen11WakeRejectTest = metaQueue.shift();
+  gen = 12;
+  wakeCtrl.onNewGeneration(12);
+  wakeCtrl.runWakeCatchUp();
+  const gen12Wake = metaQueue.shift();
+  gen11WakeRejectTest.reject(new Error("obsolete-fail"));
+  await flushMicrotasks();
+  wakeCtrl.runWakeCatchUp();
+  assert.strictEqual(metaQueue.length, 0); // queued, NOT duplicated!
+  gen12Wake.resolve({{ stream_cursor: 30, artifact: {{ title: "gen12-ok" }} }});
+  await flushMicrotasks();
+  assert.strictEqual(metaSeen[2].artifact.title, "gen12-ok");
+  const gen12Queued = metaQueue.shift();
+  gen12Queued.resolve({{ stream_cursor: 31, artifact: {{ title: "gen12-queued" }} }});
+  await flushMicrotasks();
+
+  // 9. Ordered /meta application: stale cursor & same-cursor older reqSeq rejected; newer cursor accepted
+  const staleOk = wakeCtrl.applyMetaSnapshot({{ stream_cursor: 25, artifact: {{ title: "old-cursor" }} }}, wakeCtrl.nextRequestSeq());
+  assert.strictEqual(staleOk, false);
+  assert.strictEqual(metaSeen.length, 4);
+  const sameCursorHighSeq = wakeCtrl.nextRequestSeq();
+  const sameCursorLowSeq = sameCursorHighSeq - 1;
+  assert.strictEqual(wakeCtrl.applyMetaSnapshot({{ stream_cursor: 31, artifact: {{ title: "high-seq" }} }}, sameCursorHighSeq), true);
+  assert.strictEqual(wakeCtrl.applyMetaSnapshot({{ stream_cursor: 31, artifact: {{ title: "low-seq" }} }}, sameCursorLowSeq), false);
+  assert.strictEqual(metaSeen[metaSeen.length - 1].artifact.title, "high-seq");
+  assert.strictEqual(wakeCtrl.applyMetaSnapshot({{ stream_cursor: 40, artifact: {{ title: "newer-cursor" }} }}, 1), true);
+  assert.strictEqual(metaSeen[metaSeen.length - 1].artifact.title, "newer-cursor");
+
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """
@@ -561,6 +657,7 @@ console.log(JSON.stringify({{ ok: true }}));
 
 def test_host_viewer_integration_races() -> None:
     sync_path = str(STATIC_DIR / "host-viewer-sync.js").replace("\\", "/")
+    ui_path = str(STATIC_DIR / "host-viewer-ui.js").replace("\\", "/")
     viewer_path = str(STATIC_DIR / "host-viewer.js").replace("\\", "/")
     script = f"""
 const fs = require("fs");
@@ -674,6 +771,7 @@ function makeHarness() {{
   sandbox.window = sandbox;
 
   vm.runInNewContext(fs.readFileSync({json.dumps(sync_path)}, "utf8"), sandbox, {{ filename: "host-viewer-sync.js" }});
+  vm.runInNewContext(fs.readFileSync({json.dumps(ui_path)}, "utf8"), sandbox, {{ filename: "host-viewer-ui.js" }});
 
   function setFetch(fn) {{ nextFetchHandler = fn; }}
   function boot() {{
@@ -716,7 +814,7 @@ function makeHarness() {{
   }}
 
   return {{
-    elements, posted, sseCursorCalls, apiCalls, toasts, setFetch, boot, emitDoc, emitFrame, advance, flush, okJson, deferred,
+    elements, posted, sseCursorCalls, apiCalls, toasts, sandbox, setFetch, boot, emitDoc, emitFrame, advance, flush, okJson, deferred,
     sse: () => sseHandlers,
   }};
 }}
@@ -895,6 +993,244 @@ function makeHarness() {{
   assert.ok(emptyReply);
   assert.strictEqual(emptyReply.ok, true);
   assert.strictEqual(emptyReply.mediaToken, "");
+
+  // 8. Reverse-order /meta responses (direct refreshMetadata AND wake catch-up) NEVER overwrite newer chrome UI
+  const hMeta = makeHarness();
+  let metaDeferredQueue = [];
+  hMeta.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hMeta.elements.get("artifact-frame")._nonce = "fn_m";
+      return hMeta.okJson({{
+        frame_nonce: "fn_m", host_nonce: "hn_m", rendered_version: 1, state_revision: 1,
+        artifact: {{ artifact_id: "art_1", title: "T", version: 1, display_badge: "active", push_mode: "explicit_submit", lifecycle_status: "active" }},
+        media: [], stream_cursor: 10, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/meta")) {{
+      const d = hMeta.deferred();
+      metaDeferredQueue.push(d);
+      return d.promise;
+    }}
+    return hMeta.okJson({{}});
+  }});
+  hMeta.boot();
+  await hMeta.flush();
+  hMeta.elements.get("artifact-frame").dispatch("load");
+  hMeta.emitFrame({{ type: "bridge.ready" }});
+  await hMeta.flush();
+
+  // Direct refreshMetadata #1 (stale) starts before #2 (newer); #2 resolves FIRST
+  hMeta.sse().onChange("artifact.status_changed", {{}});
+  hMeta.sse().onChange("artifact.archived", {{}});
+  assert.strictEqual(metaDeferredQueue.length, 2);
+  const metaSlow = metaDeferredQueue.shift();
+  const metaNew = metaDeferredQueue.shift();
+  const cursorCallsBeforeMeta = hMeta.sseCursorCalls.length;
+  metaNew.resolve({{
+    ok: true, status: 200,
+    json: () => Promise.resolve({{
+      stream_cursor: 25,
+      artifact: {{ artifact_id: "art_1", title: "New", version: 1, display_badge: "archived", push_mode: "debounced_live", lifecycle_status: "archived", last_agent_reply: "New reply" }},
+      latest_delivery: {{ delivery_id: "d2", status: "delivered" }},
+      media: [],
+    }}),
+  }});
+  await hMeta.flush();
+  assert.strictEqual(hMeta.elements.get("btn-archive").textContent, "Unarchive");
+  assert.strictEqual(hMeta.elements.get("btn-archive-mobile").textContent, "Unarchive");
+  assert.ok(hMeta.elements.get("push-mode-badge").textContent.includes("Live auto-sync"));
+  assert.strictEqual(hMeta.elements.get("reply-text").textContent, "New reply");
+  assert.strictEqual(hMeta.elements.get("retry-banner").hidden, true);
+
+  // Now slow/stale meta #1 resolves -> MUST NOT overwrite any newer chrome field or advance SSE cursor!
+  metaSlow.resolve({{
+    ok: true, status: 200,
+    json: () => Promise.resolve({{
+      stream_cursor: 15,
+      artifact: {{ artifact_id: "art_1", title: "Old", version: 1, display_badge: "active", push_mode: "explicit_submit", lifecycle_status: "active", last_agent_reply: "Old reply" }},
+      latest_delivery: {{ delivery_id: "d1", status: "dead_letter" }},
+      media: [],
+    }}),
+  }});
+  await hMeta.flush();
+  assert.strictEqual(hMeta.elements.get("btn-archive").textContent, "Unarchive");
+  assert.strictEqual(hMeta.elements.get("btn-archive-mobile").textContent, "Unarchive");
+  assert.ok(hMeta.elements.get("push-mode-badge").textContent.includes("Live auto-sync"));
+  assert.strictEqual(hMeta.elements.get("reply-text").textContent, "New reply");
+  assert.strictEqual(hMeta.elements.get("retry-banner").hidden, true);
+  assert.strictEqual(hMeta.sseCursorCalls.length, cursorCallsBeforeMeta);
+
+  // Wake catch-up resolving with stale cursor 18 MUST NOT overwrite cursor 25 UI either
+  hMeta.sse().onCatchUp();
+  hMeta.advance(1000);
+  const wakeStale = metaDeferredQueue.shift();
+  wakeStale.resolve({{
+    ok: true, status: 200,
+    json: () => Promise.resolve({{
+      stream_cursor: 18,
+      artifact: {{ artifact_id: "art_1", title: "StaleWake", version: 1, display_badge: "active", push_mode: "explicit_submit", lifecycle_status: "active", last_agent_reply: "Wake old" }},
+      latest_delivery: {{ delivery_id: "d0", status: "uncertain" }},
+      media: [],
+    }}),
+  }});
+  await hMeta.flush();
+  assert.strictEqual(hMeta.elements.get("btn-archive").textContent, "Unarchive");
+  assert.strictEqual(hMeta.elements.get("reply-text").textContent, "New reply");
+  assert.strictEqual(hMeta.elements.get("retry-banner").hidden, true);
+
+  // Unhandled real SSE event names MUST trigger /meta refresh
+  for (const evName of ["artifact.published", "artifact.status_changed", "artifact.archived", "delivery.status"]) {{
+    const before = hMeta.apiCalls.filter((c) => c.url.includes("/meta")).length;
+    hMeta.sse().onChange(evName, {{}});
+    assert.strictEqual(hMeta.apiCalls.filter((c) => c.url.includes("/meta")).length, before + 1, evName);
+    metaDeferredQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ stream_cursor: 25 }}) }});
+    await hMeta.flush();
+  }}
+
+  // Inherited prototype keys MUST be safely ignored on both bridge and SSE dispatch tables
+  const metaCallsBeforeProto = hMeta.apiCalls.filter((c) => c.url.includes("/meta")).length;
+  const postedBeforeProto = hMeta.posted.length;
+  for (const badKey of ["toString", "constructor", "__proto__", "valueOf"]) {{
+    hMeta.emitFrame({{ type: badKey, reqId: "bad_" + badKey }});
+    hMeta.sse().onChange(badKey, {{}});
+  }}
+  await hMeta.flush();
+  assert.strictEqual(hMeta.apiCalls.filter((c) => c.url.includes("/meta")).length, metaCallsBeforeProto);
+  assert.strictEqual(hMeta.posted.length, postedBeforeProto);
+
+  // 9. Request-ID-correlated bridge.before_reload_ack
+  const hAck = makeHarness();
+  let ackRenderCount = 0;
+  hAck.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      ackRenderCount += 1;
+      hAck.elements.get("artifact-frame")._nonce = "fn_a_" + ackRenderCount;
+      return hAck.okJson({{
+        frame_nonce: "fn_a_" + ackRenderCount, host_nonce: "hn_a_" + ackRenderCount,
+        rendered_version: ackRenderCount, state_revision: 1,
+        artifact: {{ artifact_id: "art_1", title: "T", version: ackRenderCount, display_badge: "active" }},
+        media: [], stream_cursor: 10 + ackRenderCount, srcdoc: "<html></html>",
+      }});
+    }}
+    return hAck.okJson({{}});
+  }});
+  hAck.boot();
+  await hAck.flush();
+  hAck.elements.get("artifact-frame").dispatch("load"); // marks frameBootstrapped = true
+  hAck.emitFrame({{ type: "bridge.ready" }});
+  await hAck.flush();
+  assert.strictEqual(ackRenderCount, 1);
+
+  // Start overlapping reloads #1 and #2
+  hAck.elements.get("btn-reload-update").dispatch("click");
+  const reload1Msg = hAck.posted.filter((m) => m.type === "host.before_reload").slice(-1)[0];
+  assert.ok(reload1Msg && reload1Msg.reqId);
+  hAck.elements.get("btn-reload-update").dispatch("click");
+  const reload2Msg = hAck.posted.filter((m) => m.type === "host.before_reload").slice(-1)[0];
+  assert.ok(reload2Msg && reload2Msg.reqId && reload2Msg.reqId !== reload1Msg.reqId);
+
+  // Earlier ACK (reload #1) and empty reqId MUST NOT release reload #2!
+  hAck.emitFrame({{ type: "bridge.before_reload_ack", reqId: reload1Msg.reqId }});
+  hAck.emitFrame({{ type: "bridge.before_reload_ack", reqId: "" }});
+  await hAck.flush();
+  assert.strictEqual(ackRenderCount, 1);
+
+  // Matching ACK (reload #2) releases reload #2 immediately!
+  hAck.emitFrame({{ type: "bridge.before_reload_ack", reqId: reload2Msg.reqId }});
+  await hAck.flush();
+  assert.strictEqual(ackRenderCount, 2);
+
+  // 10. Confirmation revision drift + mobile actions + unexpected iframe load
+  const hMob = makeHarness();
+  let mobStateResp = {{ artifact_version: 1, state_revision: 3, state: {{ count: 3 }} }};
+  let lastEventBody = null;
+  let lastArchiveBody = null;
+  let mobArchived = false;
+  let deleteCalled = false;
+  hMob.setFetch((url, opts) => {{
+    if (url.includes("/render")) {{
+      hMob.elements.get("artifact-frame")._nonce = "fn_mob";
+      return hMob.okJson({{
+        frame_nonce: "fn_mob", host_nonce: "hn_mob", rendered_version: 1, state_revision: 1,
+        artifact: {{ artifact_id: "art_1", title: "T", version: 1, display_badge: "active", push_mode: "explicit_submit", lifecycle_status: "active" }},
+        media: [], stream_cursor: 5, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/state") && opts.method === "GET") return hMob.okJson(mobStateResp);
+    if (url.includes("/events")) {{
+      lastEventBody = JSON.parse(opts.body);
+      return hMob.okJson({{ state_revision: 4, event_id: "ev_1" }});
+    }}
+    if (url.includes("/archive")) {{
+      lastArchiveBody = JSON.parse(opts.body);
+      mobArchived = Boolean(lastArchiveBody.archived);
+      return hMob.okJson({{ ok: true }});
+    }}
+    if (opts && opts.method === "DELETE") {{
+      deleteCalled = true;
+      return hMob.okJson({{ ok: true }});
+    }}
+    if (url.includes("/meta")) {{
+      return hMob.okJson({{
+        stream_cursor: mobArchived ? 7 : 6,
+        artifact: {{
+          artifact_id: "art_1", title: "T", version: 1,
+          display_badge: mobArchived ? "archived" : "active",
+          push_mode: "explicit_submit",
+          lifecycle_status: mobArchived ? "archived" : "active",
+        }},
+      }});
+    }}
+    return hMob.okJson({{}});
+  }});
+  hMob.boot();
+  await hMob.flush();
+  hMob.elements.get("artifact-frame").dispatch("load"); // first legitimate load
+  hMob.emitFrame({{ type: "bridge.ready" }});
+  await hMob.flush();
+
+  // Open submit confirmation at rev 1, then drift server state to rev 3
+  hMob.emitFrame({{ type: "bridge.submit", reqId: "sub_drift", action: "approve", state: {{ count: 1 }}, expectedRevision: 1 }});
+  assert.strictEqual(hMob.elements.get("confirm-banner").hidden, false);
+  hMob.sse().onChange("artifact.state_changed", {{ payload: {{ state_revision: 3 }} }});
+  await hMob.flush();
+  // First Confirm send detects drift, refreshes state, keeps banner open, does NOT POST /events
+  hMob.elements.get("btn-confirm-send").dispatch("click");
+  await hMob.flush();
+  assert.strictEqual(lastEventBody, null);
+  assert.strictEqual(hMob.elements.get("confirm-banner").hidden, false);
+  assert.ok(hMob.elements.get("confirm-text").textContent.includes("rev 1"));
+  // Second Confirm send submits refreshed revision 3 and refreshed state
+  hMob.elements.get("btn-confirm-send").dispatch("click");
+  await hMob.flush();
+  assert.ok(lastEventBody);
+  assert.strictEqual(lastEventBody.expected_revision, 3);
+  assert.deepStrictEqual(lastEventBody.state, {{ count: 3 }});
+  assert.strictEqual(hMob.elements.get("confirm-banner").hidden, true);
+
+  // Mobile menu toggle + outside click + mobile archive + mobile delete
+  hMob.elements.get("btn-more-menu").dispatch("click", {{ stopPropagation: () => {{}} }});
+  assert.strictEqual(hMob.elements.get("mobile-menu").hidden, false);
+  hMob.emitDoc("pointerdown", {{ target: {{}} }});
+  assert.strictEqual(hMob.elements.get("mobile-menu").hidden, true);
+  hMob.elements.get("btn-more-menu").dispatch("click", {{ stopPropagation: () => {{}} }});
+  hMob.elements.get("btn-archive-mobile").dispatch("click");
+  await hMob.flush();
+  assert.strictEqual(hMob.elements.get("mobile-menu").hidden, true);
+  assert.deepStrictEqual(lastArchiveBody, {{ archived: true }});
+  assert.strictEqual(hMob.elements.get("btn-archive-mobile").textContent, "Unarchive");
+
+  // Unexpected second iframe load disconnects bridge and latches manual reload banner
+  hMob.elements.get("artifact-frame").dispatch("load");
+  assert.strictEqual(hMob.elements.get("update-banner").hidden, false);
+  assert.ok(hMob.elements.get("update-text").textContent.includes("unexpectedly"));
+
+  hMob.elements.get("btn-more-menu").dispatch("click", {{ stopPropagation: () => {{}} }});
+  hMob.elements.get("btn-delete-mobile").dispatch("click");
+  await hMob.flush();
+  assert.strictEqual(hMob.elements.get("mobile-menu").hidden, true);
+  assert.strictEqual(deleteCalled, true);
+  assert.strictEqual(hMob.sandbox.location.href, "/");
 
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
