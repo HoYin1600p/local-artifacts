@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENDOR_DIR = REPO_ROOT / "src" / "local_artifacts" / "resources" / "vendor"
@@ -94,11 +94,33 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _download_bytes(url: str, timeout: float = 30.0) -> bytes:
-    req = Request(url, headers={"User-Agent": "local-artifacts-vendor-bundler/1.0"})
-    with urlopen(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status} while fetching {url}")
-        return resp.read()
+    """Download bytes strictly over HTTPS, following up to 3 HTTPS-only redirects."""
+    current_url = url
+    headers = {"User-Agent": "local-artifacts-vendor-bundler/1.0"}
+    for _ in range(4):
+        parsed = urlsplit(current_url)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise ValueError(f"Refusing non-HTTPS vendor URL: {current_url}")
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        conn = http.client.HTTPSConnection(parsed.hostname, port=parsed.port or 443, timeout=timeout)
+        try:
+            conn.request("GET", target, headers=headers)
+            resp = conn.getresponse()
+            if resp.status in {301, 302, 303, 307, 308}:
+                location = resp.getheader("Location")
+                resp.read()
+                if not location:
+                    raise RuntimeError(f"HTTP {resp.status} redirect without Location for {current_url}")
+                current_url = urljoin(current_url, location)
+                continue
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status} while fetching {current_url}")
+            return resp.read()
+        finally:
+            conn.close()
+    raise RuntimeError(f"Too many redirects while fetching {url}")
 
 
 def _fetch_license_texts(aliases: list[str]) -> dict[str, str]:
@@ -163,7 +185,7 @@ def refresh_notices() -> int:
     aliases = sorted(libraries.keys())
     try:
         license_texts = _fetch_license_texts(aliases)
-    except (HTTPError, URLError, OSError, RuntimeError, KeyError) as exc:
+    except (http.client.HTTPException, OSError, RuntimeError, ValueError, KeyError) as exc:
         print(f"ERROR: Failed to fetch upstream license texts: {exc}", file=sys.stderr)
         return 1
     _write_notices(libraries, license_texts)
@@ -189,7 +211,7 @@ def bundle() -> int:
         try:
             content = _download_bytes(spec.source_url)
             lic_raw = _download_bytes(spec.license_url)
-        except (HTTPError, URLError, OSError, RuntimeError) as exc:
+        except (http.client.HTTPException, OSError, RuntimeError, ValueError) as exc:
             print(f"ERROR: Failed to download {spec.alias}: {exc}", file=sys.stderr)
             return 1
 

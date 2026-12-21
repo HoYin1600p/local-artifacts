@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Any, Literal, get_type_hints
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from local_artifacts import __version__
 from local_artifacts.core.config import ClientConfig
@@ -32,6 +33,51 @@ _MISSING_MCP_MSG = (
     "The 'mcp' optional dependency is required to run local-artifacts-mcp. "
     "Install it with: pip install 'local-artifacts[mcp]'"
 )
+
+
+class _PublishArtifactParams(BaseModel):
+    title: str
+    html: str
+    description: str = ""
+    libraries: list[str] | None = None
+    initial_state: dict[str, Any] | None = None
+    state_schema_version: int = 1
+    push_mode: Literal["explicit_submit", "debounced_live"] = "explicit_submit"
+    debounce_ms: int = DEFAULT_DEBOUNCE_MS
+    await_input: bool = True
+    harness: Literal["antigravity", "hermes", "codex", "standalone"] | None = None
+    session_id: str | None = None
+    project_id: str | None = None
+    profile: str | None = None
+    cwd: str | None = None
+    on_closed: Literal[
+        "notify_only", "project_fallback", "new_session_fallback", "exec_fallback"
+    ] = "notify_only"
+    origin_client_id: str | None = None
+    media_paths: list[str] | None = None
+    idempotency_key: str | None = None
+
+
+def _bind_model_signature(
+    fn: Any,
+    model_cls: type[BaseModel],
+    return_annotation: Any,
+) -> None:
+    """Attach an ``inspect.Signature`` matching ``model_cls`` so MCP emits the exact flat tool schema."""
+    hints = get_type_hints(model_cls)
+    params = [
+        inspect.Parameter(
+            name,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD
+            if field.is_required()
+            else inspect.Parameter.KEYWORD_ONLY,
+            default=inspect.Parameter.empty if field.is_required() else field.default,
+            annotation=hints[name],
+        )
+        for name, field in model_cls.model_fields.items()
+    ]
+    fn.__signature__ = inspect.Signature(params, return_annotation=return_annotation)
+    fn.__annotations__ = {**hints, "return": return_annotation}
 
 
 def _import_mcp_server() -> tuple[type[Any], type[Any], type[Exception]]:
@@ -121,29 +167,7 @@ def create_mcp_server(
         lifespan=_lifespan,
     )
 
-    @mcp.tool(annotations=write_safe)
-    async def publish_artifact(
-        title: str,
-        html: str,
-        description: str = "",
-        libraries: list[str] | None = None,
-        initial_state: dict[str, Any] | None = None,
-        state_schema_version: int = 1,
-        push_mode: Literal["explicit_submit", "debounced_live"] = "explicit_submit",
-        debounce_ms: int = DEFAULT_DEBOUNCE_MS,
-        await_input: bool = True,
-        harness: Literal["antigravity", "hermes", "codex", "standalone"] | None = None,
-        session_id: str | None = None,
-        project_id: str | None = None,
-        profile: str | None = None,
-        cwd: str | None = None,
-        on_closed: Literal[
-            "notify_only", "project_fallback", "new_session_fallback", "exec_fallback"
-        ] = "notify_only",
-        origin_client_id: str | None = None,
-        media_paths: list[str] | None = None,
-        idempotency_key: str | None = None,
-    ) -> dict[str, Any]:
+    async def publish_artifact(**kwargs: Any) -> dict[str, Any]:
         """Publish a new interactive or standalone HTML artifact.
 
         Optionally pass ``media_paths`` (each ``"alias=path"`` or ``"path"``) to
@@ -154,27 +178,28 @@ def create_mcp_server(
         ``version`` (aliased as ``current_version``), and status fields.
         """
         try:
+            params = _PublishArtifactParams(**kwargs)
             ctx = resolve_session_context(
-                harness=harness,
-                session_id=session_id,
-                project_id=project_id,
-                profile=profile,
-                cwd=cwd,
-                origin_client_id=origin_client_id,
-                await_input=await_input,
+                harness=params.harness,
+                session_id=params.session_id,
+                project_id=params.project_id,
+                profile=params.profile,
+                cwd=params.cwd,
+                origin_client_id=params.origin_client_id,
+                await_input=params.await_input,
                 default_client_id=cfg.client_id,
             )
-            effective_await = False if ctx.harness == Harness.STANDALONE and not ctx.session_id else await_input
-            effective_cwd = "" if on_closed == "notify_only" else ctx.cwd
+            effective_await = False if ctx.harness == Harness.STANDALONE and not ctx.session_id else params.await_input
+            effective_cwd = "" if params.on_closed == "notify_only" else ctx.cwd
             req = PublishArtifactRequest(
-                title=title,
-                description=description,
-                html=html,
-                libraries=libraries or [],
-                initial_state=initial_state or {},
-                state_schema_version=state_schema_version,
-                push_mode=PushMode(push_mode),
-                debounce_ms=debounce_ms,
+                title=params.title,
+                description=params.description,
+                html=params.html,
+                libraries=params.libraries or [],
+                initial_state=params.initial_state or {},
+                state_schema_version=params.state_schema_version,
+                push_mode=PushMode(params.push_mode),
+                debounce_ms=params.debounce_ms,
                 await_input=effective_await,
                 harness=ctx.harness,
                 session_id=ctx.session_id,
@@ -183,17 +208,25 @@ def create_mcp_server(
                     project_id=ctx.project_id,
                     cwd=effective_cwd,
                     profile=ctx.profile,
-                    on_closed=on_closed,
+                    on_closed=params.on_closed,
                 ),
             )
             result = await api.publish_with_media(
                 req,
-                media_paths,
-                idempotency_key=idempotency_key,
+                params.media_paths,
+                idempotency_key=params.idempotency_key,
             )
             return _with_current_version_alias(result)
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
+
+    _bind_model_signature(publish_artifact, _PublishArtifactParams, dict[str, Any])
+    mcp.add_tool(
+        publish_artifact,
+        name="publish_artifact",
+        description=publish_artifact.__doc__,
+        annotations=write_safe,
+    )
 
     @mcp.tool(annotations=write_safe)
     async def update_artifact(

@@ -32,23 +32,111 @@ from local_artifacts.server.db.schema import (
     _artifact_url,
 )
 
-# 5a: Shared FIFO eligibility predicate across scheduler wakeup and claiming.
+# 5a: Static SQL queries with inlined FIFO eligibility predicate across scheduler wakeup and claiming.
 # An in_flight delivery blocks FIFO even if its artifact was archived;
 # only queued/retry_scheduled blockers require an active artifact.
-_FIFO_NOT_BLOCKED_SQL = """
-    NOT EXISTS (
-        SELECT 1 FROM deliveries d2
-        JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
-        WHERE d2.binding_id = d.binding_id
-          AND (
-              d2.status = 'in_flight'
-              OR (
-                  a2.lifecycle_status = 'active'
-                  AND d2.status IN ('queued', 'retry_scheduled')
-                  AND d2.seq < d.seq
-              )
+_NEXT_WAKEUP_ALL_SQL = """
+    SELECT MIN(ts) AS next_ts FROM (
+        SELECT MIN(d.next_attempt_at_ms) AS ts
+        FROM deliveries d
+        JOIN artifacts a ON a.artifact_id = d.artifact_id
+        WHERE d.status IN ('queued', 'retry_scheduled')
+          AND a.lifecycle_status = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM deliveries d2
+              JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
+              WHERE d2.binding_id = d.binding_id
+                AND (
+                    d2.status = 'in_flight'
+                    OR (
+                        a2.lifecycle_status = 'active'
+                        AND d2.status IN ('queued', 'retry_scheduled')
+                        AND d2.seq < d.seq
+                    )
+                )
           )
+        UNION ALL
+        SELECT MIN(d.lease_expires_at_ms) AS ts
+        FROM deliveries d
+        WHERE d.status = 'in_flight'
+          AND d.lease_expires_at_ms IS NOT NULL
     )
+"""
+
+_NEXT_WAKEUP_INFLIGHT_SQL = """
+    SELECT MIN(d.lease_expires_at_ms) AS next_ts
+    FROM deliveries d
+    WHERE d.status = 'in_flight'
+      AND d.lease_expires_at_ms IS NOT NULL
+"""
+
+_NEXT_WAKEUP_FILTERED_SQL = """
+    SELECT MIN(ts) AS next_ts FROM (
+        SELECT MIN(d.next_attempt_at_ms) AS ts
+        FROM deliveries d
+        JOIN artifacts a ON a.artifact_id = d.artifact_id
+        WHERE d.status IN ('queued', 'retry_scheduled')
+          AND a.lifecycle_status = 'active'
+          AND EXISTS (
+              SELECT 1 FROM json_each(?) AS je
+              WHERE d.target_client_id = json_extract(je.value, '$.c')
+                AND d.harness = json_extract(je.value, '$.h')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM deliveries d2
+              JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
+              WHERE d2.binding_id = d.binding_id
+                AND (
+                    d2.status = 'in_flight'
+                    OR (
+                        a2.lifecycle_status = 'active'
+                        AND d2.status IN ('queued', 'retry_scheduled')
+                        AND d2.seq < d.seq
+                    )
+                )
+          )
+        UNION ALL
+        SELECT MIN(d.lease_expires_at_ms) AS ts
+        FROM deliveries d
+        WHERE d.status = 'in_flight'
+          AND d.lease_expires_at_ms IS NOT NULL
+    )
+"""
+
+_CLAIM_CANDIDATES_SQL = """
+    SELECT d.*,
+           a.title AS artifact_title,
+           a.current_version AS artifact_version,
+           sb.binding_revision,
+           sb.current_session_id,
+           sb.profile AS binding_profile,
+           e.action AS event_action,
+           e.payload_json AS event_payload_json,
+           e.state_snapshot_json AS event_state_json,
+           e.state_revision AS event_state_revision,
+           e.created_at_ms AS event_created_at_ms
+    FROM deliveries d
+    JOIN artifacts a ON a.artifact_id = d.artifact_id
+    JOIN session_bindings sb ON sb.binding_id = d.binding_id
+    JOIN events e ON e.event_id = d.event_id
+    WHERE d.status IN ('queued', 'retry_scheduled')
+      AND a.lifecycle_status = 'active'
+      AND d.next_attempt_at_ms <= ?
+      AND d.target_client_id IN (SELECT value FROM json_each(?))
+      AND NOT EXISTS (
+          SELECT 1 FROM deliveries d2
+          JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
+          WHERE d2.binding_id = d.binding_id
+            AND (
+                d2.status = 'in_flight'
+                OR (
+                    a2.lifecycle_status = 'active'
+                    AND d2.status IN ('queued', 'retry_scheduled')
+                    AND d2.seq < d.seq
+                )
+            )
+      )
+    ORDER BY d.seq ASC
 """
 
 
@@ -157,58 +245,21 @@ class OutboxRepoMixin:
         harness (and are FIFO head on an active artifact) contribute to the wakeup time, while
         in-flight lease expirations are always included so stale leases are reclaimed promptly.
         """
-        fifo_not_exists = _FIFO_NOT_BLOCKED_SQL
-        in_flight_sql = """
-            SELECT MIN(d.lease_expires_at_ms) AS ts
-            FROM deliveries d
-            WHERE d.status = 'in_flight'
-              AND d.lease_expires_at_ms IS NOT NULL
-        """
         if eligible_client_harnesses is None:
-            sql = f"""
-                SELECT MIN(ts) AS next_ts FROM (
-                    SELECT MIN(d.next_attempt_at_ms) AS ts
-                    FROM deliveries d
-                    JOIN artifacts a ON a.artifact_id = d.artifact_id
-                    WHERE d.status IN ('queued', 'retry_scheduled')
-                      AND a.lifecycle_status = 'active'
-                      AND {fifo_not_exists}
-                    UNION ALL
-                    {in_flight_sql}
-                )
-            """
-            row = await self._read_fetchone(sql)
+            row = await self._read_fetchone(_NEXT_WAKEUP_ALL_SQL)
         else:
-            pair_clauses: list[str] = []
-            params: list[Any] = []
-            for cid, harnesses in eligible_client_harnesses.items():
-                if not harnesses:
-                    continue
-                h_list = sorted(harnesses)
-                placeholders = ",".join("?" for _ in h_list)
-                pair_clauses.append(f"(d.target_client_id = ? AND d.harness IN ({placeholders}))")
-                params.append(cid)
-                params.extend(h_list)
-            if not pair_clauses:
-                row = await self._read_fetchone(
-                    f"SELECT MIN(ts) AS next_ts FROM ({in_flight_sql})"
-                )
+            pair_rows = [
+                {"c": cid, "h": h}
+                for cid, harnesses in eligible_client_harnesses.items()
+                for h in sorted(harnesses)
+            ]
+            if not pair_rows:
+                row = await self._read_fetchone(_NEXT_WAKEUP_INFLIGHT_SQL)
             else:
-                client_filter = " OR ".join(pair_clauses)
-                sql = f"""
-                    SELECT MIN(ts) AS next_ts FROM (
-                        SELECT MIN(d.next_attempt_at_ms) AS ts
-                        FROM deliveries d
-                        JOIN artifacts a ON a.artifact_id = d.artifact_id
-                        WHERE d.status IN ('queued', 'retry_scheduled')
-                          AND a.lifecycle_status = 'active'
-                          AND ({client_filter})
-                          AND {fifo_not_exists}
-                        UNION ALL
-                        {in_flight_sql}
-                    )
-                """
-                row = await self._read_fetchone(sql, params)
+                row = await self._read_fetchone(
+                    _NEXT_WAKEUP_FILTERED_SQL,
+                    (json.dumps(pair_rows),),
+                )
         if row is None or row["next_ts"] is None:
             return None
         return int(row["next_ts"])
@@ -245,35 +296,10 @@ class OutboxRepoMixin:
 
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
-            placeholders = ",".join("?" for _ in client_credits)
-            params: list[Any] = [now_ms, *client_credits.keys()]
-
             # Strict per-binding FIFO and active-artifact guard (M11).
             cur = await conn.execute(
-                f"""
-                SELECT d.*,
-                       a.title AS artifact_title,
-                       a.current_version AS artifact_version,
-                       sb.binding_revision,
-                       sb.current_session_id,
-                       sb.profile AS binding_profile,
-                       e.action AS event_action,
-                       e.payload_json AS event_payload_json,
-                       e.state_snapshot_json AS event_state_json,
-                       e.state_revision AS event_state_revision,
-                       e.created_at_ms AS event_created_at_ms
-                FROM deliveries d
-                JOIN artifacts a ON a.artifact_id = d.artifact_id
-                JOIN session_bindings sb ON sb.binding_id = d.binding_id
-                JOIN events e ON e.event_id = d.event_id
-                WHERE d.status IN ('queued', 'retry_scheduled')
-                  AND a.lifecycle_status = 'active'
-                  AND d.next_attempt_at_ms <= ?
-                  AND d.target_client_id IN ({placeholders})
-                  AND {_FIFO_NOT_BLOCKED_SQL}
-                ORDER BY d.seq ASC
-                """,
-                params,
+                _CLAIM_CANDIDATES_SQL,
+                (now_ms, json.dumps(list(client_credits.keys()))),
             )
             candidates = await cur.fetchall()
             claimed_bindings: set[str] = set()

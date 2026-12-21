@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -514,18 +515,17 @@ class MediaRepoMixin:
         sorted_ids = sorted(artifact_ids)
         for i in range(0, len(sorted_ids), _SQLITE_IN_BATCH_SIZE):
             batch = sorted_ids[i : i + _SQLITE_IN_BATCH_SIZE]
-            ph = ",".join("?" for _ in batch)
             rows_a = await self._read_fetchall(
-                f"SELECT artifact_id FROM artifacts WHERE artifact_id IN ({ph})",
-                batch,
+                "SELECT artifact_id FROM artifacts WHERE artifact_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(batch),),
             )
             valid.update(str(r["artifact_id"]) for r in rows_a)
             remaining = [aid for aid in batch if aid not in valid]
             if remaining:
-                ph_r = ",".join("?" for _ in remaining)
                 rows_r = await self._read_fetchall(
-                    f"SELECT artifact_id FROM artifact_reservations WHERE artifact_id IN ({ph_r}) AND expires_at_ms > ?",
-                    [*remaining, now_ms],
+                    "SELECT artifact_id FROM artifact_reservations "
+                    "WHERE artifact_id IN (SELECT value FROM json_each(?)) AND expires_at_ms > ?",
+                    (json.dumps(remaining), now_ms),
                 )
                 valid.update(str(r["artifact_id"]) for r in rows_r)
         return valid
@@ -538,10 +538,10 @@ class MediaRepoMixin:
         sorted_ids = sorted(media_ids)
         for i in range(0, len(sorted_ids), _SQLITE_IN_BATCH_SIZE):
             batch = sorted_ids[i : i + _SQLITE_IN_BATCH_SIZE]
-            ph = ",".join("?" for _ in batch)
             rows = await self._read_fetchall(
-                f"SELECT media_id, artifact_id, ext FROM artifact_media WHERE media_id IN ({ph})",
-                batch,
+                "SELECT media_id, artifact_id, ext FROM artifact_media "
+                "WHERE media_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(batch),),
             )
             for r in rows:
                 existing[str(r["media_id"])] = (str(r["artifact_id"]), str(r["ext"]))

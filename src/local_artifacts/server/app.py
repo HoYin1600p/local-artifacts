@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from collections.abc import AsyncIterator, Callable
@@ -40,6 +41,13 @@ DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MiB (accommodates 2 MiB JSON-escap
 AUTH_SESSION_MAX_BODY_BYTES = 4 * 1024  # 4 KiB
 _AUTH_SESSION_PATH = "/api/v1/browser/auth/session"
 _MEDIA_UPLOAD_PATH_RE = re.compile(r"^/api/v1/artifacts/[^/]+/media$")
+
+
+def _is_unspecified_bind_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        return False
 
 
 def _http_status_to_code(status_code: int) -> ErrorCode:
@@ -235,7 +243,7 @@ def create_app(
     public_host = urlparse(cfg.public_base_url).hostname or ""
     allowed_hosts.update(_normalize_allowed_host(public_host))
     bind_host = (cfg.bind_host or "").strip().lower().strip("[]")
-    if bind_host and bind_host not in {"0.0.0.0", "::"}:
+    if bind_host and not _is_unspecified_bind_host(bind_host):
         allowed_hosts.update(_normalize_allowed_host(bind_host))
     if extra_allowed_hosts:
         for h in extra_allowed_hosts:

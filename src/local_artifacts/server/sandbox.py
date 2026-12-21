@@ -225,7 +225,7 @@ def rewrite_media_url(
     raw_url: str,
     public_origin: str,
     artifact_id: str | None = None,
-    media_token: str = "",
+    media_token: str | None = None,
 ) -> str:
     """Rewrite matching same-artifact media URLs to absolute origin URLs with optional ``mt``."""
     safe_aid = _validated_artifact_id(artifact_id)
@@ -262,7 +262,7 @@ def rewrite_srcset(
     value: str,
     public_origin: str,
     artifact_id: str | None = None,
-    media_token: str = "",
+    media_token: str | None = None,
 ) -> str:
     """WHATWG-aligned ``srcset`` candidate URL rewriter preserving ``data:`` commas and descriptors."""
     safe_aid = _validated_artifact_id(artifact_id)

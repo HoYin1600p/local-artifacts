@@ -101,7 +101,7 @@ def verify_csrf_token(
     return constant_time_equals(token, expected)
 
 
-def _derive_session_key(secret: str, extra_secret: str = "") -> bytes:
+def _derive_session_key(secret: str, extra_secret: str | None = None) -> bytes:
     if not extra_secret:
         return secret.encode("utf-8")
     return hashlib.sha256(f"{secret}:session:{extra_secret}".encode("utf-8")).digest()
@@ -112,7 +112,7 @@ def sign_session_cookie(
     subject: str,
     *,
     issued_at_sec: int | None = None,
-    extra_secret: str = "",
+    extra_secret: str | None = None,
 ) -> str:
     ts = int(time.time()) if issued_at_sec is None else int(issued_at_sec)
     msg = f"browser:{subject}:{ts}"
@@ -128,7 +128,7 @@ def verify_session_cookie(
     *,
     ttl_sec: int = 86_400 * 7,
     now_sec: int | None = None,
-    extra_secret: str = "",
+    extra_secret: str | None = None,
 ) -> bool:
     if not secret or not cookie_val or "." not in cookie_val:
         return False
@@ -143,8 +143,9 @@ def verify_session_cookie(
     return constant_time_equals(cookie_val, expected)
 
 
-def _derive_media_key(secret: str, extra_secret: str = "") -> bytes:
-    return hashlib.sha256(f"{secret}:media:{extra_secret}".encode("utf-8")).digest()
+def _derive_media_key(secret: str, extra_secret: str | None = None) -> bytes:
+    extra = extra_secret or ""
+    return hashlib.sha256(f"{secret}:media:{extra}".encode("utf-8")).digest()
 
 
 def media_token_bucket_expiry(

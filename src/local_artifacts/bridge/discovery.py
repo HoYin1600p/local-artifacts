@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -104,8 +104,11 @@ def _default_codex_appx_probe() -> str | None:
         ),
     ]
     try:
-        completed = subprocess.run(
+        # shell=False with fixed argv and sanitized_child_env().
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+        completed = subprocess.run(  # nosec B603
             cmd,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=10.0,

@@ -8,7 +8,7 @@ import json
 import os
 import posixpath
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import time
 from pathlib import Path
@@ -204,8 +204,11 @@ def resolve_windowless_python(python_exec: str | None = None, *, platform_name: 
 
 
 def _run_cmd(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    # shell=False with explicit argv list (no shell interpolation).
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+    return subprocess.run(  # nosec B603
         cmd,
+        shell=False,
         check=check,
         capture_output=True,
         text=True,

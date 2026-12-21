@@ -7,6 +7,8 @@ from typing import Any
 from local_artifacts.bridge.discovery import BinaryDiscovery, is_batch_shim
 from local_artifacts.bridge.prompt_builder import build_wake_prompt
 
+# PEP 562 lazy exports via __getattr__ keep [mcp]-only installs free of optional bridge deps.
+# pylint: disable=undefined-all-variable
 __all__ = [
     "BinaryDiscovery",
     "BridgeDaemonClient",

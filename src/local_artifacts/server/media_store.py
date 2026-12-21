@@ -860,8 +860,8 @@ class MediaStore:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if _IS_POSIX:
                         with contextlib.suppress(OSError):
-                            os.chmod(self.media_dir, 0o750)
-                            os.chmod(target.parent, 0o750)
+                            os.chmod(self.media_dir, 0o700)
+                            os.chmod(target.parent, 0o700)
                     try:
                         return open(target, "wb")  # noqa: SIM115
                     except FileNotFoundError:
