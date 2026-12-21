@@ -1,0 +1,13 @@
+---
+exclude_paths:
+  - "tests/**"
+  - "src/local_artifacts/resources/vendor/**"
+
+engines:
+  bandit:
+    exclude_paths:
+      - "tests/**"
+  duplication:
+    exclude_paths:
+      - "tests/**"
+      - "src/local_artifacts/resources/vendor/**"
