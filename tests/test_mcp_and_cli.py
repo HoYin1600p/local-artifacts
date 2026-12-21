@@ -612,3 +612,49 @@ def test_cli_doctor_reports_status(
     assert report["server"]["ok"] is True
     assert report["bridge"]["ok"] is True
     assert set(report["harnesses"].keys()) == {"antigravity", "hermes", "codex"}
+
+
+def test_cli_doctor_uses_binary_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from local_artifacts.bridge import discovery as disc_mod
+
+    seen: dict[str, Any] = {}
+
+    class _FakeDiscovery:
+        def __init__(self, overrides: Any = None) -> None:
+            seen["overrides"] = overrides
+
+        def discover_all(self) -> dict[Harness, str | None]:
+            return {
+                Harness.ANTIGRAVITY: "/custom/agy",
+                Harness.HERMES: "/custom/hermes",
+                Harness.CODEX: None,
+            }
+
+    monkeypatch.setattr(disc_mod, "BinaryDiscovery", _FakeDiscovery)
+    cfg = ClientConfig(server_url="https://artifacts.example.ts.net", state_dir=tmp_path)
+    cfg.binaries.antigravity = "/custom/agy"
+    found = cli._discover_harnesses(cfg)
+    assert seen["overrides"] == cfg.binaries
+    assert found == {"antigravity": "/custom/agy", "hermes": "/custom/hermes", "codex": None}
+
+
+def test_cli_setup_rejects_dual_stdin_with_clear_guidance(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = cli.main(
+        [
+            "setup",
+            "--url",
+            "https://artifacts.example.ts.net",
+            "--token-stdin",
+            "--bridge-token-stdin",
+            "--config",
+            str(tmp_path / "config.toml"),
+            "--skip-health-check",
+        ]
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "--token-file" in err
+    assert "--bridge-token-file" in err

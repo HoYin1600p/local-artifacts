@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 from fastapi.testclient import TestClient
-
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import AuthMode, ErrorCode
@@ -238,3 +237,28 @@ def test_sliding_window_rate_limiter(fake_clock: FakeClock) -> None:
     # After window slides past first event, allowed again
     fake_clock.advance_ms(10_001)
     limiter.check("art_1")
+
+
+def test_duplicate_bridge_token_conflict_and_trusted_host(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+    admin_headers: dict[str, str],
+) -> None:
+    app = create_app(server_config, clock=fake_clock, browser_router_factory=_make_test_browser_router)
+    with TestClient(app) as client:
+        # Register same token on a second client_id -> 409 CLIENT_ID_CONFLICT
+        r_dup = client.post(
+            "/api/v1/admin/bridge-clients",
+            headers=admin_headers,
+            json={"client_id": "workstation-dup", "token": "test-bridge-token-1"},
+        )
+        assert r_dup.status_code == 409
+        assert r_dup.json()["error"]["code"] == ErrorCode.CLIENT_ID_CONFLICT.value
+
+        # Spoofed Host header rejected by TrustedHostMiddleware
+        r_host = client.get("/api/v1/health", headers={"Host": "evil.attacker.example"})
+        assert r_host.status_code == 400
+
+        # Configured public hostname allowed
+        r_ok = client.get("/api/v1/health", headers={"Host": "artifacts.example.ts.net"})
+        assert r_ok.status_code == 200

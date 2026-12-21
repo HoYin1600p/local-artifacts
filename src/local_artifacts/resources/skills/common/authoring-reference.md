@@ -69,7 +69,7 @@ Updates the host chrome unsaved-changes indicator (`CLEAN` vs `DIRTY`). When dir
 
 ### `onHostMessage(handler) -> unsubscribeFn`
 Subscribes to live replies sent by the agent via `reply_to_artifact` (or `update_artifact` with `reply_message`) without reloading the iframe HTML.
-- Handler receives `{ message, status, hostData, artifactVersion, timestamp }`.
+- Handler receives `{ type: "agent_reply", message, status, hostData, artifactVersion, timestamp }`.
 - Returns an unsubscribe function.
 
 ### `onStateChanged(handler) -> unsubscribeFn`
@@ -123,7 +123,7 @@ Prefer `explicit_submit` unless the user explicitly wants continuous live update
       min-height: 100dvh;
       font-family: system-ui, -apple-system, sans-serif;
       background: var(--la-bg, #0f172a);
-      color: var(--la-fg, #e2e8f0);
+      color: var(--la-text, #e2e8f0);
     }
     .card {
       max-width: 640px;
@@ -142,7 +142,7 @@ Prefer `explicit_submit` unless the user explicitly wants continuous live update
       font-size: 16px;
       border-radius: 8px;
       border: 1px solid var(--la-border, #475569);
-      background: var(--la-input-bg, #0f172a);
+      background: var(--la-surface-2, #0f172a);
       color: inherit;
     }
     button {
@@ -230,7 +230,7 @@ Prefer `explicit_submit` unless the user explicitly wants continuous live update
       });
 
       bridge.onHostMessage(function (msg) {
-        if (msg && msg.message) {
+        if (msg && msg.type === "agent_reply" && msg.message) {
           replyEl.textContent = msg.message;
           replyEl.style.display = "block";
         }

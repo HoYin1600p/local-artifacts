@@ -10,7 +10,6 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import (
@@ -302,7 +301,7 @@ async def test_tailscale_header_no_display_name_fallback(server_config: ServerCo
 
 async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, fake_clock: FakeClock) -> None:
     app, repo, *_ = _make_app(server_config, fake_clock)
-    csrf = sign_csrf_token(server_config.csrf_secret, "alice@example.com")
+    csrf = sign_csrf_token(server_config.csrf_secret, "ts:alice@example.com", issued_at_sec=fake_clock.now_ms() // 1000)
     headers = {
         "Tailscale-User-Login": "alice@example.com",
         "Origin": server_config.public_origin,
@@ -311,11 +310,31 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         "X-Artifact-CSRF": csrf,
     }
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=server_config.public_base_url) as client:
+        # Title containing template token must render literally (no re-expansion)
+        repo.summary = repo.summary.model_copy(update={"title": "Demo {{HOST_CONFIG_JSON}}"})
         page = await client.get("/a/art_demo", headers={"Tailscale-User-Login": "alice@example.com"})
         assert page.status_code == 200
+        assert "Demo {{HOST_CONFIG_JSON}}" in page.text
         assert 'sandbox="allow-scripts allow-forms"' in page.text
         assert "allow-same-origin" not in page.text
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+
+        # GET /state and /meta expose draft_state
+        st = await client.get("/api/v1/browser/artifacts/art_demo/state", headers={"Tailscale-User-Login": "alice@example.com"})
+        assert st.status_code == 200
+        assert st.json()["state"] == {"name": "Alice"}
+        assert st.json()["draft_state"] == {"name": "Alice"}
+        meta = await client.get("/api/v1/browser/artifacts/art_demo/meta", headers={"Tailscale-User-Login": "alice@example.com"})
+        assert meta.status_code == 200
+        assert meta.json()["draft_state"] == {"name": "Alice"}
+
+        # Login session endpoint disabled outside bearer_only mode
+        r_sess = await client.post(
+            "/api/v1/browser/auth/session",
+            headers={"Origin": server_config.public_origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+            json={"token": server_config.browser_token},
+        )
+        assert r_sess.status_code == 404
 
         ren = await client.get("/api/v1/browser/artifacts/art_demo/render", headers={"Tailscale-User-Login": "alice@example.com"})
         assert ren.status_code == 200
@@ -369,6 +388,10 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         assert r_evt.status_code == 200
 
         del_headers = {k: v for k, v in headers.items() if k != "Content-Type"}
+        # Stray alias DELETE /api/v1/browser/{id} is removed
+        r_alias = await client.delete("/api/v1/browser/art_demo", headers=del_headers)
+        assert r_alias.status_code in {404, 405}
+
         r_del = await client.delete("/api/v1/browser/artifacts/art_demo", headers=del_headers)
         assert r_del.status_code == 200
         assert repo.deleted_ids == ["art_demo"]
@@ -380,6 +403,31 @@ async def test_render_and_csrf_protected_mutations(server_config: ServerConfig, 
         )
         assert r_ref.status_code == 200
         assert r_ref.json()["csrf_token"]
+
+
+async def test_login_open_redirect_and_rate_limit(fake_clock: FakeClock, tmp_path: Any) -> None:
+    cfg = ServerConfig(
+        public_base_url="https://artifacts.example.ts.net",
+        db_path=tmp_path / "artifacts.db",
+        auth_mode=AuthMode.BEARER_ONLY,
+        browser_token="super-secret-browser-tok",
+        csrf_secret="csrf-secret-value-0123456789abcdef",
+    )
+    app, *_ = _make_app(cfg, fake_clock)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cfg.public_base_url) as client:
+        # Control char open redirect attempt neutralized to "/"
+        r_next = await client.get("/login?next=/%09/evil.example")
+        assert r_next.status_code == 200
+        assert 'var nextUrl = "/";' in r_next.text
+
+        # Rate-limit brute-force failed login attempts
+        login_headers = {"Origin": cfg.public_origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"}
+        statuses = []
+        for _ in range(11):
+            r = await client.post("/api/v1/browser/auth/session", headers=login_headers, json={"token": "wrong"})
+            statuses.append(r.status_code)
+        assert statuses[:9] == [401] * 9
+        assert 429 in statuses
 
 
 async def test_bearer_only_login_sets_secure_httponly_cookie(fake_clock: FakeClock, tmp_path: Any) -> None:
@@ -540,3 +588,71 @@ async def test_sse_cursor_expired_emits_stream_reset(server_config: ServerConfig
     assert received[1][0] == "stream.reset"
     assert received[1][1]["stream_cursor"] == 42
     assert not pubsub.queues
+
+
+async def test_sse_last_event_id_pagination_and_live_presence(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+) -> None:
+    cfg = server_config.model_copy(update={"sse_heartbeat_interval_sec": 0.08})
+    app, _, changelog, pubsub, _ = _make_app(cfg, fake_clock)
+
+    # Seed 250 entries to verify multi-page catch-up loop (>200 limit)
+    for seq in range(1, 251):
+        changelog.entries.append(
+            ChangeLogEntry(
+                change_seq=seq,
+                artifact_id="art_demo",
+                change_type="artifact.updated",
+                payload={"version": 1},
+                created_at_ms=seq,
+            )
+        )
+
+    # Inject an ephemeral live bridge.presence (change_seq=0) and stream.reset sentinel
+    def _inject_live() -> None:
+        changelog.on_read_hook = None
+        pubsub.publish(
+            ChangeLogEntry(
+                change_seq=0,
+                artifact_id=None,
+                change_type="bridge.presence",
+                payload={"client_id": "workstation-1", "online": False},
+                created_at_ms=999,
+            )
+        )
+        pubsub.publish(
+            ChangeLogEntry(
+                change_seq=0,
+                artifact_id=None,
+                change_type="stream.reset",
+                payload={"reason": "queue_overflow"},
+                created_at_ms=1000,
+            )
+        )
+
+    changelog.on_read_hook = _inject_live
+
+    received = await _collect_sse_events(
+        app,
+        "/api/v1/browser/stream",
+        query_string="after=0&artifact_id=art_demo",
+        headers={
+            "Tailscale-User-Login": "alice@example.com",
+            "Last-Event-ID": "20",
+        },
+        stop_when=lambda evs: any(ev == "stream.reset" for ev, _ in evs),
+    )
+
+    # Must honor Last-Event-ID=20 and paginate through 250 without dropping gaps!
+    seqs = [data["change_seq"] for ev, data in received if ev == "artifact.updated"]
+    assert seqs == list(range(21, 251))
+
+    # Ephemeral bridge.presence must NOT be dropped by change_seq <= last_seq
+    presences = [data for ev, data in received if ev == "bridge.presence"]
+    assert len(presences) >= 2
+    live_p = presences[-1]
+    assert live_p["client_id"] == "workstation-1"
+    assert live_p["online"] is False
+    assert isinstance(live_p["connected_clients"], list)
+    assert any(ev == "stream.reset" for ev, _ in received)

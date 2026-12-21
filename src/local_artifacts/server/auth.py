@@ -66,7 +66,11 @@ async def require_bridge_auth(request: Request, db: ArtifactDatabase) -> str:
     client_id = await db.authenticate_bridge_token(token)
     if not client_id:
         raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Invalid or revoked bridge token.")
-    header_cid = (request.headers.get("X-Bridge-Client-Id") or "").strip()
+    header_cid = (
+        request.headers.get("X-Bridge-Client-Id")
+        or request.headers.get("X-Client-Id")
+        or ""
+    ).strip()
     if header_cid and header_cid != client_id:
         raise LocalArtifactsError(
             ErrorCode.CLIENT_ID_CONFLICT,
@@ -211,14 +215,25 @@ class SlidingWindowRateLimiter:
         cutoff = now_ms - self.window_ms
         with self._lock:
             dq = self._buckets.get(key)
+            if dq is not None:
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                if not dq:
+                    self._buckets.pop(key, None)
+                    dq = None
             if dq is None:
                 dq = deque()
                 self._buckets[key] = dq
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
             if len(dq) >= self.max_events:
                 return False
             dq.append(now_ms)
+            # Periodically prune completely expired buckets to bound memory.
+            if len(self._buckets) > 1024:
+                expired_keys = [
+                    k for k, b in self._buckets.items() if not b or b[-1] <= cutoff
+                ]
+                for k in expired_keys:
+                    self._buckets.pop(k, None)
             return True
 
     def check(self, key: str) -> None:

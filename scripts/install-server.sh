@@ -130,6 +130,26 @@ validate_port "--tailscale-https-port" "${TAILSCALE_HTTPS_PORT}"
 [[ "${CLIENT_ID}" =~ ^[a-zA-Z0-9._-]+$ ]] || die "Invalid --client-id: ${CLIENT_ID}"
 [[ "${INSTALL_DIR}" == /* ]] || die "--install-dir must be an absolute path"
 
+validate_public_url() {
+    local url="$1"
+    python3 -c '
+import sys
+from urllib.parse import urlsplit
+
+url = sys.argv[1]
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    raise SystemExit("URL must not contain control characters or newlines")
+parsed = urlsplit(url)
+if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    raise SystemExit(f"URL must use http:// or https:// scheme with a host: {url!r}")
+' "${url}"
+}
+
+if [[ -n "${PUBLIC_URL}" ]]; then
+    command -v python3 >/dev/null 2>&1 || die "python3 is required (Python 3.11+)."
+    validate_public_url "${PUBLIC_URL}" || die "Invalid --public-url: ${PUBLIC_URL}"
+fi
+
 if (( DRY_RUN == 0 )) && [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     die "Please run as root (or pass --dry-run to preview actions)."
 fi
@@ -345,7 +365,7 @@ port, public_url, db_path, auth_mode, client_id = sys.argv[2:7]
 agent_tok = secrets.token_urlsafe(32)
 admin_tok = secrets.token_urlsafe(32)
 csrf_secret = secrets.token_urlsafe(32)
-browser_tok = secrets.token_urlsafe(32)
+browser_tok = secrets.token_urlsafe(32) if auth_mode == "bearer_only" else ""
 bridge_tok = secrets.token_urlsafe(32)
 
 lines = [
@@ -361,6 +381,7 @@ lines = [
     f"LOCAL_ARTIFACTS_AGENT_TOKEN={agent_tok}",
     f"LOCAL_ARTIFACTS_ADMIN_TOKEN={admin_tok}",
     f"LOCAL_ARTIFACTS_CSRF_SECRET={csrf_secret}",
+    "# Used only when LOCAL_ARTIFACTS_AUTH_MODE=bearer_only (disabled in tailscale_header mode)",
     f"LOCAL_ARTIFACTS_BROWSER_TOKEN={browser_tok}",
     f"LOCAL_ARTIFACTS_BRIDGE_TOKENS={client_id}:{bridge_tok}",
     "",
@@ -381,13 +402,19 @@ python3 - "${UNIT_TEMPLATE}" "${UNIT_PATH}" "${SERVICE_USER}" "${VENV_DIR}" "${E
 import sys
 from pathlib import Path
 
+def esc_quoted(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+def esc_spec(val: str) -> str:
+    return val.replace("%", "%%")
+
 tmpl_path, out_path, user, venv_dir, env_file, work_dir = sys.argv[1:7]
 content = Path(tmpl_path).read_text(encoding="utf-8")
 rendered = (
-    content.replace("@SERVICE_USER@", user)
-    .replace("@VENV_DIR@", venv_dir.rstrip("/"))
-    .replace("@ENV_FILE@", env_file)
-    .replace("@WORK_DIR@", work_dir)
+    content.replace("@SERVICE_USER@", esc_spec(user))
+    .replace("@VENV_DIR@", esc_quoted(venv_dir.rstrip("/")))
+    .replace("@ENV_FILE@", esc_spec(env_file))
+    .replace("@WORK_DIR@", esc_spec(work_dir))
 )
 Path(out_path).write_text(rendered, encoding="utf-8")
 PY
@@ -411,4 +438,6 @@ log "Installation complete!"
 log "Server URL: ${PUBLIC_URL}"
 log "Verify health: curl -fsS ${BACKEND_URL}/api/v1/health"
 log "Next on each workstation: copy the agent & bridge tokens securely from ${ENV_FILE} and run:"
-log "  local-artifacts setup --url ${PUBLIC_URL} --client-id ${CLIENT_ID} --token-stdin --bridge-token-stdin"
+log "  local-artifacts setup --url ${PUBLIC_URL} --client-id ${CLIENT_ID}"
+log "  # Or non-interactively using chmod-600 files:"
+log "  local-artifacts setup --url ${PUBLIC_URL} --client-id ${CLIENT_ID} --token-file <agent-token-file> --bridge-token-file <bridge-token-file>"

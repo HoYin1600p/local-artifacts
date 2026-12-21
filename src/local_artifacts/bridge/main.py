@@ -34,31 +34,43 @@ _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 _ARTIFACT_EVENT_RE = re.compile(r"<artifact_event\b.*?</artifact_event>", re.DOTALL | re.IGNORECASE)
 
 
+def _redact_text(text: str, secrets: Sequence[str]) -> str:
+    out = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    out = _ARTIFACT_EVENT_RE.sub("<artifact_event>[REDACTED]</artifact_event>", out)
+    for secret in secrets:
+        if secret in out:
+            out = out.replace(secret, "[REDACTED]")
+    return out
+
+
 class SecretRedactingFilter(logging.Filter):
-    """Redacts bearer tokens, configured secrets, and artifact payload blocks from logs."""
+    """Redacts bearer tokens, configured secrets, and artifact payload blocks from log messages."""
 
     def __init__(self, secrets: Sequence[str] = ()) -> None:
         super().__init__()
         self._secrets = [s for s in secrets if s and len(s) >= 4]
-
-    def _redact(self, text: str) -> str:
-        out = _BEARER_RE.sub(r"\1[REDACTED]", text)
-        out = _ARTIFACT_EVENT_RE.sub("<artifact_event>[REDACTED]</artifact_event>", out)
-        for secret in self._secrets:
-            if secret in out:
-                out = out.replace(secret, "[REDACTED]")
-        return out
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             rendered = record.getMessage()
         except Exception:
             return True
-        redacted = self._redact(rendered)
+        redacted = _redact_text(rendered, self._secrets)
         if redacted != rendered:
             record.msg = redacted
             record.args = ()
         return True
+
+
+class SecretRedactingFormatter(logging.Formatter):
+    """Formatter that redacts tokens and artifact payloads including formatted tracebacks."""
+
+    def __init__(self, fmt: str, secrets: Sequence[str] = ()) -> None:
+        super().__init__(fmt)
+        self._secrets = [s for s in secrets if s and len(s) >= 4]
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_text(super().format(record), self._secrets)
 
 
 def configure_bridge_logging(
@@ -91,7 +103,10 @@ def configure_bridge_logging(
         encoding="utf-8",
     )
     handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        SecretRedactingFormatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s",
+            secrets=secrets,
+        )
     )
     handler.addFilter(SecretRedactingFilter(secrets))
     root.addHandler(handler)

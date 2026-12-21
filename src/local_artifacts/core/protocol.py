@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from local_artifacts.core.constants import (
     DEFAULT_LEASE_TTL_MS,
@@ -13,6 +13,7 @@ from local_artifacts.core.constants import (
     Harness,
     WakeOutcome,
 )
+from local_artifacts.core.security import validate_safe_identifier
 
 # SSE event names emitted by GET /api/v1/browser/stream
 SSE_HEARTBEAT = "heartbeat"
@@ -52,6 +53,13 @@ class DeliveryAckFrame(BaseModel):
     expected_binding_revision: int | None = None
     outcome: WakeOutcome = WakeOutcome.ACCEPTED
     req_id: str = ""
+
+    @field_validator("resolved_session_id")
+    @classmethod
+    def check_resolved_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_safe_identifier(value, field_name="resolved_session_id", allow_empty=True) or None
 
 
 class DeliveryNackFrame(BaseModel):
@@ -107,6 +115,7 @@ class DeliveryDispatchFrame(BaseModel):
     delivery_id: str
     lease_id: str
     attempt: int
+    confirm_generation: int = 0
     lease_expires_at_ms: int
     lease_deadline_at_ms: int
     artifact: DispatchArtifactInfo
@@ -128,6 +137,7 @@ class DeliveryAckOkFrame(BaseModel):
     lease_id: str
     deduplicated: bool = False
     binding_revision: int | None = None
+    lineage_conflict: bool = False
     req_id: str = ""
 
 

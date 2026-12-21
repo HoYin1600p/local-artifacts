@@ -17,6 +17,21 @@ _CONTROL_AND_BIDI_RE = re.compile(
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CLOSING_ARTIFACT_TAG_RE = re.compile(r"</\s*artifact_", re.IGNORECASE)
 _OPENING_ARTIFACT_TAG_RE = re.compile(r"<\s*artifact_", re.IGNORECASE)
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def validate_safe_identifier(value: str, *, field_name: str = "identifier", allow_empty: bool = True) -> str:
+    """Validate IDs passed to harness CLIs (blocks leading '-' flags and cmd.exe metacharacters)."""
+    cleaned = value.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field_name} must not be empty")
+    if not SAFE_IDENTIFIER_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid {field_name}: must start with alphanumeric and contain only [A-Za-z0-9._:-] (max 128 chars)"
+        )
+    return cleaned
 
 
 def generate_id(prefix: str, nbytes: int = 12) -> str:

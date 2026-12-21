@@ -6,12 +6,11 @@ import asyncio
 import html
 import json
 import mimetypes
-import secrets
+import re
 import time
-from collections import deque
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import (
@@ -49,10 +48,15 @@ from local_artifacts.core.security import (
     constant_time_equals,
     escape_script_json,
     generate_nonce,
-    sign_csrf_token,
-    sign_session_cookie,
-    verify_csrf_token,
-    verify_session_cookie,
+)
+from local_artifacts.server.auth import (
+    BROWSER_SESSION_COOKIE_NAME,
+    BROWSER_SESSION_SUBJECT,
+    SlidingWindowRateLimiter,
+    authenticate_browser_request,
+    issue_browser_session_cookie,
+    issue_csrf_token,
+    verify_browser_csrf,
 )
 from local_artifacts.server.sandbox import (
     assemble_srcdoc,
@@ -63,10 +67,10 @@ from local_artifacts.server.sandbox import (
 _SERVER_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _SERVER_DIR / "templates"
 _STATIC_DIR = _SERVER_DIR / "static"
-_SESSION_COOKIE_NAME = "la_session"
-_SESSION_SUBJECT = "browser-session"
 _SESSION_TTL_SEC = 86_400 * 7
-_DEV_SUBJECT = "local-dev"
+_SSE_CATCHUP_PAGE_SIZE = 200
+_SSE_CATCHUP_MAX_ENTRIES = 5_000
+_TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
 _STATIC_MIME_TYPES = {
     ".css": "text/css; charset=utf-8",
@@ -78,32 +82,6 @@ _STATIC_MIME_TYPES = {
     ".ico": "image/x-icon",
     ".map": "application/json; charset=utf-8",
 }
-
-
-class _SlidingWindowRateLimiter:
-    """In-memory per-(user, artifact) wake rate limiter for standalone fallback."""
-
-    def __init__(self, max_per_min: int) -> None:
-        self._max_per_min = max(1, int(max_per_min))
-        self._buckets: dict[tuple[str, str], deque[float]] = {}
-
-    def check(self, user: str, artifact_id: str) -> None:
-        now = time.monotonic()
-        cutoff = now - 60.0
-        key = (user, artifact_id)
-        bucket = self._buckets.get(key)
-        if bucket is None:
-            bucket = deque()
-            self._buckets[key] = bucket
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        if len(bucket) >= self._max_per_min:
-            raise LocalArtifactsError(
-                ErrorCode.RATE_LIMITED,
-                f"Wake rate limit exceeded ({self._max_per_min}/min).",
-                details={"artifact_id": artifact_id},
-            )
-        bucket.append(now)
 
 
 def _format_sse(event_name: str, data: dict[str, Any], *, event_id: int | None = None) -> str:
@@ -142,12 +120,32 @@ def _read_template(name: str) -> str:
     return (_TEMPLATES_DIR / name).read_text(encoding="utf-8")
 
 
+def _render_template(template_text: str, values: dict[str, str]) -> str:
+    """Single-pass token substitution so substituted data can never re-expand tokens."""
+    return _TEMPLATE_TOKEN_RE.sub(
+        lambda match: values.get(match.group(1), match.group(0)),
+        template_text,
+    )
+
+
 def _safe_next_path(raw: str | None) -> str:
     if not raw:
         return "/"
-    if raw.startswith("/") and not raw.startswith("//") and "\\" not in raw:
-        return raw
-    return "/"
+    if not raw.startswith("/") or raw.startswith("//") or "\\" in raw:
+        return "/"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return "/"
+    parsed = urlsplit(raw)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return raw
+
+
+def _parse_last_event_id(request: Request) -> int:
+    raw = (request.headers.get("last-event-id") or "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return 0
 
 
 def _security_headers_for_html(public_origin: str) -> dict[str, str]:
@@ -174,48 +172,44 @@ def _subscribe_pubsub(pubsub: Any, artifact_id: str | None) -> asyncio.Queue[Cha
         return pubsub.subscribe_queue()
 
 
+def _format_presence_payload(
+    *,
+    bridges: Any,
+    stream_cursor: int,
+    entry_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    connected_clients = list(bridges.connected_clients())
+    out: dict[str, Any] = {
+        "online": len(connected_clients) > 0,
+        "connected_clients": connected_clients,
+        "stream_cursor": stream_cursor,
+    }
+    if isinstance(entry_payload, dict):
+        client_id = entry_payload.get("client_id")
+        if client_id is not None:
+            out["client_id"] = str(client_id)
+        if "online" in entry_payload:
+            out["online"] = bool(entry_payload["online"])
+    return out
+
+
 def create_browser_router(deps: BrowserDeps) -> APIRouter:
     """Create the browser/UI/SSE FastAPI router wired to WP-1's ``BrowserDeps``."""
     router = APIRouter()
     config = deps.config
     public_origin = config.public_origin
-    csrf_secret = config.csrf_secret or secrets.token_hex(32)
-    rate_limiter = _SlidingWindowRateLimiter(config.wake_rate_limit_per_min)
-    external_auth = getattr(deps, "auth", None)
+    wake_rate_limiter = deps.rate_limiter or SlidingWindowRateLimiter(
+        config.wake_rate_limit_per_min,
+        clock=deps.clock,
+    )
+    login_rate_limiter = SlidingWindowRateLimiter(
+        max_events=10,
+        window_ms=60_000,
+        clock=deps.clock,
+    )
 
     def _resolve_browser_user(request: Request) -> str:
-        if config.auth_mode == AuthMode.NONE:
-            return _DEV_SUBJECT
-        if config.auth_mode == AuthMode.TAILSCALE_HEADER:
-            # STRICT: read Tailscale-User-Login ONLY; never fall back to Tailscale-User-Name.
-            login = (request.headers.get("tailscale-user-login") or "").strip().lower()
-            if not login:
-                raise LocalArtifactsError(
-                    ErrorCode.UNAUTHORIZED,
-                    "Missing Tailscale-User-Login header.",
-                )
-            allowed = {u.strip().lower() for u in config.allowed_tailscale_users if u.strip()}
-            if allowed and login not in allowed:
-                raise LocalArtifactsError(
-                    ErrorCode.FORBIDDEN_USER,
-                    "Tailscale user is not authorized.",
-                    details={"user": login},
-                )
-            return login
-        if config.auth_mode == AuthMode.BEARER_ONLY:
-            cookie_val = request.cookies.get(_SESSION_COOKIE_NAME, "")
-            if not verify_session_cookie(
-                csrf_secret,
-                cookie_val,
-                _SESSION_SUBJECT,
-                ttl_sec=_SESSION_TTL_SEC,
-            ):
-                raise LocalArtifactsError(
-                    ErrorCode.UNAUTHORIZED,
-                    "Valid browser session cookie required.",
-                )
-            return _SESSION_SUBJECT
-        raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Unsupported auth mode.")
+        return authenticate_browser_request(request, config, clock=deps.clock)
 
     def _verify_same_origin(request: Request) -> None:
         raw_origin = request.headers.get("origin", "")
@@ -233,24 +227,16 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             )
 
     def _verify_csrf(request: Request, subject: str, *, require_json: bool = True) -> None:
-        _verify_same_origin(request)
         if require_json and not _is_json_content_type(request):
+            _verify_same_origin(request)
             raise LocalArtifactsError(
                 ErrorCode.FORBIDDEN_CSRF,
                 "Content-Type must be application/json.",
             )
-        token = request.headers.get("x-artifact-csrf", "")
-        if not verify_csrf_token(csrf_secret, subject, token, ttl_sec=config.csrf_ttl_sec):
-            raise LocalArtifactsError(
-                ErrorCode.FORBIDDEN_CSRF,
-                "Missing or invalid X-Artifact-CSRF token.",
-            )
+        verify_browser_csrf(request, config, subject, clock=deps.clock)
 
     def _check_wake_rate_limit(subject: str, artifact_id: str) -> None:
-        if external_auth is not None and hasattr(external_auth, "check_wake_rate_limit"):
-            external_auth.check_wake_rate_limit(subject, artifact_id)
-            return
-        rate_limiter.check(subject, artifact_id)
+        wake_rate_limiter.check(f"{subject}:{artifact_id}")
 
     async def _read_bounded_bytes(request: Request, max_bytes: int = MAX_PAYLOAD_BYTES) -> bytes:
         body = await request.body()
@@ -268,11 +254,17 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
     async def login_page(next: str = Query(default="/")) -> HTMLResponse:
         safe_next = _safe_next_path(next)
         tpl = _read_template("login.html")
-        rendered = tpl.replace("{{NEXT_URL_JSON}}", escape_script_json(safe_next))
+        rendered = _render_template(tpl, {"NEXT_URL_JSON": escape_script_json(safe_next)})
         return HTMLResponse(rendered, headers=_security_headers_for_html(public_origin))
 
     @router.post("/api/v1/browser/auth/session")
     async def create_browser_session(request: Request) -> JSONResponse:
+        if config.auth_mode != AuthMode.BEARER_ONLY:
+            raise LocalArtifactsError(
+                ErrorCode.INVALID_REQUEST,
+                "Browser session login is enabled only in bearer_only auth mode.",
+                status_code=404,
+            )
         _verify_same_origin(request)
         if not _is_json_content_type(request):
             raise LocalArtifactsError(
@@ -288,13 +280,15 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, "JSON body must be an object.")
         token = str(data.get("token", ""))
         if not config.browser_token or not constant_time_equals(token, config.browser_token):
+            client_ip = request.client.host if request.client else "unknown"
+            login_rate_limiter.check(f"login_fail:{client_ip}")
             raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Invalid browser token.")
 
-        cookie_val = sign_session_cookie(csrf_secret, _SESSION_SUBJECT)
-        csrf_tok = sign_csrf_token(csrf_secret, _SESSION_SUBJECT)
+        cookie_val = issue_browser_session_cookie(config, clock=deps.clock)
+        csrf_tok = issue_csrf_token(config, f"bearer:{BROWSER_SESSION_SUBJECT}", clock=deps.clock)
         resp = JSONResponse({"ok": True, "csrf_token": csrf_tok})
         resp.set_cookie(
-            key=_SESSION_COOKIE_NAME,
+            key=BROWSER_SESSION_COOKIE_NAME,
             value=cookie_val,
             httponly=True,
             secure=_is_cookie_secure(public_origin),
@@ -331,11 +325,19 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
     @router.get("/static/{path:path}")
     async def serve_static_asset(path: str) -> Response:
         if not path or "\\" in path or ".." in path.split("/"):
-            raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, "Invalid static path.", status_code=404)
+            raise LocalArtifactsError(
+                ErrorCode.INVALID_REQUEST,
+                "Invalid static path.",
+                status_code=404,
+            )
         base = _STATIC_DIR.resolve()
         candidate = (base / path).resolve()
         if not candidate.is_relative_to(base) or not candidate.is_file():
-            raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, "Static asset not found.", status_code=404)
+            raise LocalArtifactsError(
+                ErrorCode.INVALID_REQUEST,
+                "Static asset not found.",
+                status_code=404,
+            )
         media_type = _STATIC_MIME_TYPES.get(candidate.suffix.lower())
         if not media_type:
             guessed, _ = mimetypes.guess_type(candidate.name)
@@ -361,7 +363,7 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
                 return RedirectResponse(url="/login?next=/", status_code=303)
             raise
         stream_cursor = await deps.changelog.current_cursor()
-        csrf_tok = sign_csrf_token(csrf_secret, subject)
+        csrf_tok = issue_csrf_token(config, subject, clock=deps.clock)
         host_cfg = {
             "mode": "hub",
             "csrfToken": csrf_tok,
@@ -369,8 +371,12 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             "streamCursor": stream_cursor,
         }
         tpl = _read_template("hub.html")
-        rendered = tpl.replace("{{USER_LABEL}}", html.escape(subject)).replace(
-            "{{HOST_CONFIG_JSON}}", escape_script_json(host_cfg)
+        rendered = _render_template(
+            tpl,
+            {
+                "USER_LABEL": html.escape(subject),
+                "HOST_CONFIG_JSON": escape_script_json(host_cfg),
+            },
         )
         return HTMLResponse(rendered, headers=_security_headers_for_html(public_origin))
 
@@ -390,7 +396,7 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             include_events=False,
         )
         stream_cursor = await deps.changelog.current_cursor()
-        csrf_tok = sign_csrf_token(csrf_secret, subject)
+        csrf_tok = issue_csrf_token(config, subject, clock=deps.clock)
         host_cfg = {
             "mode": "viewer",
             "artifactId": artifact_id,
@@ -399,8 +405,12 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             "streamCursor": stream_cursor,
         }
         tpl = _read_template("artifact.html")
-        rendered = tpl.replace("{{ARTIFACT_TITLE}}", html.escape(full.artifact.title)).replace(
-            "{{HOST_CONFIG_JSON}}", escape_script_json(host_cfg)
+        rendered = _render_template(
+            tpl,
+            {
+                "ARTIFACT_TITLE": html.escape(full.artifact.title),
+                "HOST_CONFIG_JSON": escape_script_json(host_cfg),
+            },
         )
         return HTMLResponse(rendered, headers=_security_headers_for_html(public_origin))
 
@@ -450,11 +460,31 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             {
                 "artifact": _enrich_summary(full.artifact, deps.bridges),
                 "state_revision": full.state_revision,
+                "draft_state": full.draft_state,
                 "latest_delivery": (
                     full.latest_delivery.model_dump(mode="json") if full.latest_delivery else None
                 ),
                 "versions": full.versions,
                 "stream_cursor": stream_cursor,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/api/v1/browser/artifacts/{artifact_id}/state")
+    async def get_artifact_state(request: Request, artifact_id: str) -> JSONResponse:
+        _resolve_browser_user(request)
+        full = await deps.repo.get_artifact(
+            artifact_id,
+            public_base_url=config.public_base_url,
+            include_html=False,
+            include_events=False,
+        )
+        return JSONResponse(
+            {
+                "state": full.draft_state,
+                "draft_state": full.draft_state,
+                "state_revision": full.state_revision,
+                "version": full.artifact.version,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -537,7 +567,7 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
                 ErrorCode.FORBIDDEN_CSRF,
                 "Content-Type must be application/json.",
             )
-        token = sign_csrf_token(csrf_secret, subject)
+        token = issue_csrf_token(config, subject, clock=deps.clock)
         return JSONResponse({"ok": True, "csrf_token": token})
 
     @router.put("/api/v1/browser/artifacts/{artifact_id}/state")
@@ -637,7 +667,6 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
         return JSONResponse(_enrich_summary(summary, deps.bridges))
 
     @router.delete("/api/v1/browser/artifacts/{artifact_id}")
-    @router.delete("/api/v1/browser/{artifact_id}")
     async def delete_browser_artifact(request: Request, artifact_id: str) -> JSONResponse:
         subject = _resolve_browser_user(request)
         _verify_csrf(request, subject, require_json=False)
@@ -654,49 +683,62 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
         artifact_id: str | None = Query(default=None),
     ) -> StreamingResponse:
         _resolve_browser_user(request)
+        effective_after = max(after, _parse_last_event_id(request))
         heartbeat_interval = max(0.05, float(config.sse_heartbeat_interval_sec))
 
         async def event_generator():
             # CRITICAL zero-gap ordering: subscribe BEFORE querying catch-up changelog.
             queue = _subscribe_pubsub(deps.pubsub, artifact_id)
-            seen_seqs: set[int] = set()
-            last_seq = after
+            last_seq = effective_after
             try:
                 current_cursor = await deps.changelog.current_cursor()
-                entries, cursor_expired = await deps.changelog.read_changes_after(
-                    after,
-                    artifact_id=artifact_id,
-                )
+                catchup_cursor = effective_after
+                catchup_entries: list[ChangeLogEntry] = []
+                cursor_expired = False
+                truncated = False
 
-                connected_clients = list(deps.bridges.connected_clients())
+                while True:
+                    batch, expired = await deps.changelog.read_changes_after(
+                        catchup_cursor,
+                        artifact_id=artifact_id,
+                        limit=_SSE_CATCHUP_PAGE_SIZE,
+                    )
+                    if expired:
+                        cursor_expired = True
+                        break
+                    if not batch:
+                        break
+                    catchup_entries.extend(batch)
+                    catchup_cursor = batch[-1].change_seq
+                    if len(batch) < _SSE_CATCHUP_PAGE_SIZE:
+                        break
+                    if len(catchup_entries) >= _SSE_CATCHUP_MAX_ENTRIES:
+                        truncated = True
+                        break
+
                 yield _format_sse(
                     SSE_BRIDGE_PRESENCE,
-                    {
-                        "online": len(connected_clients) > 0,
-                        "connected_clients": connected_clients,
-                        "stream_cursor": current_cursor,
-                    },
+                    _format_presence_payload(bridges=deps.bridges, stream_cursor=current_cursor),
                 )
 
-                if cursor_expired:
-                    last_seq = current_cursor
+                if cursor_expired or truncated:
+                    last_seq = max(current_cursor, catchup_cursor)
                     yield _format_sse(
                         SSE_STREAM_RESET,
                         {
-                            "reason": "cursor_expired",
-                            "requested_after": after,
-                            "stream_cursor": current_cursor,
+                            "reason": "cursor_expired" if cursor_expired else "catchup_truncated",
+                            "requested_after": effective_after,
+                            "stream_cursor": last_seq,
                         },
-                        event_id=current_cursor,
+                        event_id=last_seq,
                     )
                 else:
-                    for entry in entries:
-                        if entry.change_seq in seen_seqs:
+                    for entry in catchup_entries:
+                        if entry.change_seq <= last_seq:
                             continue
                         if artifact_id and entry.artifact_id and entry.artifact_id != artifact_id:
                             continue
-                        seen_seqs.add(entry.change_seq)
-                        last_seq = max(last_seq, entry.change_seq)
+                        last_seq = entry.change_seq
                         yield _format_sse(
                             entry.change_type,
                             entry.model_dump(mode="json"),
@@ -707,6 +749,20 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
                 while True:
                     if await request.is_disconnected():
                         break
+                    if getattr(queue, "_overflowed", False):
+                        try:
+                            queue._overflowed = False  # type: ignore[attr-defined]
+                        except AttributeError:
+                            pass
+                        current_cursor = await deps.changelog.current_cursor()
+                        last_seq = max(last_seq, current_cursor)
+                        yield _format_sse(
+                            SSE_STREAM_RESET,
+                            {"reason": "queue_overflow", "stream_cursor": last_seq},
+                            event_id=last_seq,
+                        )
+                        continue
+
                     remaining = max(0.01, heartbeat_interval - (time.monotonic() - last_heartbeat_at))
                     try:
                         entry = await asyncio.wait_for(queue.get(), timeout=remaining)
@@ -721,14 +777,33 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
                         )
                         continue
 
-                    if entry.change_seq in seen_seqs:
+                    if entry.change_type == SSE_STREAM_RESET:
+                        current_cursor = await deps.changelog.current_cursor()
+                        last_seq = max(last_seq, current_cursor)
+                        yield _format_sse(
+                            SSE_STREAM_RESET,
+                            {"reason": "queue_overflow", "stream_cursor": last_seq},
+                            event_id=last_seq,
+                        )
                         continue
-                    if entry.change_seq <= after and not cursor_expired:
+
+                    # Ephemeral live bridge presence bypasses change_seq monotonicity & omits id:.
+                    if entry.change_type == SSE_BRIDGE_PRESENCE and entry.change_seq == 0:
+                        yield _format_sse(
+                            SSE_BRIDGE_PRESENCE,
+                            _format_presence_payload(
+                                bridges=deps.bridges,
+                                stream_cursor=last_seq,
+                                entry_payload=entry.payload,
+                            ),
+                        )
+                        continue
+
+                    if entry.change_seq <= last_seq:
                         continue
                     if artifact_id and entry.artifact_id and entry.artifact_id != artifact_id:
                         continue
-                    seen_seqs.add(entry.change_seq)
-                    last_seq = max(last_seq, entry.change_seq)
+                    last_seq = entry.change_seq
                     yield _format_sse(
                         entry.change_type,
                         entry.model_dump(mode="json"),

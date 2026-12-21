@@ -47,6 +47,16 @@ def _render_placeholders(template: str, mapping: dict[str, str], *, xml_escape_v
     return rendered
 
 
+def _escape_systemd_quoted(value: str) -> str:
+    """Escape backslashes, double quotes, and % specifiers for double-quoted systemd values."""
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
+def _escape_systemd_specifier(value: str) -> str:
+    """Escape % specifiers for unquoted systemd unit values."""
+    return value.replace("%", "%%")
+
+
 def render_systemd_server_unit(
     *,
     service_user: str,
@@ -59,10 +69,10 @@ def render_systemd_server_unit(
     return _render_placeholders(
         template,
         {
-            "SERVICE_USER": service_user,
-            "VENV_DIR": venv_dir.rstrip("/"),
-            "ENV_FILE": env_file,
-            "WORK_DIR": work_dir,
+            "SERVICE_USER": _escape_systemd_specifier(service_user),
+            "VENV_DIR": _escape_systemd_quoted(venv_dir.rstrip("/")),
+            "ENV_FILE": _escape_systemd_specifier(env_file),
+            "WORK_DIR": _escape_systemd_specifier(work_dir),
         },
     )
 
@@ -78,9 +88,9 @@ def render_systemd_bridge_unit(
     return _render_placeholders(
         template,
         {
-            "PYTHON_EXEC": python_exec,
-            "CONFIG_PATH": config_path,
-            "WORK_DIR": work_dir,
+            "PYTHON_EXEC": _escape_systemd_quoted(python_exec),
+            "CONFIG_PATH": _escape_systemd_quoted(config_path),
+            "WORK_DIR": _escape_systemd_specifier(work_dir),
         },
     )
 
@@ -174,6 +184,7 @@ def _install_windows(
             if uninstall:
                 actions.append(f"Unregister Scheduled Task '{WINDOWS_TASK_NAME}'")
             else:
+                actions.append(f"Ensure directory {state_dir}")
                 actions.append(
                     f"Register Scheduled Task '{WINDOWS_TASK_NAME}' launching {python_exe} "
                     "-m local_artifacts.bridge.main (AtLogOn, RestartCount=999, PT1M, PT0S)"
@@ -189,6 +200,10 @@ def _install_windows(
                 "dry_run": True,
                 "uninstalled": uninstall,
             }
+
+        if not uninstall:
+            actions.append(f"Ensure directory {state_dir}")
+            state_dir.mkdir(parents=True, exist_ok=True)
 
         proc = _run_cmd(cmd, check=False)
         if proc.returncode != 0:

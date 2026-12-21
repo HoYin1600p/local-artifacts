@@ -69,8 +69,9 @@ class HermesWakeAdapter(BaseWakeAdapter):
     """Wakes Hermes sessions via `hermes [-p profile] chat --resume <id> -Q --query-file <tmp>`."""
 
     harness = Harness.HERMES
-    # Prompt is written to a 0600 temp file and passed via --query-file, never inline CLI text.
-    allow_batch_shim_with_query_file = True
+    # Disallow .cmd/.bat shims on Windows so argv tokens (session_id/profile/temp path)
+    # are never passed through cmd.exe /c.
+    allow_batch_shim_with_query_file = False
 
     async def wake(
         self,
@@ -90,7 +91,20 @@ class HermesWakeAdapter(BaseWakeAdapter):
                 message="Hermes CLI binary not found",
             )
 
-        profile = (frame.target.profile or "default").strip() or "default"
+        shim_err = self._reject_batch_shim(binary)
+        if shim_err is not None:
+            return shim_err
+
+        session_id, sid_err = self._validate_arg(frame.target.session_id, field_name="session_id")
+        if sid_err is not None:
+            return sid_err
+
+        profile, prof_err = self._validate_arg(
+            (frame.target.profile or "default").strip() or "default",
+            field_name="profile",
+        )
+        if prof_err is not None:
+            return prof_err
         if not is_profile_allowed(profile, policy):
             return WakeResult(
                 outcome=WakeOutcome.REJECTED,
@@ -105,7 +119,7 @@ class HermesWakeAdapter(BaseWakeAdapter):
             argv = _build_hermes_argv(
                 binary,
                 profile=profile,
-                session_id=frame.target.session_id,
+                session_id=session_id,
                 query_file=query_file,
             )
             try:
@@ -129,7 +143,9 @@ class HermesWakeAdapter(BaseWakeAdapter):
                 )
 
             combined = f"{result.stdout}\n{result.stderr}"
-            rotated_tip = _extract_stderr_session_tip(result.stderr)
+            rotated_tip = self._validate_resolved_session_id(
+                _extract_stderr_session_tip(result.stderr)
+            )
 
             if _INPUT_REQUIRED_MARKER in combined:
                 return WakeResult(
@@ -141,15 +157,6 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     message="Hermes detached awaiting user approval",
                 )
 
-            if _PAUSED_TURN_MARKER in combined.lower():
-                return WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=True,
-                    diagnostic_code="paused_behind_turn",
-                    harness_version=self._version_str,
-                    message="Hermes session paused behind an active turn",
-                )
-
             if result.returncode == 0:
                 return WakeResult(
                     outcome=WakeOutcome.ACCEPTED,
@@ -159,10 +166,24 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     harness_version=self._version_str,
                 )
 
+            if _PAUSED_TURN_MARKER in combined.lower():
+                return WakeResult(
+                    outcome=WakeOutcome.REJECTED,
+                    retryable=True,
+                    diagnostic_code="paused_behind_turn",
+                    harness_version=self._version_str,
+                    message="Hermes session paused behind an active turn",
+                )
+
             fallback = frame.target.fallback_target or {}
             on_closed = str(fallback.get("on_closed", "notify_only"))
             if on_closed == "new_session_fallback" and policy.allow_new_session_fallback:
-                fb_profile = (str(fallback.get("profile", "")).strip() or profile)
+                fb_profile, fb_prof_err = self._validate_arg(
+                    str(fallback.get("profile", "")).strip() or profile,
+                    field_name="profile",
+                )
+                if fb_prof_err is not None:
+                    return fb_prof_err
                 if not is_profile_allowed(fb_profile, policy):
                     return WakeResult(
                         outcome=WakeOutcome.REJECTED,
@@ -212,7 +233,9 @@ class HermesWakeAdapter(BaseWakeAdapter):
                     )
 
                 fb_combined = f"{fb_result.stdout}\n{fb_result.stderr}"
-                fb_tip = _extract_stderr_session_tip(fb_result.stderr)
+                fb_tip = self._validate_resolved_session_id(
+                    _extract_stderr_session_tip(fb_result.stderr)
+                )
                 if _INPUT_REQUIRED_MARKER in fb_combined:
                     return WakeResult(
                         outcome=WakeOutcome.INPUT_REQUIRED,
@@ -221,19 +244,19 @@ class HermesWakeAdapter(BaseWakeAdapter):
                         diagnostic_code="input_required",
                         harness_version=self._version_str,
                     )
-                if _PAUSED_TURN_MARKER in fb_combined.lower():
-                    return WakeResult(
-                        outcome=WakeOutcome.REJECTED,
-                        retryable=True,
-                        diagnostic_code="paused_behind_turn",
-                        harness_version=self._version_str,
-                    )
                 if fb_result.returncode == 0:
                     return WakeResult(
                         outcome=WakeOutcome.ACCEPTED,
                         accepted=True,
                         resolved_session_id=fb_tip,
                         diagnostic_code="new_session_fallback_ok",
+                        harness_version=self._version_str,
+                    )
+                if _PAUSED_TURN_MARKER in fb_combined.lower():
+                    return WakeResult(
+                        outcome=WakeOutcome.REJECTED,
+                        retryable=True,
+                        diagnostic_code="paused_behind_turn",
                         harness_version=self._version_str,
                     )
                 return WakeResult(

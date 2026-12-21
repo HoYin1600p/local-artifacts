@@ -33,6 +33,27 @@
       var errEl = document.getElementById("login-error");
       var nextUrl = {{NEXT_URL_JSON}};
 
+      function isSafeNext(raw) {
+        if (!raw || typeof raw !== "string") {
+          return false;
+        }
+        if (raw.charAt(0) !== "/" || raw.indexOf("//") === 0 || raw.indexOf("\\") !== -1) {
+          return false;
+        }
+        for (var i = 0; i < raw.length; i++) {
+          var code = raw.charCodeAt(i);
+          if (code < 0x20 || code === 0x7f) {
+            return false;
+          }
+        }
+        try {
+          var parsed = new URL(raw, window.location.origin);
+          return parsed.origin === window.location.origin;
+        } catch (_e) {
+          return false;
+        }
+      }
+
       form.addEventListener("submit", async function (ev) {
         ev.preventDefault();
         errEl.hidden = true;
@@ -48,8 +69,7 @@
             errEl.hidden = false;
             return;
           }
-          var dest = nextUrl && nextUrl.charAt(0) === "/" && nextUrl.indexOf("//") !== 0 ? nextUrl : "/";
-          window.location.href = dest;
+          window.location.href = isSafeNext(nextUrl) ? nextUrl : "/";
         } catch (_err) {
           errEl.textContent = "Network error";
           errEl.hidden = false;

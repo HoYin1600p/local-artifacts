@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from local_artifacts.core.clock import Clock, SystemClock
 from local_artifacts.core.config import ServerConfig
@@ -100,6 +102,15 @@ def create_app(
         lifespan=lifespan,
     )
 
+    allowed_hosts: set[str] = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+    public_host = (urlparse(cfg.public_base_url).hostname or "").strip().lower()
+    if public_host:
+        allowed_hosts.add(public_host)
+    bind_host = (cfg.bind_host or "").strip().lower().strip("[]")
+    if bind_host and bind_host not in {"0.0.0.0", "::"}:
+        allowed_hosts.add(bind_host)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))
+
     # Expose internals on app.state for tests and diagnostics.
     app.state.config = cfg
     app.state.clock = clk
@@ -160,6 +171,7 @@ def create_app(
         changelog=db,
         bridges=registry,
         pubsub=pubsub,
+        rate_limiter=rate_limiter,
     )
     if browser_router_factory is not None:
         app.include_router(browser_router_factory(deps))

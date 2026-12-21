@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 
 from local_artifacts.core.models import ChangeLogEntry
+from local_artifacts.core.protocol import SSE_STREAM_RESET
 
 
 class InMemoryEventBus:
@@ -13,6 +14,7 @@ class InMemoryEventBus:
 
     def __init__(self) -> None:
         self._subscribers: dict[asyncio.Queue[ChangeLogEntry], str | None] = {}
+        self._overflowed: set[asyncio.Queue[ChangeLogEntry]] = set()
         self._scheduler_event = asyncio.Event()
         self._scheduler_loop: asyncio.AbstractEventLoop | None = None
 
@@ -38,22 +40,45 @@ class InMemoryEventBus:
 
     def unsubscribe_queue(self, q: asyncio.Queue[ChangeLogEntry]) -> None:
         self._subscribers.pop(q, None)
+        self._overflowed.discard(q)
+
+    def pop_overflowed(self, q: asyncio.Queue[ChangeLogEntry]) -> bool:
+        """Return True (and clear flag) if this subscriber queue overflowed."""
+        if q in self._overflowed:
+            self._overflowed.discard(q)
+            return True
+        return False
 
     def notify_change(self, entry: ChangeLogEntry) -> None:
         for q, filter_artifact_id in list(self._subscribers.items()):
-            if filter_artifact_id is not None and entry.artifact_id != filter_artifact_id:
+            # Broadcast global/ephemeral events (artifact_id is None, e.g. bridge.presence)
+            # to ALL subscribers including artifact-filtered viewers.
+            if (
+                entry.artifact_id is not None
+                and filter_artifact_id is not None
+                and entry.artifact_id != filter_artifact_id
+            ):
                 continue
             try:
                 q.put_nowait(entry)
             except asyncio.QueueFull:
-                # Drop oldest entry to keep live listeners moving without blocking writers;
-                # SSE consumers detect sequence gaps via change_seq and resync cleanly.
+                # Signal overflow with a stream.reset sentinel so SSE consumers resync
+                # instead of silently losing committed events.
+                self._overflowed.add(q)
+                while q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                sentinel = ChangeLogEntry(
+                    change_seq=0,
+                    artifact_id=filter_artifact_id,
+                    change_type=SSE_STREAM_RESET,
+                    payload={"reason": "subscriber_overflow"},
+                    created_at_ms=entry.created_at_ms,
+                )
                 try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    q.put_nowait(entry)
+                    q.put_nowait(sentinel)
                 except asyncio.QueueFull:
                     pass
 

@@ -198,6 +198,7 @@ class BrowserDeps:
     changelog: ChangeLogRepository
     bridges: BridgeRegistry
     pubsub: Any  # exposes subscribe_queue() / unsubscribe_queue() + notify methods
+    rate_limiter: Any = None
 
 
 @runtime_checkable

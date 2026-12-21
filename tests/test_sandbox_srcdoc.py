@@ -263,3 +263,56 @@ def test_vendor_bundler_verify_offline_passes() -> None:
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "Vendor verification passed" in proc.stdout
+
+
+def test_script_inside_title_and_noscript_not_deferred() -> None:
+    origin = "https://artifacts.example.ts.net"
+    author_html = (
+        "<html><head>"
+        "<title>Demo <script>alert(1)</script></title>"
+        "<noscript><script>window.NO=1;</script></noscript>"
+        "<script>window.REAL=1;</script>"
+        "</head><body><p>Body</p></body></html>"
+    )
+    srcdoc = assemble_srcdoc(
+        author_html,
+        public_origin=origin,
+        artifact_id="art_noscript",
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+    )
+    # The only deferred author script should be window.REAL=1 (after bootstrap + sdk)
+    inspector = _HeadInspector()
+    inspector.feed(srcdoc)
+    assert inspector.script_order[0] == "bootstrap"
+    assert inspector.script_order[1] == "sdk"
+    # Verify <noscript> still wraps its script tag before the deferred window.REAL script
+    ns_pos = srcdoc.index("<noscript>")
+    real_pos = srcdoc.index("window.REAL=1")
+    assert ns_pos < real_pos
+
+
+def test_self_closing_head_script_expanded_and_deferred() -> None:
+    origin = "https://artifacts.example.ts.net"
+    manifest = load_vendor_manifest()
+    chart_file = manifest.libraries["chartjs"].filename
+    srcdoc = assemble_srcdoc(
+        '<head><script src="/vendor/chartjs.js" /></head><canvas id="c"></canvas>',
+        public_origin=origin,
+        artifact_id="art_sc",
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+    )
+    expected_tag = f'<script src="{origin}/vendor/{chart_file}" crossorigin="anonymous"></script>'
+    assert expected_tag in srcdoc
+    assert srcdoc.index('data-la-sdk="1"') < srcdoc.index(expected_tag)
+
+
+def test_vendor_manifest_legacy_paths_deduplicated() -> None:
+    manifest = load_vendor_manifest()
+    for alias, asset in manifest.libraries.items():
+        assert len(asset.legacy_paths) == len(set(asset.legacy_paths)), (
+            f"Duplicate legacy_paths for {alias}: {asset.legacy_paths}"
+        )

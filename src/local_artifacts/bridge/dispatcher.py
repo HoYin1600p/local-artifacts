@@ -66,6 +66,7 @@ class DeliveryDispatcher:
         self._heartbeat_interval_sec = max(0.01, float(heartbeat_interval_sec))
 
         self._binding_locks: dict[str, asyncio.Lock] = {}
+        self._binding_lock_refs: dict[str, int] = {}
         self._active_leases: dict[str, _ActiveLease] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -79,12 +80,22 @@ class DeliveryDispatcher:
     def adapter_availability(self) -> dict[str, bool]:
         return {h.value: (adapter.probe_binary() is not None) for h, adapter in self._adapters.items()}
 
-    def _lock_for_binding(self, binding_id: str) -> asyncio.Lock:
+    def _acquire_binding_lock(self, binding_id: str) -> asyncio.Lock:
         lock = self._binding_locks.get(binding_id)
         if lock is None:
             lock = asyncio.Lock()
             self._binding_locks[binding_id] = lock
+            self._binding_lock_refs[binding_id] = 0
+        self._binding_lock_refs[binding_id] = self._binding_lock_refs.get(binding_id, 0) + 1
         return lock
+
+    def _release_binding_lock(self, binding_id: str) -> None:
+        refs = self._binding_lock_refs.get(binding_id, 0) - 1
+        if refs <= 0:
+            self._binding_lock_refs.pop(binding_id, None)
+            self._binding_locks.pop(binding_id, None)
+        else:
+            self._binding_lock_refs[binding_id] = refs
 
     def handle_lease_lost(self, delivery_id: str, lease_id: str) -> None:
         """Stop lease heartbeat immediately when server reports ``delivery.lease_lost``."""
@@ -202,9 +213,35 @@ class DeliveryDispatcher:
 
     async def dispatch(self, frame: DeliveryDispatchFrame) -> None:
         """Process a single ``delivery.dispatch`` frame with FIFO ordering and crash safety."""
-        binding_lock = self._lock_for_binding(frame.target.binding_id)
-        async with binding_lock, self._sem:
-            await self._dispatch_locked(frame)
+        delivery_id = frame.delivery_id
+        lease_id = frame.lease_id
+
+        # Start lease heartbeat immediately upon receipt so frames waiting behind an active
+        # turn on the same binding do not lose their lease while queued locally.
+        active = _ActiveLease(delivery_id=delivery_id, lease_id=lease_id)
+        self._active_leases[delivery_id] = active
+        hb_task = asyncio.create_task(self._heartbeat_loop(active))
+        active.heartbeat_task = hb_task
+
+        binding_lock = self._acquire_binding_lock(frame.target.binding_id)
+        try:
+            async with binding_lock:
+                if active.lost.is_set():
+                    logger.info("Skipping dispatch for delivery_id=%s; lease lost while queued", delivery_id)
+                    return
+                async with self._sem:
+                    if active.lost.is_set():
+                        logger.info("Skipping dispatch for delivery_id=%s; lease lost waiting for slot", delivery_id)
+                        return
+                    await self._dispatch_locked(frame)
+        finally:
+            self._release_binding_lock(frame.target.binding_id)
+            active.lost.set()
+            if not hb_task.done():
+                hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
+            if self._active_leases.get(delivery_id) is active:
+                self._active_leases.pop(delivery_id, None)
 
     async def _dispatch_locked(self, frame: DeliveryDispatchFrame) -> None:
         delivery_id = frame.delivery_id
@@ -237,9 +274,15 @@ class DeliveryDispatcher:
                 )
                 return
 
-            if not self._policy.auto_retry_uncertain:
+            user_confirmed = frame.confirm_generation > existing.last_confirm_generation
+            if not user_confirmed and not self._policy.auto_retry_uncertain:
                 err_msg = rec_err or "previous_invocation_uncertain"
-                logger.warning("Marking replayed delivery_id=%s unknown (auto_retry_uncertain=False)", delivery_id)
+                logger.warning(
+                    "Marking replayed delivery_id=%s unknown (confirm_gen=%d <= %d, auto_retry_uncertain=False)",
+                    delivery_id,
+                    frame.confirm_generation,
+                    existing.last_confirm_generation,
+                )
                 await self._state.mark_unknown(delivery_id, lease_id=lease_id, error=err_msg)
                 await self._send_nack_or_enqueue(
                     delivery_id,
@@ -260,23 +303,19 @@ class DeliveryDispatcher:
             await self._send_nack_or_enqueue(
                 delivery_id,
                 lease_id,
-                retryable=True,
+                retryable=False,
                 uncertain=False,
                 error=f"adapter_unavailable:{frame.target.harness.value}",
             )
             return
 
-        active = _ActiveLease(delivery_id=delivery_id, lease_id=lease_id)
-        self._active_leases[delivery_id] = active
-        hb_task = asyncio.create_task(self._heartbeat_loop(active))
-        active.heartbeat_task = hb_task
-
         try:
-            # CRITICAL GATE: persist `invoking` BEFORE spawning any child subprocess!
+            # CRITICAL GATE: persist `invoking` (and confirm_generation) BEFORE spawning any child!
             await self._state.mark_invoking(
                 delivery_id,
                 lease_id=lease_id,
                 attempt=frame.attempt,
+                confirm_generation=frame.confirm_generation,
             )
 
             prompt = build_wake_prompt(frame)
@@ -305,12 +344,6 @@ class DeliveryDispatcher:
                 error=err_msg,
             )
             return
-        finally:
-            active.lost.set()
-            if not hb_task.done():
-                hb_task.cancel()
-            await asyncio.gather(hb_task, return_exceptions=True)
-            self._active_leases.pop(delivery_id, None)
 
         if result.accepted:
             expected_rev = (

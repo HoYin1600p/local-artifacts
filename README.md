@@ -42,7 +42,7 @@ flowchart LR
 - **Opaque `null`-origin iframe:** Every artifact renders inside `<iframe sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer">` (never `allow-same-origin`). Author JavaScript cannot read host cookies, CSRF tokens, `localStorage`, or reach the server API directly.
 - **Strict CSP & parent inheritance:** Artifacts receive a strict `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'`, `connect-src 'none'`, `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, vendored assets only from `<public_origin>/vendor/`). Because `srcdoc` frames inherit parent CSP, the host shell allows `'unsafe-inline'` for child scripts/styles while locking down `connect-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, and `form-action 'self'`.
 - **Host submit confirmation:** Untrusted iframe JS can call `ArtifactBridge.submit(...)`. In `explicit_submit` mode, the host chrome renders a trusted submit confirmation bar (with an optional per-session auto-confirm toggle). `debounced_live` mode displays a visible live-sync indicator.
-- **Scoped credentials:** Separate CSPRNG secrets isolate `agent`, `admin`, `browser` (`bearer_only` mode), and per-client `bridge` tokens (stored SHA-256 hashed in `bridge_clients`, never shared with browsers).
+- **Scoped credentials:** Separate CSPRNG secrets isolate `agent`, `admin`, `browser` (generated and used only in `bearer_only` mode; disabled in `tailscale_header` mode), and per-client `bridge` tokens (stored SHA-256 hashed in `bridge_clients`, never shared with browsers).
 - **CSRF & origin enforcement:** Browser mutations require `Origin == public_origin`, `Sec-Fetch-Site: same-origin` (when sent), and HMAC-verified `X-Artifact-CSRF`.
 - **Tailscale Serve only (zero Funnel):** `tailscale_header` mode trusts `Tailscale-User-Login` strictly behind loopback-bound `tailscale serve` (optional allowlist via `LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS`, e.g., `alice@example.com`). Public Tailscale Funnel is never enabled.
 - **At-least-once delivery & local ledger:** The bridge records each `delivery_id` in its local SQLite ledger (`invoking` is persisted **before** spawning any harness subprocess) and reconciles uncertain deliveries via `GET /api/v1/events/{event_id}` instead of blindly double-waking agents.
@@ -99,15 +99,23 @@ Install with bridge and MCP extras:
 pip install ".[bridge,mcp]"
 ```
 
-Configure the client securely (tokens read via stdin or hidden prompt — never pass secrets in command history):
+Configure the client securely (tokens are read via hidden prompt or `chmod 600` files — never pass secrets in command history):
 
 ```bash
+# Interactive hidden prompt (recommended)
+local-artifacts setup \
+  --url https://your-server.your-tailnet.ts.net \
+  --client-id workstation-1
+
+# Or non-interactive with token files
 local-artifacts setup \
   --url https://your-server.your-tailnet.ts.net \
   --client-id workstation-1 \
-  --token-stdin \
-  --bridge-token-stdin
+  --token-file ~/.config/local-artifacts/agent.token \
+  --bridge-token-file ~/.config/local-artifacts/bridge.token
 ```
+
+*(You can also pipe a single token at a time with `--token-stdin` or `--bridge-token-stdin`, but do not pass both stdin flags in the same invocation.)*
 
 Install MCP server configs and skills for your harnesses (Antigravity, Hermes, Codex):
 
@@ -157,7 +165,9 @@ Artifacts are standalone HTML documents or fragments communicating with the host
     });
 
     bridge.onHostMessage((msg) => {
-      if (msg.type === "reply") bridge.notify("Agent replied: " + msg.text, "success");
+      if (msg.type === "agent_reply") {
+        bridge.notify("Agent replied: " + msg.message, "success");
+      }
     });
 
     bridge.ready();

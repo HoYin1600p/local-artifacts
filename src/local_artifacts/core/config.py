@@ -140,9 +140,10 @@ class ServerConfig(BaseModel):
             raise ValueError("sqlite_synchronous must be FULL or NORMAL")
         if self.auth_mode == AuthMode.NONE:
             host = (urlparse(self.public_base_url).hostname or "").lower()
-            if not is_loopback_host(host):
+            if not is_loopback_host(host) or not is_loopback_host(self.bind_host):
                 raise ValueError(
-                    f"AUTH_MODE=none is allowed only for localhost/loopback PUBLIC_BASE_URL, got {host!r}"
+                    f"AUTH_MODE=none is allowed only for localhost/loopback bind_host and PUBLIC_BASE_URL, "
+                    f"got bind_host={self.bind_host!r}, public_host={host!r}"
                 )
         if self.auth_mode == AuthMode.BEARER_ONLY and not self.browser_token:
             raise ValueError("AUTH_MODE=bearer_only requires LOCAL_ARTIFACTS_BROWSER_TOKEN")

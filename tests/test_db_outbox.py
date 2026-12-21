@@ -7,7 +7,6 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.constants import (
     DeliveryStatus,
@@ -425,3 +424,156 @@ async def test_concurrent_reads_during_writes_and_backup_and_retention(
     assert pruned["change_log"] >= 1
     # Confirm idempotency keys also pruned
     assert "idempotency_keys" in pruned
+
+
+async def test_session_binding_reuse_and_missing_origin_client_id(db: ArtifactDatabase) -> None:
+    a1 = await _publish_interactive(db, session_id="shared-sess", client_id="workstation-1")
+    a2 = await _publish_interactive(db, session_id="shared-sess", client_id="workstation-1")
+    assert a1.binding_id is not None
+    assert a1.binding_id == a2.binding_id
+
+    with pytest.raises(LocalArtifactsError) as exc:
+        await _publish_interactive(db, session_id="orphan-sess", client_id="")
+    assert exc.value.code == ErrorCode.SESSION_UNAVAILABLE
+
+
+async def test_update_ack_and_reply_event_and_reset_status_sync(db: ArtifactDatabase) -> None:
+    bus = InMemoryEventBus()
+    db.set_event_bus(bus)
+    art = await _publish_interactive(db, push_mode=PushMode.DEBOUNCED_LIVE, debounce_ms=2000)
+    q = bus.subscribe_queue(artifact_id=art.artifact_id)
+    try:
+        # Draft save creates queued debounced delivery -> pending_agent
+        await db.patch_draft_state(
+            art.artifact_id,
+            patch={"draft": 1},
+            expected_revision=0,
+            artifact_version=1,
+            mutation_id="mut-reset-1",
+        )
+        before_reset = await db.get_artifact(art.artifact_id, public_base_url="https://artifacts.example.ts.net")
+        assert before_reset.artifact.workflow_status == WorkflowStatus.PENDING_AGENT
+
+        # Reset supersedes pending live delivery and restores waiting_for_input
+        await db.reset_draft_state(art.artifact_id)
+        after_reset = await db.get_artifact(art.artifact_id, public_base_url="https://artifacts.example.ts.net")
+        assert after_reset.artifact.latest_delivery_status == DeliveryStatus.SUPERSEDED
+        assert after_reset.artifact.workflow_status == WorkflowStatus.WAITING_FOR_INPUT
+
+        # Explicit event -> update_artifact(ack_event_id=...) WITHOUT reply_message clears pending_agent
+        ev = await db.submit_browser_event(
+            art.artifact_id,
+            BrowserEventCreateRequest(
+                state={"draft": 2},
+                expected_revision=2,
+                artifact_version=1,
+                client_event_id="upd-ack-evt-0001",
+            ),
+        )
+        updated, _ = await db.update_artifact(
+            art.artifact_id,
+            UpdateArtifactRequest(ack_event_id=ev.event_id, change_summary="acked without reply"),
+            public_base_url="https://artifacts.example.ts.net",
+        )
+        assert updated.workflow_status == WorkflowStatus.WAITING_FOR_INPUT
+        assert updated.latest_delivery_status == DeliveryStatus.DELIVERED
+
+        # update_artifact(reply_message=...) emits artifact.replied with status & host_data keys
+        await db.update_artifact(
+            art.artifact_id,
+            UpdateArtifactRequest(reply_message="Updated with reply"),
+            public_base_url="https://artifacts.example.ts.net",
+        )
+        emitted = []
+        while not q.empty():
+            emitted.append(q.get_nowait())
+        replied_events = [e for e in emitted if e.change_type == "artifact.replied"]
+        assert len(replied_events) == 1
+        assert replied_events[0].payload["message"] == "Updated with reply"
+        assert "status" in replied_events[0].payload
+        assert "workflow_status" in replied_events[0].payload
+        assert "host_data" in replied_events[0].payload
+    finally:
+        bus.unsubscribe_queue(q)
+
+
+async def test_pubsub_global_presence_and_overflow_sentinel() -> None:
+    from local_artifacts.core.models import ChangeLogEntry
+    from local_artifacts.core.protocol import SSE_BRIDGE_PRESENCE, SSE_STREAM_RESET
+
+    bus = InMemoryEventBus()
+    q = bus.subscribe_queue(artifact_id="art_specific", maxsize=2)
+    try:
+        # Global presence (artifact_id=None) reaches artifact-filtered subscriber
+        bus.notify_change(
+            ChangeLogEntry(
+                change_seq=0,
+                artifact_id=None,
+                change_type=SSE_BRIDGE_PRESENCE,
+                payload={"client_id": "c1", "online": True},
+                created_at_ms=100,
+            )
+        )
+        assert q.get_nowait().change_type == SSE_BRIDGE_PRESENCE
+
+        # Overflow inserts stream.reset sentinel and sets pop_overflowed
+        for seq in (1, 2, 3):
+            bus.notify_change(
+                ChangeLogEntry(
+                    change_seq=seq,
+                    artifact_id="art_specific",
+                    change_type="artifact.updated",
+                    payload={},
+                    created_at_ms=100 + seq,
+                )
+            )
+        assert bus.pop_overflowed(q) is True
+        items = [q.get_nowait() for _ in range(q.qsize())]
+        assert any(item.change_type == SSE_STREAM_RESET for item in items)
+    finally:
+        bus.unsubscribe_queue(q)
+
+
+async def test_confirm_generation_migration_on_legacy_db(tmp_path: Path, fake_clock: FakeClock) -> None:
+    legacy_path = tmp_path / "legacy.db"
+    with sqlite3.connect(str(legacy_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                event_id TEXT NOT NULL UNIQUE,
+                seq INTEGER NOT NULL,
+                artifact_id TEXT NOT NULL,
+                binding_id TEXT NOT NULL,
+                target_client_id TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                fallback_target_json TEXT NOT NULL DEFAULT '{}',
+                event_type TEXT NOT NULL,
+                coalesce_key TEXT,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 8,
+                lease_id TEXT,
+                leased_at_ms INTEGER,
+                lease_expires_at_ms INTEGER,
+                lease_deadline_at_ms INTEGER,
+                next_attempt_at_ms INTEGER NOT NULL,
+                last_error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                delivered_at_ms INTEGER
+            )
+            """
+        )
+        conn.commit()
+
+    migrated = ArtifactDatabase(legacy_path, clock=fake_clock)
+    await migrated.open()
+    try:
+        with sqlite3.connect(str(legacy_path)) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
+            assert "confirm_generation" in cols
+    finally:
+        await migrated.close()
+

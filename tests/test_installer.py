@@ -239,3 +239,50 @@ def test_packaged_skills_are_portable_and_complete() -> None:
     assert not re.search(r"\b100\.\d+\.\d+\.\d+\b", combined)
     assert ("Co-Authored-" + "By") not in combined
     assert ("Generated " + "with") not in combined
+    assert "--la-fg" not in ref
+    assert "--la-input-bg" not in ref
+    assert "--la-text" in ref
+    assert "--la-surface-2" in ref
+    assert '"agent_reply"' in ref
+
+
+def test_uninstall_preserves_yaml_sibling_comment_and_guards_modified_skills(tmp_path: Path) -> None:
+    homes = _homes(tmp_path)
+    exe = "/opt/bin/local-artifacts-mcp"
+
+    hermes_cfg = homes["hermes"] / "config.yaml"
+    hermes_cfg.parent.mkdir(parents=True)
+    hermes_cfg.write_text(
+        (
+            "mcp_servers:\n"
+            f'  local-artifacts:\n    command: "{exe}"\n    args: []\n'
+            "  # Sibling server comment must stay\n"
+            "  keep-me:\n"
+            '    command: "keep"\n'
+            "    args: []\n"
+        ),
+        encoding="utf-8",
+    )
+
+    install_harnesses(["hermes"], harness_homes=homes, mcp_command=exe)
+    skill_md = homes["hermes"] / "skills" / "local-artifacts" / "SKILL.md"
+    custom_text = skill_md.read_text(encoding="utf-8") + "\n# User edit\n"
+    skill_md.write_text(custom_text, encoding="utf-8")
+
+    # Without --force, uninstall refuses to delete the modified skill dir
+    res = install_harnesses(["hermes"], harness_homes=homes, uninstall=True, force=False)
+    assert res["hermes"]["skipped"] is True
+    assert res["hermes"]["ok"] is False
+    assert "--force" in res["hermes"]["warning"]
+    assert skill_md.read_text(encoding="utf-8") == custom_text
+
+    # Sibling comment above keep-me was preserved verbatim
+    hm_text = hermes_cfg.read_text(encoding="utf-8")
+    assert "local-artifacts:" not in hm_text
+    assert "  # Sibling server comment must stay\n" in hm_text
+    assert "  keep-me:\n" in hm_text
+
+    # With --force, modified skill dir is removed
+    res_force = install_harnesses(["hermes"], harness_homes=homes, uninstall=True, force=True)
+    assert res_force["hermes"]["ok"] is True
+    assert not (homes["hermes"] / "skills" / "local-artifacts").exists()

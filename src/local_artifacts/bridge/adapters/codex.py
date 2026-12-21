@@ -59,11 +59,15 @@ class CodexWakeAdapter(BaseWakeAdapter):
         if shim_err is not None:
             return shim_err
 
+        session_id, sid_err = self._validate_arg(frame.target.session_id, field_name="session_id")
+        if sid_err is not None:
+            return sid_err
+
         argv = [
             binary,
             "queue",
             "--thread",
-            frame.target.session_id,
+            session_id,
             "--message",
             prompt_text,
             "--resume",

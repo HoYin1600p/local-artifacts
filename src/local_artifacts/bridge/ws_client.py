@@ -44,6 +44,7 @@ _BACKOFF_MIN_SEC = 1.0
 _BACKOFF_MAX_SEC = 60.0
 _REQ_TIMEOUT_SEC = 10.0
 _SLEEP_JUMP_THRESHOLD_SEC = 15.0
+_PENDING_FLUSH_INTERVAL_SEC = 5.0
 _MAX_WS_MESSAGE_BYTES = 1024 * 1024
 
 
@@ -150,7 +151,7 @@ class BridgeDaemonClient:
     def _auth_headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self.config.bridge_token}",
-            "X-Client-Id": self.config.client_id,
+            "X-Bridge-Client-Id": self.config.client_id,
         }
 
     def _ensure_http(self) -> httpx.AsyncClient:
@@ -164,6 +165,7 @@ class BridgeDaemonClient:
             event_id=event_id,
             agent_token=self.config.agent_token,
             bridge_token=self.config.bridge_token,
+            client_id=self.config.client_id,
             http_client=self._http_client,
             timeout_sec=self._req_timeout,
         )
@@ -414,6 +416,25 @@ class BridgeDaemonClient:
             if not fut.done():
                 fut.set_result(data)
 
+    async def _periodic_pending_flush_loop(self) -> None:
+        """Retry locally queued pending ACKs periodically even while WS stays connected."""
+        try:
+            while not self._stop_event.is_set() and self._connected:
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(),
+                        timeout=_PENDING_FLUSH_INTERVAL_SEC,
+                    )
+                    break
+                except TimeoutError:
+                    pass
+                if not self._connected or self._stop_event.is_set():
+                    break
+                if await self._state.count_pending_acks() > 0:
+                    await self.flush_pending_acks()
+        except asyncio.CancelledError:
+            return
+
     async def _run_session(self) -> None:
         headers = self._auth_headers()
         async with self._ws_connect(
@@ -421,19 +442,17 @@ class BridgeDaemonClient:
             additional_headers=headers,
             max_size=_MAX_WS_MESSAGE_BYTES,
         ) as ws:
-            self._ws = ws
-            self._connected = True
-            self._last_connection_error_code = ""
-
+            # Complete bridge.hello -> bridge.welcome on the local socket BEFORE exposing
+            # `self._ws` / `self._connected = True` so in-flight tasks never race ahead of hello.
+            harnesses = await asyncio.to_thread(self.dispatcher.available_harnesses)
             hello = BridgeHelloFrame(
                 client_id=self.config.client_id,
-                harnesses=self.dispatcher.available_harnesses(),
+                harnesses=harnesses,
                 max_in_flight=self.config.max_in_flight,
                 req_id=generate_id("hello", 8),
             )
             await ws.send(hello.model_dump_json())
 
-            # Wait for bridge.welcome before flushing pending ACKs or processing traffic
             raw_welcome = await asyncio.wait_for(ws.recv(), timeout=self._req_timeout)
             welcome_data = json.loads(raw_welcome)
             if not isinstance(welcome_data, dict) or welcome_data.get("type") != "bridge.welcome":
@@ -441,6 +460,9 @@ class BridgeDaemonClient:
                 self._last_connection_error_code = code
                 raise ConnectionError(f"Expected bridge.welcome, got {code}")
 
+            self._ws = ws
+            self._connected = True
+            self._last_connection_error_code = ""
             self._last_successful_heartbeat_ms = self._clock.now_ms()
             self._last_mono = time.monotonic()
             self._last_wall = time.time()
@@ -448,6 +470,7 @@ class BridgeDaemonClient:
             # Run recv loop concurrently while flushing locally persisted pending ACKs
             # so `delivery.ack_ok` / `delivery.nack_ok` replies correlate immediately by req_id.
             flush_task = asyncio.create_task(self.flush_pending_acks())
+            periodic_flush_task = asyncio.create_task(self._periodic_pending_flush_loop())
             try:
                 while not self._stop_event.is_set():
                     cur_mono = time.monotonic()
@@ -467,9 +490,10 @@ class BridgeDaemonClient:
                         continue
                     await self._handle_incoming_message(raw)
             finally:
-                if not flush_task.done():
-                    flush_task.cancel()
-                await asyncio.gather(flush_task, return_exceptions=True)
+                for bg_task in (flush_task, periodic_flush_task):
+                    if not bg_task.done():
+                        bg_task.cancel()
+                await asyncio.gather(flush_task, periodic_flush_task, return_exceptions=True)
 
     async def run(self) -> None:
         """Main reconnect loop with jittered exponential backoff (1s..60s)."""
@@ -533,6 +557,7 @@ class BridgeDaemonClient:
         """Minimal loopback health payload (NO filesystem paths, server URLs, or secrets)."""
         pending_acks = await self._state.count_pending_acks()
         uncertain = await self._state.count_uncertain()
+        adapter_availability = await asyncio.to_thread(self.dispatcher.adapter_availability)
         return {
             "ok": self._connected and uncertain == 0,
             "connected": self._connected,
@@ -540,6 +565,6 @@ class BridgeDaemonClient:
             "active_leases": self.dispatcher.active_lease_count,
             "pending_local_acks": pending_acks,
             "uncertain_deliveries": uncertain,
-            "adapter_availability": self.dispatcher.adapter_availability(),
+            "adapter_availability": adapter_availability,
             "last_connection_error_code": self._last_connection_error_code,
         }

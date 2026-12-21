@@ -58,7 +58,13 @@ class DeliveryScheduler:
         dispatched_count = 0
         send_failed_count = 0
         if available_credits:
-            claimed = await self.db.claim_next_deliveries_with_targets(available_credits)
+            client_harnesses = {
+                cid: self.registry.harnesses(cid) for cid in available_credits
+            }
+            claimed = await self.db.claim_next_deliveries_with_targets(
+                available_credits,
+                client_harnesses=client_harnesses,
+            )
             for client_id, frame in claimed:
                 sent = await self.registry.dispatch_frame(frame, client_id)
                 if sent:

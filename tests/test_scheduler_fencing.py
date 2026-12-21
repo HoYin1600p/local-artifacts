@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import (
@@ -15,6 +14,7 @@ from local_artifacts.core.constants import (
     ErrorCode,
     Harness,
     WakeOutcome,
+    WorkflowStatus,
 )
 from local_artifacts.core.contracts import BridgeRegistry
 from local_artifacts.core.errors import LocalArtifactsError
@@ -366,3 +366,200 @@ def test_ws_bridge_auth_generation_fencing_and_http_fallback(
                 assert ack_ok["type"] == "delivery.ack_ok"
                 assert ack_ok["deduplicated"] is True
                 assert ack_ok["req_id"] == "ack-dup"
+
+
+async def test_mid_turn_agent_ack_preserves_lineage_rotation_and_conflict(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Lineage Mid-Turn",
+            html="<p>lin</p>",
+            harness=Harness.HERMES,
+            session_id="sess-v1",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    ev = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"go": True},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="mid-turn-evt-0001",
+        ),
+    )
+    claimed = await db.claim_next_deliveries({"workstation-1": 1})
+    assert len(claimed) == 1
+    assert claimed[0].confirm_generation == 0
+
+    # Agent ACKs mid-turn while CLI subprocess is still running (clears lease_id, sets delivered)
+    await db.ack_event(ev.event_id, artifact_id=art.artifact_id, status=WorkflowStatus.REPLIED)
+    assert (await db.get_delivery(ev.delivery_id)).status == DeliveryStatus.DELIVERED
+
+    # Stale expected_binding_revision reports lineage_conflict=True while still completing ACK
+    ack_conflict = await db.ack_delivery(
+        ev.delivery_id,
+        "workstation-1",
+        claimed[0].lease_id,
+        resolved_session_id="sess-v2",
+        expected_binding_revision=99,
+        outcome=WakeOutcome.ACCEPTED,
+    )
+    assert ack_conflict.ok is True
+    assert ack_conflict.lineage_conflict is True
+    assert ack_conflict.binding_revision == 1
+
+    # Matching expected_binding_revision on a second event rotates cleanly even after mid-turn ACK
+    ev2 = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"go": 2},
+            expected_revision=1,
+            artifact_version=1,
+            client_event_id="mid-turn-evt-0002",
+        ),
+    )
+    c2 = await db.claim_next_deliveries({"workstation-1": 1})
+    await db.ack_event(ev2.event_id, artifact_id=art.artifact_id, status=WorkflowStatus.REPLIED)
+    ack_ok = await db.ack_delivery(
+        ev2.delivery_id,
+        "workstation-1",
+        c2[0].lease_id,
+        resolved_session_id="sess-v2",
+        expected_binding_revision=1,
+        outcome=WakeOutcome.ACCEPTED,
+    )
+    assert ack_ok.ok is True
+    assert ack_ok.lineage_conflict is False
+    assert ack_ok.binding_revision == 2
+
+
+async def test_confirm_generation_increment_and_harness_filtering(
+    db: ArtifactDatabase,
+) -> None:
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Confirm Gen",
+            html="<p>cg</p>",
+            harness=Harness.CODEX,
+            session_id="sess-cg",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    ev = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="cg-evt-0000001",
+        ),
+    )
+    # Filtered out when bridge only advertises hermes
+    assert (
+        await db.claim_next_deliveries(
+            {"workstation-1": 2},
+            client_harnesses={"workstation-1": {"hermes"}},
+        )
+        == []
+    )
+    c1 = await db.claim_next_deliveries(
+        {"workstation-1": 2},
+        client_harnesses={"workstation-1": {"codex"}},
+    )
+    assert len(c1) == 1
+    assert c1[0].confirm_generation == 0
+
+    await db.nack_delivery(c1[0].delivery_id, "workstation-1", c1[0].lease_id, uncertain=True, error="boom")
+    await db.retry_delivery(
+        art.artifact_id,
+        BrowserRetryDeliveryRequest(delivery_id=ev.delivery_id, confirm_uncertain=True),
+    )
+    c2 = await db.claim_next_deliveries({"workstation-1": 2})
+    assert len(c2) == 1
+    assert c2[0].confirm_generation == 1
+
+
+def test_bridge_scoped_reconciliation_and_client_id_headers(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+    agent_headers: dict[str, str],
+) -> None:
+    cfg = server_config.model_copy(
+        update={
+            "bridge_tokens": {
+                "workstation-1": "bridge-secret-1",
+                "workstation-2": "bridge-secret-2",
+            }
+        }
+    )
+    app = create_app(cfg, clock=fake_clock)
+    with TestClient(app) as client:
+        art_resp = client.post(
+            "/api/v1/artifacts",
+            headers=agent_headers,
+            json={
+                "title": "Recon",
+                "html": "<p>r</p>",
+                "harness": "hermes",
+                "session_id": "sess-recon",
+                "origin_client_id": "workstation-1",
+            },
+        )
+        art_id = art_resp.json()["artifact_id"]
+        ev = client.portal.call(
+            app.state.db.submit_browser_event,
+            art_id,
+            BrowserEventCreateRequest(
+                state={"k": "v"},
+                expected_revision=0,
+                artifact_version=1,
+                client_event_id="recon-evt-0001",
+            ),
+        )
+
+        # Agent token rejected on bridge reconciliation endpoint
+        r_agent = client.get(f"/api/v1/bridge/events/{ev.event_id}", headers=agent_headers)
+        assert r_agent.status_code == 401
+
+        # Wrong bridge client cannot inspect another client's event
+        r_other = client.get(
+            f"/api/v1/bridge/events/{ev.event_id}",
+            headers={"Authorization": "Bearer bridge-secret-2"},
+        )
+        assert r_other.status_code == 404
+
+        # Mismatched X-Client-Id header rejected with CLIENT_ID_CONFLICT
+        r_spoof = client.get(
+            f"/api/v1/bridge/events/{ev.event_id}",
+            headers={
+                "Authorization": "Bearer bridge-secret-1",
+                "X-Client-Id": "workstation-2",
+            },
+        )
+        assert r_spoof.status_code == 409
+        assert r_spoof.json()["error"]["code"] == ErrorCode.CLIENT_ID_CONFLICT.value
+
+        # Owning bridge succeeds on both event and delivery endpoints
+        r_ev = client.get(
+            f"/api/v1/bridge/events/{ev.event_id}",
+            headers={
+                "Authorization": "Bearer bridge-secret-1",
+                "X-Bridge-Client-Id": "workstation-1",
+            },
+        )
+        assert r_ev.status_code == 200
+        assert r_ev.json()["event_id"] == ev.event_id
+        assert r_ev.json()["artifact_id"] == art_id
+        assert r_ev.json()["delivery_id"] == ev.delivery_id
+        assert r_ev.json()["acked_by_agent_at_ms"] is None
+
+        r_dlv = client.get(
+            f"/api/v1/bridge/deliveries/{ev.delivery_id}",
+            headers={"Authorization": "Bearer bridge-secret-1"},
+        )
+        assert r_dlv.status_code == 200
+        assert r_dlv.json()["delivery_id"] == ev.delivery_id

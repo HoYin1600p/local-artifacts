@@ -19,6 +19,7 @@ from local_artifacts.core.constants import (
     WakeOutcome,
     WorkflowStatus,
 )
+from local_artifacts.core.security import validate_safe_identifier
 
 
 def _validate_libraries(libs: list[str]) -> list[str]:
@@ -44,6 +45,16 @@ class FallbackTarget(BaseModel):
         "notify_only"
     )
 
+    @field_validator("project_id")
+    @classmethod
+    def check_project_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, field_name="project_id", allow_empty=True)
+
+    @field_validator("profile")
+    @classmethod
+    def check_profile(cls, value: str) -> str:
+        return validate_safe_identifier(value or "default", field_name="profile", allow_empty=False)
+
 
 class PublishArtifactRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
@@ -60,6 +71,11 @@ class PublishArtifactRequest(BaseModel):
     origin_client_id: str = ""
     fallback_target: FallbackTarget = Field(default_factory=FallbackTarget)
     created_by: str = ""
+
+    @field_validator("session_id")
+    @classmethod
+    def check_session_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, field_name="session_id", allow_empty=True)
 
     @field_validator("libraries")
     @classmethod
@@ -168,6 +184,13 @@ class BridgeHttpAckRequest(BaseModel):
     resolved_session_id: str | None = None
     expected_binding_revision: int | None = None
     outcome: WakeOutcome = WakeOutcome.ACCEPTED
+
+    @field_validator("resolved_session_id")
+    @classmethod
+    def check_resolved_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_safe_identifier(value, field_name="resolved_session_id", allow_empty=True) or None
 
 
 class BridgeHttpNackRequest(BaseModel):

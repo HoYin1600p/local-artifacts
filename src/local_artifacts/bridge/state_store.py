@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS deliveries_ledger (
     binding_id TEXT NOT NULL,
     lease_id TEXT NOT NULL,
     attempt INTEGER NOT NULL DEFAULT 1,
+    last_confirm_generation INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL CHECK (
         state IN ('received', 'invoking', 'accepted', 'completed', 'unknown', 'failed')
     ),
@@ -72,6 +73,7 @@ class LedgerEntry(BaseModel):
     binding_id: str
     lease_id: str
     attempt: int = 1
+    last_confirm_generation: int = 0
     state: LedgerState
     outcome: WakeOutcome | None = None
     resolved_session_id: str | None = None
@@ -106,6 +108,7 @@ def _row_to_ledger(row: aiosqlite.Row) -> LedgerEntry:
         binding_id=row["binding_id"],
         lease_id=row["lease_id"],
         attempt=row["attempt"],
+        last_confirm_generation=int(row["last_confirm_generation"]) if "last_confirm_generation" in row.keys() else 0,
         state=LedgerState(row["state"]),
         outcome=WakeOutcome(outcome_val) if outcome_val else None,
         resolved_session_id=row["resolved_session_id"],
@@ -155,6 +158,13 @@ class BridgeStateStore:
         await conn.execute("PRAGMA wal_autocheckpoint=1000")
         await conn.execute("PRAGMA temp_store=MEMORY")
         await conn.executescript(_SCHEMA_SQL)
+        # Safe additive migration for existing bridge_state.db files
+        async with conn.execute("PRAGMA table_info(deliveries_ledger)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        if "last_confirm_generation" not in cols:
+            await conn.execute(
+                "ALTER TABLE deliveries_ledger ADD COLUMN last_confirm_generation INTEGER NOT NULL DEFAULT 0"
+            )
         now_ms = self._clock.now_ms()
         await conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, ?)",
@@ -180,22 +190,23 @@ class BridgeStateStore:
             await conn.execute("BEGIN IMMEDIATE")
             try:
                 result = await fn(conn)
+                await conn.execute("COMMIT")
             except BaseException:
                 try:
-                    await conn.execute("ROLLBACK")
+                    await asyncio.shield(conn.execute("ROLLBACK"))
                 except Exception:
                     pass
                 raise
-            await conn.execute("COMMIT")
             return result
 
     async def get_delivery(self, delivery_id: str) -> LedgerEntry | None:
-        conn = self._require_conn()
-        async with conn.execute(
-            "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
-            (delivery_id,),
-        ) as cur:
-            row = await cur.fetchone()
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
+                (delivery_id,),
+            ) as cur:
+                row = await cur.fetchone()
         return _row_to_ledger(row) if row is not None else None
 
     async def record_received(self, frame: DeliveryDispatchFrame) -> LedgerEntry:
@@ -246,19 +257,39 @@ class BridgeStateStore:
         *,
         lease_id: str,
         attempt: int,
+        confirm_generation: int | None = None,
     ) -> LedgerEntry:
         """Persist `invoking` BEFORE spawning any child subprocess."""
         now_ms = self._clock.now_ms()
 
         async def _op(conn: aiosqlite.Connection) -> LedgerEntry:
-            await conn.execute(
-                """
-                UPDATE deliveries_ledger
-                SET state = ?, lease_id = ?, attempt = ?, last_error = NULL, updated_at_ms = ?
-                WHERE delivery_id = ?
-                """,
-                (LedgerState.INVOKING.value, lease_id, attempt, now_ms, delivery_id),
-            )
+            if confirm_generation is None:
+                await conn.execute(
+                    """
+                    UPDATE deliveries_ledger
+                    SET state = ?, lease_id = ?, attempt = ?, last_error = NULL, updated_at_ms = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (LedgerState.INVOKING.value, lease_id, attempt, now_ms, delivery_id),
+                )
+            else:
+                await conn.execute(
+                    """
+                    UPDATE deliveries_ledger
+                    SET state = ?, lease_id = ?, attempt = ?,
+                        last_confirm_generation = MAX(last_confirm_generation, ?),
+                        last_error = NULL, updated_at_ms = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (
+                        LedgerState.INVOKING.value,
+                        lease_id,
+                        attempt,
+                        int(confirm_generation),
+                        now_ms,
+                        delivery_id,
+                    ),
+                )
             async with conn.execute(
                 "SELECT * FROM deliveries_ledger WHERE delivery_id = ?",
                 (delivery_id,),
@@ -467,9 +498,10 @@ class BridgeStateStore:
         await self._run_write(_op)
 
     async def list_pending_acks(self) -> list[PendingAckEntry]:
-        conn = self._require_conn()
-        async with conn.execute("SELECT * FROM pending_acks ORDER BY created_at_ms ASC") as cur:
-            rows = await cur.fetchall()
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute("SELECT * FROM pending_acks ORDER BY created_at_ms ASC") as cur:
+                rows = await cur.fetchall()
         return [_row_to_pending(r) for r in rows]
 
     async def remove_pending_ack(self, delivery_id: str) -> None:
@@ -488,27 +520,30 @@ class BridgeStateStore:
         await self._run_write(_op)
 
     async def list_uncertain(self) -> list[LedgerEntry]:
-        conn = self._require_conn()
-        async with conn.execute(
-            "SELECT * FROM deliveries_ledger WHERE state IN (?, ?) ORDER BY updated_at_ms ASC",
-            (LedgerState.INVOKING.value, LedgerState.UNKNOWN.value),
-        ) as cur:
-            rows = await cur.fetchall()
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT * FROM deliveries_ledger WHERE state IN (?, ?) ORDER BY updated_at_ms ASC",
+                (LedgerState.INVOKING.value, LedgerState.UNKNOWN.value),
+            ) as cur:
+                rows = await cur.fetchall()
         return [_row_to_ledger(r) for r in rows]
 
     async def count_pending_acks(self) -> int:
-        conn = self._require_conn()
-        async with conn.execute("SELECT COUNT(*) FROM pending_acks") as cur:
-            row = await cur.fetchone()
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute("SELECT COUNT(*) FROM pending_acks") as cur:
+                row = await cur.fetchone()
         return int(row[0]) if row else 0
 
     async def count_uncertain(self) -> int:
-        conn = self._require_conn()
-        async with conn.execute(
-            "SELECT COUNT(*) FROM deliveries_ledger WHERE state = ?",
-            (LedgerState.UNKNOWN.value,),
-        ) as cur:
-            row = await cur.fetchone()
+        async with self._write_lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT COUNT(*) FROM deliveries_ledger WHERE state = ?",
+                (LedgerState.UNKNOWN.value,),
+            ) as cur:
+                row = await cur.fetchone()
         return int(row[0]) if row else 0
 
     async def query_event_ack_status(
@@ -518,19 +553,31 @@ class BridgeStateStore:
         event_id: str,
         agent_token: str = "",
         bridge_token: str = "",
+        client_id: str = "",
         http_client: httpx.AsyncClient | None = None,
         timeout_sec: float = 10.0,
     ) -> tuple[bool, dict[str, Any] | None, str]:
-        """Reconcile an event by calling `GET /api/v1/events/{event_id}`.
+        """Reconcile an event using the bridge-scoped endpoint (fallback to agent endpoint only).
+
+        Uses ``GET /api/v1/bridge/events/{event_id}`` with ``bridge_token`` when available so
+        bridges never need ``agent_token``. Falls back to ``GET /api/v1/events/{event_id}`` only
+        when ``agent_token`` is explicitly configured without a ``bridge_token``.
 
         Returns ``(acked_by_agent, event_payload, error_message)``.
         """
-        token = agent_token or bridge_token
-        if not token or not server_url:
-            return False, None, "reconciliation_token_missing"
+        if not server_url:
+            return False, None, "reconciliation_server_url_missing"
 
-        url = f"{server_url.rstrip('/')}/api/v1/events/{event_id}"
-        headers = {"Authorization": f"Bearer {token}"}
+        if bridge_token:
+            url = f"{server_url.rstrip('/')}/api/v1/bridge/events/{event_id}"
+            headers = {"Authorization": f"Bearer {bridge_token}"}
+            if client_id:
+                headers["X-Bridge-Client-Id"] = client_id
+        elif agent_token:
+            url = f"{server_url.rstrip('/')}/api/v1/events/{event_id}"
+            headers = {"Authorization": f"Bearer {agent_token}"}
+        else:
+            return False, None, "reconciliation_token_missing"
 
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=timeout_sec)

@@ -378,10 +378,14 @@ def _patch_hermes_yaml(existing_text: str, mcp_command: str, *, uninstall: bool)
                         break
                 break
 
+    # Exclude trailing blank/comment lines that precede the next sibling entry.
+    if entry_start is not None and entry_end is not None and entry_end < section_end:
+        while entry_end > entry_start + 1 and _is_blank_or_comment(lines[entry_end - 1]):
+            entry_end -= 1
+
     if uninstall:
         if entry_start is None or entry_end is None:
             return existing_text, False
-        # Trim trailing blank lines only inside the removed entry slice.
         updated = lines[:entry_start] + lines[entry_end:]
         return "".join(updated), True
 
@@ -444,6 +448,15 @@ def _install_or_remove_skill(
         if not skill_dir.exists():
             actions.append(f"Skill directory not present: {skill_dir}")
             return False, actions, None
+        if not force:
+            bundle = _load_skill_bundle(harness)
+            modified = _find_modified_skill_files(skill_dir, bundle)
+            if modified:
+                msg = (
+                    f"Refusing to delete user-modified skill file(s) in {skill_dir}: "
+                    f"{', '.join(modified)}. Re-run with --force to remove."
+                )
+                return True, actions, msg
         actions.append(f"Remove skill directory: {skill_dir}")
         if not dry_run:
             shutil.rmtree(skill_dir)

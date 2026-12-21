@@ -301,6 +301,7 @@ class _StructuralArtifactParser(HTMLParser):
         self._in_body = False
         self._head_depth = 0
         self._script_in_head_depth = 0
+        self._noscript_depth = 0
         self._raw_tag_stack: list[str] = []
         self.head_parts: list[str] = []
         self.deferred_head_scripts: list[str] = []
@@ -382,12 +383,20 @@ class _StructuralArtifactParser(HTMLParser):
         serialized = _serialize_start_tag(tag, rewritten, self_closing=False)
 
         if self._in_head and not self._in_body:
-            if low == "script":
+            if low == "noscript":
+                self._noscript_depth += 1
+                self.head_parts.append(serialized)
+                return
+            if low == "script" and self._noscript_depth == 0 and not any(
+                t in {"title", "textarea"} for t in self._raw_tag_stack
+            ):
                 self._script_in_head_depth += 1
                 self._raw_tag_stack.append(low)
                 self.deferred_head_scripts.append(serialized)
                 return
-            if low in _HEAD_ALLOWED_TAGS:
+            if low in _HEAD_ALLOWED_TAGS or self._noscript_depth > 0 or any(
+                t in {"title", "textarea"} for t in self._raw_tag_stack
+            ):
                 if low in _RAW_TEXT_TAGS:
                     self._raw_tag_stack.append(low)
                 self.head_parts.append(serialized)
@@ -417,8 +426,18 @@ class _StructuralArtifactParser(HTMLParser):
             manifest=self.manifest,
             used_vendor_aliases=self.used_vendor_aliases,
         )
+        # HTML5 has no self-closing <script/>; expand it to <script></script>.
+        if low == "script" and not any(t in {"title", "textarea"} for t in self._raw_tag_stack):
+            expanded = f"{_serialize_start_tag(tag, rewritten, self_closing=False)}</{tag}>"
+            if self._in_head and not self._in_body and self._noscript_depth == 0:
+                self.deferred_head_scripts.append(expanded)
+            elif self._in_head and not self._in_body:
+                self.head_parts.append(expanded)
+            else:
+                self.body_parts.append(expanded)
+            return
         serialized = _serialize_start_tag(tag, rewritten, self_closing=True)
-        if self._in_head and not self._in_body and low in _HEAD_ALLOWED_TAGS:
+        if self._in_head and not self._in_body and (low in _HEAD_ALLOWED_TAGS or self._noscript_depth > 0):
             self.head_parts.append(serialized)
         else:
             self.body_parts.append(serialized)
@@ -437,11 +456,20 @@ class _StructuralArtifactParser(HTMLParser):
             return
         if self._raw_tag_stack and self._raw_tag_stack[-1] == low:
             self._raw_tag_stack.pop()
+        if low == "noscript" and self._noscript_depth > 0:
+            self._noscript_depth -= 1
+            if self._in_head and not self._in_body:
+                self.head_parts.append(f"</{tag}>")
+            else:
+                self.body_parts.append(f"</{tag}>")
+            return
         if low == "script" and self._script_in_head_depth > 0:
             self.deferred_head_scripts.append(f"</{tag}>")
             self._script_in_head_depth -= 1
             return
-        if self._in_head and not self._in_body and low in _HEAD_ALLOWED_TAGS:
+        if self._in_head and not self._in_body and (
+            low in _HEAD_ALLOWED_TAGS or self._noscript_depth > 0
+        ):
             self.head_parts.append(f"</{tag}>")
         else:
             self.body_parts.append(f"</{tag}>")

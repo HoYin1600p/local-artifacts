@@ -81,9 +81,15 @@ $arguments = "-m local_artifacts.bridge.main"
 $workDir = if ($WorkingDirectory) { $WorkingDirectory } else { $env:LOCALAPPDATA }
 
 if ($ConfigPath) {
-    $actions.Add("Set user env LOCAL_ARTIFACTS_CONFIG=$ConfigPath")
-    if (-not $DryRun) {
-        [Environment]::SetEnvironmentVariable("LOCAL_ARTIFACTS_CONFIG", $ConfigPath, "User")
+    # Escape embedded quotes / trailing backslash for Windows argv quoting.
+    $escapedConfig = $ConfigPath -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+    $arguments = "$arguments --config `"$escapedConfig`""
+}
+
+if ($workDir) {
+    $actions.Add("Ensure working directory exists: $workDir")
+    if (-not $DryRun -and -not (Test-Path -LiteralPath $workDir)) {
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
     }
 }
 

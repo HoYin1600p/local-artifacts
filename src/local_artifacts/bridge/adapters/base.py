@@ -18,6 +18,7 @@ from local_artifacts.core.constants import (
 )
 from local_artifacts.core.models import WakeResult
 from local_artifacts.core.protocol import DeliveryDispatchFrame
+from local_artifacts.core.security import validate_safe_identifier
 
 RESTRICTED_ENV_KEYS = frozenset(
     {
@@ -25,6 +26,9 @@ RESTRICTED_ENV_KEYS = frozenset(
         "LOCAL_ARTIFACTS_AGENT_TOKEN",
         "LOCAL_ARTIFACTS_ADMIN_TOKEN",
         "LOCAL_ARTIFACTS_CSRF_SECRET",
+        "LOCAL_ARTIFACTS_TOKEN",
+        "LOCAL_ARTIFACTS_BROWSER_TOKEN",
+        "LOCAL_ARTIFACTS_BRIDGE_TOKENS",
     }
 )
 
@@ -227,6 +231,42 @@ class BaseWakeAdapter:
 
     def version(self) -> str:
         return self._version_str
+
+    def _validate_arg(
+        self,
+        value: str,
+        *,
+        field_name: str,
+        allow_empty: bool = False,
+    ) -> tuple[str, WakeResult | None]:
+        try:
+            return (
+                validate_safe_identifier(value, field_name=field_name, allow_empty=allow_empty),
+                None,
+            )
+        except ValueError as exc:
+            return (
+                "",
+                WakeResult(
+                    outcome=WakeOutcome.REJECTED,
+                    retryable=False,
+                    diagnostic_code=f"invalid_{field_name}",
+                    harness_version=self._version_str,
+                    message=str(exc),
+                ),
+            )
+
+    def _validate_resolved_session_id(self, candidate: str | None) -> str | None:
+        if not candidate:
+            return None
+        try:
+            return validate_safe_identifier(
+                candidate,
+                field_name="resolved_session_id",
+                allow_empty=True,
+            ) or None
+        except ValueError:
+            return None
 
     def _reject_batch_shim(self, binary_path: str) -> WakeResult | None:
         if not self.allow_batch_shim_with_query_file and is_batch_shim(binary_path):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -189,25 +190,41 @@ class BinaryDiscovery:
                 return str(override_path)
             return None
 
-        # 2. PATH lookup via shutil.which
+        # 2. PATH lookup via shutil.which (on Windows, keep searching if only a .cmd/.bat shim matched)
+        shim_fallback: str | None = None
         for name in self._command_names(harness):
             found = self._which(name)
             if found:
-                return found
+                if self._platform == "win32" and is_batch_shim(found):
+                    # Prefer a sibling native .exe if present alongside the shim
+                    sibling_exe = Path(found).with_suffix(".exe")
+                    if _is_usable_file(sibling_exe, platform=self._platform):
+                        return str(sibling_exe)
+                    if shim_fallback is None:
+                        shim_fallback = found
+                else:
+                    return found
 
         # 3. OS-specific standard install paths
         if self._platform == "win32":
             if harness == Harness.CODEX:
-                return self._probe_windows_codex_appx()
+                appx = self._probe_windows_codex_appx()
+                if appx:
+                    return appx
+                return shim_fallback
             for candidate in self._windows_standard_candidates(harness):
                 if _is_usable_file(candidate, platform=self._platform):
                     return str(candidate)
-            return None
+            return shim_fallback
 
         for candidate in self._posix_standard_candidates(harness):
             if _is_usable_file(candidate, platform=self._platform):
                 return str(candidate)
-        return None
+        return shim_fallback
+
+    async def resolve_async(self, harness: Harness) -> str | None:
+        """Async wrapper offloading potentially blocking OS probes (e.g. PowerShell Appx)."""
+        return await asyncio.to_thread(self.resolve, harness)
 
     def discover_all(self) -> dict[Harness, str | None]:
         return {
@@ -216,5 +233,21 @@ class BinaryDiscovery:
             Harness.CODEX: self.resolve(Harness.CODEX),
         }
 
+    async def discover_all_async(self) -> dict[Harness, str | None]:
+        results = await asyncio.gather(
+            self.resolve_async(Harness.ANTIGRAVITY),
+            self.resolve_async(Harness.HERMES),
+            self.resolve_async(Harness.CODEX),
+        )
+        return {
+            Harness.ANTIGRAVITY: results[0],
+            Harness.HERMES: results[1],
+            Harness.CODEX: results[2],
+        }
+
     def availability(self) -> dict[str, bool]:
         return {harness.value: (path is not None) for harness, path in self.discover_all().items()}
+
+    async def availability_async(self) -> dict[str, bool]:
+        discovered = await self.discover_all_async()
+        return {harness.value: (path is not None) for harness, path in discovered.items()}

@@ -171,12 +171,16 @@ def bundle() -> int:
             "homepage": spec.homepage,
             "source_url": spec.source_url,
             "global_symbol": spec.global_symbol,
-            "legacy_paths": [
-                f"/vendor/{spec.alias}.js",
-                f"/vendor/{spec.alias}.min.js",
-                f"/vendor/{spec.base_name}.js",
-                f"/vendor/{spec.base_name}.min.js",
-            ],
+            "legacy_paths": list(
+                dict.fromkeys(
+                    [
+                        f"/vendor/{spec.alias}.js",
+                        f"/vendor/{spec.alias}.min.js",
+                        f"/vendor/{spec.base_name}.js",
+                        f"/vendor/{spec.base_name}.min.js",
+                    ]
+                )
+            ),
         }
         print(f"  -> {filename} ({len(content)} bytes, sha256={hash8}...)")
 

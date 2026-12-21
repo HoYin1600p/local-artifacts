@@ -144,7 +144,7 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
             "Authorization": "Bearer int-agent-token",
             "Content-Type": "application/json",
         }
-        csrf_tok = sign_csrf_token(csrf_secret, user_login)
+        csrf_tok = sign_csrf_token(csrf_secret, f"ts:{user_login}")
         browser_headers = {
             "Tailscale-User-Login": user_login,
             "Origin": base_url,
@@ -329,6 +329,216 @@ async def test_full_round_trip_publish_draft_submit_wake_reply_and_offline_repla
     finally:
         if not bridge_task.done():
             bridge.request_stop()
+            try:
+                await asyncio.wait_for(bridge_task, timeout=5.0)
+            except Exception:
+                bridge_task.cancel()
+        await store.close()
+        await live.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_bridge_only_reconciliation_and_confirm_uncertain_retry(
+    tmp_path: Path,
+) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    csrf_secret = "uncertain-csrf-secret-0123456789abcdef"
+    user_login = "owner@example.com"
+
+    server_cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "server.db",
+        sqlite_synchronous="FULL",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        allowed_tailscale_users=[user_login],
+        agent_token="u-agent-token",
+        admin_token="u-admin-token",
+        csrf_secret=csrf_secret,
+        bridge_tokens={"ws-only": "u-bridge-token"},
+        scheduler_tick_sec=0.1,
+        sse_heartbeat_interval_sec=0.5,
+        wake_rate_limit_per_min=100,
+    )
+    server_cfg.validate_startup()
+
+    app = create_app(server_cfg)
+    live = _LiveServer(app, port)
+    await live.start()
+
+    client_state_dir = tmp_path / "bridge_state"
+    client_state_dir.mkdir(parents=True, exist_ok=True)
+    # Deliberately NO agent_token on the bridge workstation!
+    client_cfg = ClientConfig(
+        server_url=base_url,
+        agent_token="",
+        bridge_token="u-bridge-token",
+        client_id="ws-only",
+        state_dir=client_state_dir,
+        policy=BridgePolicy(allowed_cwds=[str(tmp_path)], allowed_profiles=["default"]),
+    )
+
+    from conftest import FakeWakeAdapter
+
+    adapter = FakeWakeAdapter(
+        Harness.HERMES,
+        result=WakeResult(
+            outcome=WakeOutcome.ACCEPTED,
+            accepted=True,
+            harness_version="1.0-fake",
+        ),
+    )
+    store = BridgeStateStore(client_cfg.bridge_db_path)
+    await store.open()
+
+    agent_headers = {"Authorization": "Bearer u-agent-token", "Content-Type": "application/json"}
+    csrf_tok = sign_csrf_token(csrf_secret, f"ts:{user_login}")
+    browser_headers = {
+        "Tailscale-User-Login": user_login,
+        "Origin": base_url,
+        "Sec-Fetch-Site": "same-origin",
+        "X-Artifact-CSRF": csrf_tok,
+        "Content-Type": "application/json",
+    }
+
+    bridge_task: asyncio.Task[None] | None = None
+    bridge: BridgeDaemonClient | None = None
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            pub = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={
+                    "title": "Uncertain Retry Test",
+                    "html": "<p>ok</p>",
+                    "harness": Harness.HERMES.value,
+                    "session_id": "hermes-sess-u1",
+                    "origin_client_id": "ws-only",
+                    "await_input": True,
+                },
+                headers=agent_headers,
+            )
+            assert pub.status_code == 201, pub.text
+            artifact_id = pub.json()["artifact_id"]
+
+            sub = await http.post(
+                f"{base_url}/api/v1/browser/artifacts/{artifact_id}/events",
+                json={
+                    "event_type": "user_submit",
+                    "action": "submit",
+                    "payload": {"x": 1},
+                    "state": {"x": 1},
+                    "expected_revision": 0,
+                    "artifact_version": 1,
+                    "client_event_id": str(uuid.uuid4()),
+                },
+                headers=browser_headers,
+            )
+            assert sub.status_code == 200, sub.text
+            delivery_id = sub.json()["delivery_id"]
+            event_id = sub.json()["event_id"]
+
+            # Simulate crash right after bridge persisted `received` -> `invoking` before spawn/ACK
+            from local_artifacts.core.protocol import (
+                DeliveryDispatchFrame,
+                DispatchArtifactInfo,
+                DispatchEventInfo,
+                DispatchTargetInfo,
+            )
+
+            prior_frame = DeliveryDispatchFrame(
+                delivery_id=delivery_id,
+                lease_id="prior-lease",
+                attempt=1,
+                confirm_generation=0,
+                lease_expires_at_ms=9_999_999_999_999,
+                lease_deadline_at_ms=9_999_999_999_999,
+                artifact=DispatchArtifactInfo(
+                    artifact_id=artifact_id,
+                    title="Uncertain Retry Test",
+                    url=f"{base_url}/a/{artifact_id}",
+                    version=1,
+                ),
+                target=DispatchTargetInfo(
+                    binding_id="bnd-1",
+                    binding_revision=1,
+                    harness=Harness.HERMES,
+                    session_id="hermes-sess-u1",
+                    profile="default",
+                ),
+                event=DispatchEventInfo(
+                    event_id=event_id,
+                    seq=1,
+                    event_type="user_submit",
+                    action="submit",
+                    payload={"x": 1},
+                    state_snapshot={"x": 1},
+                    state_revision=1,
+                    created_at_ms=1_760_000_000_000,
+                ),
+            )
+            await store.record_received(prior_frame)
+            await store.mark_invoking(delivery_id, lease_id="prior-lease", attempt=1, confirm_generation=0)
+
+            # Bridge-only token reconciliation endpoint must return 200 (never 401!)
+            rec = await http.get(
+                f"{base_url}/api/v1/bridge/events/{event_id}",
+                headers={"Authorization": "Bearer u-bridge-token", "X-Bridge-Client-Id": "ws-only"},
+            )
+            assert rec.status_code == 200, rec.text
+            assert rec.json()["acked_by_agent_at_ms"] is None
+
+            bridge = BridgeDaemonClient(
+                client_cfg,
+                state_store=store,
+                adapters={Harness.HERMES: adapter},
+                backoff_base_sec=0.1,
+                backoff_max_sec=0.3,
+            )
+            bridge_task = asyncio.create_task(bridge.run())
+
+            # First dispatch must NOT reinvoke — it must park as uncertain
+            art_state: dict[str, Any] = {}
+            for _ in range(100):
+                ga = await http.get(f"{base_url}/api/v1/artifacts/{artifact_id}", headers=agent_headers)
+                art_state = ga.json()
+                if art_state["latest_delivery"]["status"] == DeliveryStatus.UNCERTAIN.value:
+                    break
+                await asyncio.sleep(0.05)
+            assert art_state["latest_delivery"]["status"] == DeliveryStatus.UNCERTAIN.value
+            assert len(adapter.calls) == 0
+
+            # Now user explicitly confirms re-send -> confirm_generation bumps -> bridge MUST reinvoke once!
+            retry_resp = await http.post(
+                f"{base_url}/api/v1/browser/artifacts/{artifact_id}/retry-delivery",
+                json={"delivery_id": delivery_id, "confirm_uncertain": True},
+                headers=browser_headers,
+            )
+            assert retry_resp.status_code == 200, retry_resp.text
+
+            for _ in range(100):
+                if len(adapter.calls) >= 1:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(adapter.calls) == 1
+
+            for _ in range(100):
+                ga = await http.get(f"{base_url}/api/v1/artifacts/{artifact_id}", headers=agent_headers)
+                if ga.json()["latest_delivery"]["status"] in (
+                    DeliveryStatus.ACCEPTED.value,
+                    DeliveryStatus.DELIVERED.value,
+                ):
+                    break
+                await asyncio.sleep(0.05)
+            assert ga.json()["latest_delivery"]["status"] in (
+                DeliveryStatus.ACCEPTED.value,
+                DeliveryStatus.DELIVERED.value,
+            )
+    finally:
+        if bridge is not None:
+            bridge.request_stop()
+        if bridge_task is not None and not bridge_task.done():
             try:
                 await asyncio.wait_for(bridge_task, timeout=5.0)
             except Exception:

@@ -49,12 +49,14 @@ def _make_dispatch(
     session_id: str = "sess_1",
     seq: int = 1,
     attempt: int = 1,
+    confirm_generation: int = 0,
     payload: dict[str, Any] | None = None,
 ) -> DeliveryDispatchFrame:
     return DeliveryDispatchFrame(
         delivery_id=delivery_id,
         lease_id=lease_id,
         attempt=attempt,
+        confirm_generation=confirm_generation,
         lease_expires_at_ms=1_760_000_090_000,
         lease_deadline_at_ms=1_760_000_600_000,
         artifact=DispatchArtifactInfo(
@@ -349,13 +351,16 @@ async def test_dispatcher_fifo_per_binding_and_lease_heartbeat_stops_on_loss(tmp
         await first_started.wait()
         t2 = dispatcher.submit_dispatch(_make_dispatch("del_a2", binding_id="bind_same", lease_id="l2"))
 
-        # Wait for at least one heartbeat then lose lease
+        # Wait for at least one heartbeat for BOTH active and queued deliveries, then lose del_a1's lease
         await asyncio.sleep(0.08)
-        count_before_loss = len(hb_events)
-        assert count_before_loss >= 1
+        a1_before_loss = hb_events.count("del_a1:l1")
+        a2_before_loss = hb_events.count("del_a2:l2")
+        assert a1_before_loss >= 1
+        assert a2_before_loss >= 1  # queued frame heartbeats while waiting on binding lock
         dispatcher.handle_lease_lost("del_a1", "l1")
         await asyncio.sleep(0.08)
-        assert len(hb_events) == count_before_loss  # stopped immediately on lease_lost
+        assert hb_events.count("del_a1:l1") == a1_before_loss  # del_a1 stopped immediately on lease_lost
+        assert hb_events.count("del_a2:l2") > a2_before_loss  # del_a2 kept heartbeating while queued
 
         release_first.set()
         await asyncio.gather(t1, t2)
@@ -377,7 +382,7 @@ async def test_ws_client_auth_pending_ack_flush_and_http_fallback(tmp_path: Path
         connections += 1
         req_headers = ws.request.headers
         received_headers["authorization"] = req_headers.get("Authorization", "")
-        received_headers["x-client-id"] = req_headers.get("X-Client-Id", "")
+        received_headers["x-bridge-client-id"] = req_headers.get("X-Bridge-Client-Id", "")
 
         raw_hello = await ws.recv()
         hello = json.loads(raw_hello)
@@ -488,7 +493,7 @@ async def test_ws_client_auth_pending_ack_flush_and_http_fallback(tmp_path: Path
             await asyncio.sleep(0.15)
 
             assert received_headers["authorization"] == "Bearer test-bridge-tok"
-            assert received_headers["x-client-id"] == "workstation-1"
+            assert received_headers["x-bridge-client-id"] == "workstation-1"
             assert await store.count_pending_acks() == 0
             ack_ids = [f["delivery_id"] for f in received_frames if f.get("type") == "delivery.ack"]
             assert "del_pending_0" in ack_ids
@@ -588,6 +593,17 @@ def test_single_instance_lock_and_log_redaction(tmp_path: Path) -> None:
     assert "pw=99" not in text
     assert "[REDACTED]" in text
 
+    # Traceback redaction via SecretRedactingFormatter
+    try:
+        raise RuntimeError("Bearer tbsecret999 leaked super-secret-token-xyz")
+    except RuntimeError:
+        logger.exception("boom")
+    for h in logging.getLogger("local_artifacts.bridge").handlers:
+        h.flush()
+    text_after = log_path.read_text(encoding="utf-8")
+    assert "tbsecret999" not in text_after
+    assert "super-secret-token-xyz" not in text_after
+
 
 async def test_loopback_health_server_strict_keys() -> None:
     async def _snap() -> dict[str, Any]:
@@ -643,5 +659,150 @@ async def test_state_store_reconcile_via_http(tmp_path: Path) -> None:
         assert acked is True
         assert err == ""
         assert data is not None and data["event_id"] == "evt_99"
+
+        # When bridge_token is configured, MUST call bridge-scoped endpoint (never agent endpoint!)
+        def _bridge_handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers["Authorization"] == "Bearer bridge-tok"
+            assert request.headers["X-Bridge-Client-Id"] == "ws-1"
+            assert request.url.path == "/api/v1/bridge/events/evt_100"
+            return httpx.Response(200, json={"event_id": "evt_100", "acked_by_agent_at_ms": 54321})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_bridge_handler)) as http_client:
+            acked2, data2, err2 = await store.query_event_ack_status(
+                server_url="https://artifacts.example.test",
+                event_id="evt_100",
+                agent_token="should-not-be-used",
+                bridge_token="bridge-tok",
+                client_id="ws-1",
+                http_client=http_client,
+            )
+        assert acked2 is True
+        assert err2 == ""
+        assert data2 is not None and data2["event_id"] == "evt_100"
+    finally:
+        await store.close()
+
+
+async def test_confirm_generation_migration_and_single_retry_gate(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_bridge.db"
+    # Create legacy table without last_confirm_generation column
+    raw_conn = sqlite3.connect(str(db_path))
+    raw_conn.execute(
+        """
+        CREATE TABLE deliveries_ledger (
+            delivery_id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL,
+            artifact_id TEXT NOT NULL,
+            binding_id TEXT NOT NULL,
+            lease_id TEXT NOT NULL,
+            attempt INTEGER NOT NULL DEFAULT 1,
+            state TEXT NOT NULL,
+            outcome TEXT,
+            resolved_session_id TEXT,
+            expected_binding_revision INTEGER,
+            last_error TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    raw_conn.execute(
+        """
+        INSERT INTO deliveries_ledger (
+            delivery_id, event_id, artifact_id, binding_id, lease_id, attempt,
+            state, created_at_ms, updated_at_ms
+        ) VALUES ('del_cg', 'evt_cg', 'art_1', 'bind_cg', 'l1', 1, 'unknown', 100, 100)
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    store = BridgeStateStore(db_path)
+    await store.open()
+    try:
+        adapter = FakeWakeAdapter(Harness.HERMES)
+        nacks: list[dict[str, Any]] = []
+
+        async def _send_ack(*_: Any, **__: Any) -> bool:
+            return True
+
+        async def _send_nack(did: str, lid: str, **kwargs: Any) -> bool:
+            nacks.append({"did": did, "lid": lid, **kwargs})
+            return True
+
+        async def _hb(*_: Any) -> bool:
+            return True
+
+        async def _reconcile(_: str) -> tuple[bool, dict[str, Any] | None, str]:
+            return False, None, ""
+
+        dispatcher = DeliveryDispatcher(
+            state_store=store,
+            adapters={Harness.HERMES: adapter},
+            policy=BridgePolicy(auto_retry_uncertain=False),
+            send_ack=_send_ack,
+            send_nack=_send_nack,
+            send_heartbeat=_hb,
+            reconcile_event=_reconcile,
+        )
+
+        # confirm_generation=0 matches legacy default 0 -> blocked
+        await dispatcher.dispatch(_make_dispatch("del_cg", event_id="evt_cg", binding_id="bind_cg", lease_id="l2", confirm_generation=0))
+        assert len(adapter.calls) == 0
+        assert len(nacks) == 1 and nacks[0]["uncertain"] is True
+
+        # confirm_generation=1 > 0 -> allowed once!
+        await dispatcher.dispatch(_make_dispatch("del_cg", event_id="evt_cg", binding_id="bind_cg", lease_id="l3", confirm_generation=1))
+        assert len(adapter.calls) == 1
+        entry = await store.get_delivery("del_cg")
+        assert entry is not None and entry.last_confirm_generation == 1
+
+        # Simulate crash back into unknown, replay SAME confirm_generation=1 -> blocked again!
+        await store.mark_unknown("del_cg", lease_id="l3", error="crash")
+        await dispatcher.dispatch(_make_dispatch("del_cg", event_id="evt_cg", binding_id="bind_cg", lease_id="l4", confirm_generation=1))
+        assert len(adapter.calls) == 1
+        assert len(nacks) == 2
+
+        # Idle binding locks are pruned after dispatch
+        assert "bind_cg" not in dispatcher._binding_locks
+    finally:
+        await store.close()
+
+
+async def test_missing_adapter_nacks_non_retryable(tmp_path: Path) -> None:
+    store = BridgeStateStore(tmp_path / "bridge_state.db")
+    await store.open()
+    try:
+        nacks: list[dict[str, Any]] = []
+
+        async def _send_ack(*_: Any, **__: Any) -> bool:
+            return True
+
+        async def _send_nack(did: str, lid: str, **kwargs: Any) -> bool:
+            nacks.append({"did": did, "lid": lid, **kwargs})
+            return True
+
+        async def _hb(*_: Any) -> bool:
+            return True
+
+        async def _reconcile(_: str) -> tuple[bool, dict[str, Any] | None, str]:
+            return False, None, ""
+
+        dispatcher = DeliveryDispatcher(
+            state_store=store,
+            adapters={},
+            policy=BridgePolicy(),
+            send_ack=_send_ack,
+            send_nack=_send_nack,
+            send_heartbeat=_hb,
+            reconcile_event=_reconcile,
+        )
+        await dispatcher.dispatch(_make_dispatch("del_no_adapter", harness=Harness.CODEX))
+        assert len(nacks) == 1
+        assert nacks[0]["retryable"] is False
+        assert nacks[0]["uncertain"] is False
+        assert "adapter_unavailable" in nacks[0]["error"]
     finally:
         await store.close()

@@ -79,6 +79,12 @@ class LiveBridgeRegistry:
         conn = self._connections.get(client_id)
         return conn.max_in_flight if conn is not None else 0
 
+    def harnesses(self, client_id: str) -> set[str]:
+        conn = self._connections.get(client_id)
+        if conn is None or not conn.harnesses:
+            return set()
+        return {h.value for h in conn.harnesses}
+
     def _emit_presence(self, client_id: str, online: bool, generation: int) -> None:
         if self._event_bus is None:
             return
@@ -91,6 +97,7 @@ class LiveBridgeRegistry:
                 payload={
                     "client_id": client_id,
                     "online": online,
+                    "connected_clients": list(self._connections.keys()),
                     "connection_generation": generation,
                 },
                 created_at_ms=now_ms,
@@ -281,7 +288,18 @@ def create_bridge_router(
 
         try:
             while True:
-                raw = await websocket.receive_json()
+                try:
+                    raw = await websocket.receive_json()
+                except (ValueError, TypeError) as exc:
+                    await registry.send_frame(
+                        authenticated_client_id,
+                        BridgeErrorFrame(
+                            code=ErrorCode.INVALID_REQUEST.value,
+                            message=f"Malformed JSON frame: {exc}",
+                        ).model_dump(mode="json"),
+                        expected_generation=conn.generation,
+                    )
+                    continue
                 if not registry.is_current_generation(authenticated_client_id, conn.generation):
                     break
                 if not isinstance(raw, dict):
@@ -336,6 +354,7 @@ def create_bridge_router(
                                 lease_id=ack.lease_id,
                                 deduplicated=res.deduplicated,
                                 binding_revision=res.binding_revision,
+                                lineage_conflict=res.lineage_conflict,
                                 req_id=ack.req_id,
                             )
                         else:
@@ -390,7 +409,7 @@ def create_bridge_router(
                             ).model_dump(mode="json"),
                             expected_generation=conn.generation,
                         )
-                except ValidationError as exc:
+                except (ValidationError, ValueError, TypeError) as exc:
                     await registry.send_frame(
                         authenticated_client_id,
                         BridgeErrorFrame(
@@ -400,10 +419,30 @@ def create_bridge_router(
                         ).model_dump(mode="json"),
                         expected_generation=conn.generation,
                     )
+                except LocalArtifactsError as exc:
+                    await registry.send_frame(
+                        authenticated_client_id,
+                        BridgeErrorFrame(
+                            code=exc.code.value,
+                            message=exc.message,
+                            req_id=req_id,
+                        ).model_dump(mode="json"),
+                        expected_generation=conn.generation,
+                    )
         except WebSocketDisconnect:
             pass
         finally:
             registry.unregister(authenticated_client_id, conn.generation)
+
+    @router.get("/api/v1/bridge/events/{event_id}")
+    async def bridge_get_event(event_id: str, request: Request) -> dict[str, Any]:
+        client_id = await require_bridge_auth(request, db)
+        return await db.get_bridge_event_status(event_id, client_id)
+
+    @router.get("/api/v1/bridge/deliveries/{delivery_id}")
+    async def bridge_get_delivery(delivery_id: str, request: Request) -> dict[str, Any]:
+        client_id = await require_bridge_auth(request, db)
+        return await db.get_bridge_delivery_status(delivery_id, client_id)
 
     @router.post("/api/v1/bridge/deliveries/{delivery_id}/heartbeat")
     async def http_heartbeat(
@@ -445,6 +484,7 @@ def create_bridge_router(
             "lease_id": body.lease_id,
             "deduplicated": res.deduplicated,
             "binding_revision": res.binding_revision,
+            "lineage_conflict": res.lineage_conflict,
             "status": res.status,
         }
 

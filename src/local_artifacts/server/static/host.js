@@ -74,7 +74,15 @@
       return;
     }
     var el = document.createElement("div");
-    el.className = "toast" + (level === "error" ? " toast-err" : level === "warn" ? " toast-warn" : level === "success" ? " toast-ok" : "");
+    el.className =
+      "toast" +
+      (level === "error"
+        ? " toast-err"
+        : level === "warn" || level === "warning"
+        ? " toast-warn"
+        : level === "success"
+        ? " toast-ok"
+        : "");
     el.textContent = String(message || "");
     stack.appendChild(el);
     setTimeout(function () {
@@ -261,6 +269,13 @@
         });
       });
 
+      source.onopen = function () {
+        lastHeartbeatAt = Date.now();
+        if (typeof handlers.onOpen === "function") {
+          handlers.onOpen();
+        }
+      };
+
       source.onerror = function () {
         if (typeof handlers.onError === "function") {
           handlers.onError();
@@ -445,6 +460,12 @@
 
     var sse = createSseManager("/api/v1/browser/stream", {
       initialCursor: Number(cfg.streamCursor || 0),
+      onOpen: function () {
+        if (connBadge) {
+          connBadge.className = "badge badge-ok";
+          connBadge.textContent = "Live";
+        }
+      },
       onHeartbeat: function () {
         if (connBadge) {
           connBadge.className = "badge badge-ok";
@@ -467,6 +488,10 @@
         loadArtifacts();
       },
       onPresence: function () {
+        if (connBadge) {
+          connBadge.className = "badge badge-ok";
+          connBadge.textContent = "Live";
+        }
         loadArtifacts();
       },
     });
@@ -513,9 +538,11 @@
   var latestVersion = 0;
   var currentRevision = 0;
   var pushMode = "explicit_submit";
+  var originClientId = "";
   var latestDelivery = null;
   var pendingUpdateVersion = null;
   var pendingSubmit = null;
+  var beforeReloadAckResolver = null;
   var lastHostInteractionAt = 0;
   var msgTimestamps = [];
 
@@ -580,6 +607,7 @@
       }
     }
     if (bridgeBadgeEl) {
+      originClientId = String(summary.origin_client_id || "");
       if (summary.bridge_online) {
         bridgeBadgeEl.className = "badge badge-ok";
         bridgeBadgeEl.textContent = "Bridge online";
@@ -623,6 +651,11 @@
 
   function invalidateFrame(reason) {
     postToFrame("host.dispose", { reason: reason || "reload" });
+    if (beforeReloadAckResolver) {
+      var resolveAck = beforeReloadAckResolver;
+      beforeReloadAckResolver = null;
+      resolveAck();
+    }
     frameNonce = "";
     hostNonce = "";
     frameBootstrapped = false;
@@ -634,6 +667,31 @@
     }
   }
 
+  function notifyBeforeReload(newVersion) {
+    if (!frameBootstrapped || !hostNonce) {
+      return Promise.resolve();
+    }
+    return new Promise(function (resolve) {
+      var done = false;
+      function finish() {
+        if (done) {
+          return;
+        }
+        done = true;
+        if (beforeReloadAckResolver === finish) {
+          beforeReloadAckResolver = null;
+        }
+        resolve();
+      }
+      beforeReloadAckResolver = finish;
+      postToFrame("host.before_reload", {
+        reqId: makeUuid(),
+        newVersion: Number(newVersion || latestVersion || currentVersion),
+      });
+      setTimeout(finish, 600);
+    });
+  }
+
   async function loadArtifactFrame(version) {
     setHostState("BOOTING");
     if (conflictBanner) {
@@ -642,7 +700,9 @@
     if (updateBanner) {
       updateBanner.hidden = true;
     }
+    var targetVer = pendingUpdateVersion || currentVersion;
     pendingUpdateVersion = null;
+    await notifyBeforeReload(targetVer);
     invalidateFrame("loading_new_version");
 
     var ver = version || "latest";
@@ -785,9 +845,15 @@
 
     currentRevision = Number(data.state_revision ?? currentRevision + 1);
     setHostState("CLEAN");
+    var authoritativeState =
+      data.state && typeof data.state === "object"
+        ? data.state
+        : data.draft_state && typeof data.draft_state === "object"
+        ? data.draft_state
+        : undefined;
     respondToFrame(reqId, true, {
       stateRevision: currentRevision,
-      state: data.draft_state,
+      state: authoritativeState,
       result: { stateRevision: currentRevision },
     });
   }
@@ -842,6 +908,7 @@
     showToast("Sent to agent.", "success");
     respondToFrame(reqId, true, {
       stateRevision: currentRevision,
+      state: msg.state && typeof msg.state === "object" ? msg.state : undefined,
       result: {
         eventId: data.event_id,
         deliveryId: data.delivery_id,
@@ -1052,6 +1119,11 @@
       return;
     }
     if (type === "bridge.before_reload_ack") {
+      if (beforeReloadAckResolver) {
+        var finishAck = beforeReloadAckResolver;
+        beforeReloadAckResolver = null;
+        finishAck();
+      }
       return;
     }
   });
@@ -1075,10 +1147,42 @@
     }
   }
 
+  async function refreshStateFromServer() {
+    var resp = await apiFetch(
+      "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/state",
+      { method: "GET" }
+    );
+    if (!resp.ok) {
+      return;
+    }
+    var data = await resp.json();
+    var rev = Number(data.state_revision ?? currentRevision);
+    var st =
+      data.state && typeof data.state === "object"
+        ? data.state
+        : data.draft_state && typeof data.draft_state === "object"
+        ? data.draft_state
+        : null;
+    if (st && rev >= currentRevision) {
+      currentRevision = rev;
+      postToFrame("host.state_updated", {
+        state: st,
+        stateRevision: currentRevision,
+        source: "remote",
+      });
+    }
+  }
+
   var viewerSse = createSseManager(
     "/api/v1/browser/stream?artifact_id=" + encodeURIComponent(artifactId),
     {
       initialCursor: Number(cfg.streamCursor || 0),
+      onOpen: function () {
+        if (connStateEl) {
+          connStateEl.className = "badge badge-ok";
+          connStateEl.textContent = "Live";
+        }
+      },
       onHeartbeat: function () {
         if (connStateEl) {
           connStateEl.className = "badge badge-ok";
@@ -1093,14 +1197,33 @@
       },
       onReset: function () {
         refreshMetadata();
+        refreshStateFromServer();
       },
       onCatchUp: function () {
         refreshMetadata();
       },
       onPresence: function (data) {
-        if (bridgeBadgeEl && data && typeof data.online === "boolean") {
-          bridgeBadgeEl.className = data.online ? "badge badge-ok" : "badge";
-          bridgeBadgeEl.textContent = data.online ? "Bridge online" : "Bridge offline";
+        if (connStateEl) {
+          connStateEl.className = "badge badge-ok";
+          connStateEl.textContent = "Live";
+        }
+        if (!bridgeBadgeEl || !data) {
+          return;
+        }
+        var isOnline = null;
+        if (originClientId && Array.isArray(data.connected_clients)) {
+          isOnline = data.connected_clients.indexOf(originClientId) !== -1;
+        } else if (originClientId && data.client_id) {
+          if (data.client_id !== originClientId) {
+            return;
+          }
+          isOnline = Boolean(data.online);
+        } else if (typeof data.online === "boolean") {
+          isOnline = data.online;
+        }
+        if (isOnline !== null) {
+          bridgeBadgeEl.className = isOnline ? "badge badge-ok" : "badge";
+          bridgeBadgeEl.textContent = isOnline ? "Bridge online" : "Bridge offline";
         }
       },
       onChange: function (evName, data) {
@@ -1116,14 +1239,28 @@
             payload: {
               type: "agent_reply",
               message: replyMsg,
-              status: payload.status || "replied",
-              hostData: payload.host_data || null,
+              status: payload.status || payload.workflow_status || "replied",
+              hostData: payload.host_data !== undefined ? payload.host_data : null,
             },
           });
           refreshMetadata();
           return;
         }
         if (evName === "artifact.updated") {
+          if (payload.reply_message) {
+            if (replyBanner && replyText) {
+              replyText.textContent = payload.reply_message;
+              replyBanner.hidden = false;
+            }
+            postToFrame("host.message", {
+              payload: {
+                type: "agent_reply",
+                message: payload.reply_message,
+                status: payload.status || payload.workflow_status || "replied",
+                hostData: payload.host_data !== undefined ? payload.host_data : null,
+              },
+            });
+          }
           if (payload.version && Number(payload.version) > currentVersion) {
             handleVersionUpdate(payload.version);
           } else {
@@ -1132,14 +1269,18 @@
           return;
         }
         if (evName === "artifact.state_changed") {
-          if (typeof payload.state_revision === "number" && payload.state_revision > currentRevision) {
-            currentRevision = payload.state_revision;
-            if (payload.draft_state) {
+          var nextRev = typeof payload.state_revision === "number" ? payload.state_revision : null;
+          if (nextRev !== null && nextRev > currentRevision) {
+            var inlineState = payload.draft_state || payload.state || null;
+            if (inlineState && typeof inlineState === "object") {
+              currentRevision = nextRev;
               postToFrame("host.state_updated", {
-                state: payload.draft_state,
+                state: inlineState,
                 stateRevision: currentRevision,
                 source: "remote",
               });
+            } else {
+              refreshStateFromServer();
             }
           }
           return;

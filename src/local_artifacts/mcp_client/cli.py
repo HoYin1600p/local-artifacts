@@ -288,7 +288,10 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             existing = tomllib.load(fh)
 
     if args.token_stdin and args.bridge_token_stdin:
-        raise ValueError("Cannot read both agent token and bridge token from stdin simultaneously.")
+        raise ValueError(
+            "Cannot read both agent token and bridge token from stdin simultaneously. "
+            "Use --token-file / --bridge-token-file, or omit both flags for interactive hidden prompts."
+        )
 
     agent_token = _read_secret_input(
         label="Agent token",
@@ -391,14 +394,13 @@ def _cmd_install_bridge(args: argparse.Namespace) -> int:
     return 0 if result.get("ok", False) else 1
 
 
-def _discover_harnesses() -> dict[str, str | None]:
+def _discover_harnesses(config: ClientConfig | None = None) -> dict[str, str | None]:
     try:
-        from local_artifacts.bridge import discovery
+        from local_artifacts.bridge.discovery import BinaryDiscovery
 
-        if hasattr(discovery, "discover_harnesses"):
-            found = discovery.discover_harnesses()
-            if isinstance(found, dict):
-                return {str(k): (str(v) if v else None) for k, v in found.items()}
+        overrides = config.binaries if config is not None else None
+        found = BinaryDiscovery(overrides).discover_all()
+        return {h.value: path for h, path in found.items()}
     except ImportError:
         pass
 
@@ -437,7 +439,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     except httpx.HTTPError as exc:
         bridge_check["error"] = str(exc)
 
-    harnesses = _discover_harnesses()
+    harnesses = _discover_harnesses(cfg)
     report = {
         "config": {
             "exists": cfg_path.is_file(),

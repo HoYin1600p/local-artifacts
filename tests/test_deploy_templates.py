@@ -11,7 +11,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-
 from local_artifacts import deploy_manager
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,7 +28,7 @@ def test_render_systemd_server_unit() -> None:
     assert "PrivateTmp=true" in rendered
     assert "ProtectSystem=strict" in rendered
     assert "User=local-artifacts" in rendered
-    assert "ExecStart=/opt/local-artifacts/.venv/bin/local-artifacts-server" in rendered
+    assert 'ExecStart="/opt/local-artifacts/.venv/bin/local-artifacts-server"' in rendered
     assert not re.search(r"@[A-Z_]+@", rendered)
 
 
@@ -39,10 +38,31 @@ def test_render_systemd_bridge_unit() -> None:
         config_path="/etc/xdg/local-artifacts/config.toml",
         work_dir="/var/tmp/local-artifacts",
     )
-    assert "ExecStart=/opt/venv/bin/python -m local_artifacts.bridge.main" in rendered
-    assert "LOCAL_ARTIFACTS_CONFIG=/etc/xdg/local-artifacts/config.toml" in rendered
+    assert 'ExecStart="/opt/venv/bin/python" -m local_artifacts.bridge.main' in rendered
+    assert 'Environment="LOCAL_ARTIFACTS_CONFIG=/etc/xdg/local-artifacts/config.toml"' in rendered
     assert "Restart=always" in rendered
     assert not re.search(r"@[A-Z_]+@", rendered)
+
+
+def test_render_systemd_escapes_quotes_backslashes_and_percent() -> None:
+    server_unit = deploy_manager.render_systemd_server_unit(
+        service_user="svc",
+        venv_dir='/opt/my "app"/100%\\venv',
+        env_file="/etc/local-artifacts/100%.env",
+        work_dir="/var/lib/100%",
+    )
+    assert 'ExecStart="/opt/my \\"app\\"/100%%\\\\venv/bin/local-artifacts-server"' in server_unit
+    assert "EnvironmentFile=/etc/local-artifacts/100%%.env" in server_unit
+    assert "WorkingDirectory=/var/lib/100%%" in server_unit
+
+    bridge_unit = deploy_manager.render_systemd_bridge_unit(
+        python_exec='/opt/py "3"/100%\\python',
+        config_path='/tmp/a "b"/100%\\config.toml',
+        work_dir="/tmp/100%",
+    )
+    assert 'ExecStart="/opt/py \\"3\\"/100%%\\\\python" -m local_artifacts.bridge.main' in bridge_unit
+    assert 'Environment="LOCAL_ARTIFACTS_CONFIG=/tmp/a \\"b\\"/100%%\\\\config.toml"' in bridge_unit
+    assert "WorkingDirectory=/tmp/100%%" in bridge_unit
 
 
 def test_render_launchd_bridge_plist_valid_xml_and_escaped() -> None:
@@ -96,8 +116,10 @@ def test_windows_register_bridge_task_ps1_contract() -> None:
         "[switch]$Uninstall",
         "[switch]$Start",
         "[switch]$DryRun",
+        '--config',
     ):
         assert expected in text, f"Missing {expected!r} in register-bridge-task.ps1"
+    assert "SetEnvironmentVariable" not in text
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if ps_exe:
@@ -192,6 +214,57 @@ def test_install_bridge_script_cli_dry_run() -> None:
     assert "service_path" in payload
 
 
+def test_install_windows_creates_state_dir_before_register(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "fresh-state"
+    assert not state_dir.exists()
+    monkeypatch.setattr(deploy_manager.sys, "platform", "win32")
+    monkeypatch.setenv("LOCAL_ARTIFACTS_STATE_DIR", str(state_dir))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        captured["state_dir_existed"] = state_dir.is_dir()
+        captured["cmd"] = cmd
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps({"ok": True, "actions": ["registered"], "started": False}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(deploy_manager, "_run_cmd", _fake_run)
+    res = deploy_manager.install_bridge(
+        start=False,
+        dry_run=False,
+        client_config_path=tmp_path / "custom-config.toml",
+    )
+    assert res["ok"] is True
+    assert captured["state_dir_existed"] is True
+    assert "-ConfigPath" in captured["cmd"]  # type: ignore[operator]
+
+
+def test_docs_and_installer_setup_command_and_reply_contract() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    sh_text = (REPO_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+
+    # Neither README code blocks nor install-server.sh may pass both stdin flags together.
+    readme_code_blocks = "\n".join(re.findall(r"```[\s\S]*?```", readme))
+    assert not re.search(r"--token-stdin\b[^\n]*--bridge-token-stdin\b", sh_text)
+    assert not re.search(r"--token-stdin\s*\\?\s*\n\s*--bridge-token-stdin", readme_code_blocks)
+    assert not re.search(r"--token-stdin\b[^\n]*--bridge-token-stdin\b", readme_code_blocks)
+    assert "--token-file" in sh_text and "--bridge-token-file" in sh_text
+    assert "--token-file" in readme and "--bridge-token-file" in readme
+
+    # README onHostMessage example must match host.js contract (agent_reply / message).
+    assert 'msg.type === "agent_reply"' in readme
+    assert "msg.message" in readme
+    assert 'msg.type === "reply"' not in readme
+
+
 def test_install_server_sh_safety_and_syntax() -> None:
     sh_path = REPO_ROOT / "scripts" / "install-server.sh"
     text = sh_path.read_text(encoding="utf-8")
@@ -207,6 +280,8 @@ def test_install_server_sh_safety_and_syntax() -> None:
     assert "--uninstall" in text
     assert "bundle_vendor.py" in text and "--verify" in text
     assert "chmod 0600" in text
+    assert "validate_public_url" in text
+    assert 'if auth_mode == "bearer_only" else ""' in text
     assert "tailscale serve status --json" in text
     assert "tailscale serve --bg" in text
     assert "Preserved user data" in text
@@ -217,7 +292,9 @@ def test_install_server_sh_safety_and_syntax() -> None:
             continue
         assert not re.search(r"\btailscale\s+funnel\b", stripped), f"Unexpected funnel call: {line}"
 
-    bash_exe = shutil.which("bash")
+    bash_exe = shutil.which("bash") or (
+        r"C:\Program Files\Git\bin\bash.exe" if Path(r"C:\Program Files\Git\bin\bash.exe").is_file() else None
+    )
     if bash_exe:
         proc = subprocess.run([bash_exe, "-n", str(sh_path)], check=False, capture_output=True, text=True)
         assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"

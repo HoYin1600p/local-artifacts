@@ -113,6 +113,7 @@
   var lastSubmitAtMs = 0;
   var reqCounter = 0;
   var pending = new Map();
+  var saveChain = Promise.resolve();
 
   var hostMessageHandlers = new Set();
   var stateChangedHandlers = new Set();
@@ -124,7 +125,7 @@
   }
 
   function postToHost(type, payload) {
-    if (disposed || !window.parent || window.parent === window) {
+    if (disposed || !parentOrigin || !window.parent || window.parent === window) {
       return;
     }
     var msg = Object.assign({}, payload || {}, {
@@ -132,7 +133,7 @@
       nonce: frameNonce,
       type: type,
     });
-    window.parent.postMessage(msg, parentOrigin || "*");
+    window.parent.postMessage(msg, parentOrigin);
   }
 
   function requestHost(type, payload, timeoutMs) {
@@ -338,30 +339,34 @@
       var options = opts && typeof opts === "object" ? opts : {};
       var merge = options.merge !== false;
       var body = patchOrState && typeof patchOrState === "object" ? deepClone(patchOrState) : {};
-      var prevState = deepClone(currentState);
-      var sentRevision = stateRevision;
-      if (merge) {
-        currentState = applyLocalMerge(currentState, body);
-      } else {
-        currentState = deepClone(body);
-      }
-      return requestHost("bridge.save_state", {
-        merge: merge,
-        data: body,
-        expectedRevision: sentRevision,
-      }).then(
-        function (res) {
-          var rev = typeof res.stateRevision === "number" ? res.stateRevision : stateRevision;
-          stateRevision = rev;
-          return { stateRevision: rev };
-        },
-        function (err) {
-          if (stateRevision === sentRevision) {
-            currentState = prevState;
-          }
-          throw err;
+      var run = saveChain.then(function () {
+        var prevState = deepClone(currentState);
+        var sentRevision = stateRevision;
+        if (merge) {
+          currentState = applyLocalMerge(currentState, body);
+        } else {
+          currentState = deepClone(body);
         }
-      );
+        return requestHost("bridge.save_state", {
+          merge: merge,
+          data: body,
+          expectedRevision: sentRevision,
+        }).then(
+          function (res) {
+            var rev = typeof res.stateRevision === "number" ? res.stateRevision : stateRevision;
+            stateRevision = rev;
+            return { stateRevision: rev };
+          },
+          function (err) {
+            if (stateRevision === sentRevision) {
+              currentState = prevState;
+            }
+            throw err;
+          }
+        );
+      });
+      saveChain = run.catch(function () {});
+      return run;
     },
 
     submit: function submit(action, payload, opts) {
@@ -375,12 +380,16 @@
         options.state && typeof options.state === "object" ? deepClone(options.state) : deepClone(currentState);
       submitInFlight = true;
       lastSubmitAtMs = now;
-      return requestHost("bridge.submit", {
-        action: String(action || "submit"),
-        payload: payload && typeof payload === "object" ? deepClone(payload) : {},
-        state: nextState,
-        expectedRevision: stateRevision,
-      }).finally(function () {
+      return requestHost(
+        "bridge.submit",
+        {
+          action: String(action || "submit"),
+          payload: payload && typeof payload === "object" ? deepClone(payload) : {},
+          state: nextState,
+          expectedRevision: stateRevision,
+        },
+        300000
+      ).finally(function () {
         submitInFlight = false;
       });
     },

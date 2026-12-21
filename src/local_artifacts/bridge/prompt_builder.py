@@ -40,7 +40,7 @@ def _clean_attr(value: str, max_bytes: int = 256) -> str:
 
 
 def _clean_field(value: str, max_bytes: int = 512) -> str:
-    cleaned = escape_prompt_xml(str(value))
+    cleaned = escape_prompt_xml(str(value)).replace("\r", " ").replace("\n", " ")
     return _truncate_utf8(cleaned, max_bytes)
 
 

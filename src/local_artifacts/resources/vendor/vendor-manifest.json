@@ -62,8 +62,6 @@
       "homepage": "https://mermaid.js.org/",
       "legacy_paths": [
         "/vendor/mermaid.js",
-        "/vendor/mermaid.min.js",
-        "/vendor/mermaid.js",
         "/vendor/mermaid.min.js"
       ],
       "license": "MIT",

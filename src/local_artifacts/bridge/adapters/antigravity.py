@@ -64,7 +64,11 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
         if shim_err is not None:
             return shim_err
 
-        argv = [binary, "--conversation", frame.target.session_id, "-p", prompt_text]
+        session_id, id_err = self._validate_arg(frame.target.session_id, field_name="session_id")
+        if id_err is not None:
+            return id_err
+
+        argv = [binary, "--conversation", session_id, "-p", prompt_text]
         try:
             result = await self._exec(argv, timeout_sec=timeout_sec)
         except FileNotFoundError:
@@ -96,7 +100,12 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
         fallback = frame.target.fallback_target or {}
         on_closed = str(fallback.get("on_closed", "notify_only"))
         if on_closed == "project_fallback":
-            project_id = str(fallback.get("project_id", "")).strip()
+            project_id, proj_err = self._validate_arg(
+                str(fallback.get("project_id", "")).strip(),
+                field_name="project_id",
+            )
+            if proj_err is not None:
+                return proj_err
             fb_cwd = str(fallback.get("cwd", "")).strip()
             if not is_project_allowed(project_id, policy):
                 return WakeResult(
@@ -141,7 +150,9 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
                 )
 
             if fb_result.returncode == 0:
-                new_cid = _extract_structured_conversation_id(fb_result.stdout)
+                new_cid = self._validate_resolved_session_id(
+                    _extract_structured_conversation_id(fb_result.stdout)
+                )
                 return WakeResult(
                     outcome=WakeOutcome.ACCEPTED,
                     accepted=True,

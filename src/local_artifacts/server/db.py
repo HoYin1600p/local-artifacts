@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
         )),
     attempt_count INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 8,
+    confirm_generation INTEGER NOT NULL DEFAULT 0,
     lease_id TEXT,
     leased_at_ms INTEGER,
     lease_expires_at_ms INTEGER,
@@ -282,6 +283,7 @@ class AckDeliveryResult:
     ok: bool
     deduplicated: bool = False
     binding_revision: int | None = None
+    lineage_conflict: bool = False
     status: str = ""
     reason: str = ""
 
@@ -397,6 +399,13 @@ class ArtifactDatabase:
             await writer.executescript(SCHEMA_V1_SQL)
 
         async with self._transaction() as conn:
+            # Safe additive migration for pre-existing DBs missing confirm_generation
+            cur_cols = await conn.execute("PRAGMA table_info(deliveries)")
+            col_names = {r["name"] for r in await cur_cols.fetchall()}
+            if "confirm_generation" not in col_names:
+                await conn.execute(
+                    "ALTER TABLE deliveries ADD COLUMN confirm_generation INTEGER NOT NULL DEFAULT 0"
+                )
             cur = await conn.execute("SELECT 1 FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,))
             row = await cur.fetchone()
             if row is None:
@@ -441,7 +450,7 @@ class ArtifactDatabase:
                 await conn.execute("COMMIT")
             except BaseException:
                 try:
-                    await conn.execute("ROLLBACK")
+                    await asyncio.shield(conn.execute("ROLLBACK"))
                 except Exception:
                     pass
                 raise
@@ -858,26 +867,49 @@ class ArtifactDatabase:
 
             artifact_id = generate_id("art")
             binding_id: str | None = None
-            if req.harness != Harness.STANDALONE or req.session_id.strip():
-                binding_id = generate_id("bnd")
-                await conn.execute(
-                    """
-                    INSERT INTO session_bindings (
-                        binding_id, client_id, harness, profile,
-                        original_session_id, current_session_id,
-                        binding_revision, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-                    """,
-                    (
-                        binding_id,
-                        req.origin_client_id.strip(),
-                        req.harness.value,
-                        req.fallback_target.profile or "default",
-                        req.session_id.strip(),
-                        req.session_id.strip(),
-                        now_ms,
-                    ),
+            origin_client = req.origin_client_id.strip()
+            session_id = req.session_id.strip()
+            profile = req.fallback_target.profile or "default"
+
+            if req.harness != Harness.STANDALONE and req.await_input and not origin_client:
+                raise LocalArtifactsError(
+                    ErrorCode.SESSION_UNAVAILABLE,
+                    f"Interactive artifact for harness={req.harness.value!r} requires a non-empty origin_client_id.",
                 )
+
+            if req.harness != Harness.STANDALONE or session_id:
+                cur_b = await conn.execute(
+                    """
+                    SELECT binding_id FROM session_bindings
+                    WHERE client_id = ? AND harness = ? AND profile = ? AND current_session_id = ?
+                    ORDER BY updated_at_ms DESC
+                    LIMIT 1
+                    """,
+                    (origin_client, req.harness.value, profile, session_id),
+                )
+                existing_b = await cur_b.fetchone()
+                if existing_b is not None:
+                    binding_id = str(existing_b["binding_id"])
+                else:
+                    binding_id = generate_id("bnd")
+                    await conn.execute(
+                        """
+                        INSERT INTO session_bindings (
+                            binding_id, client_id, harness, profile,
+                            original_session_id, current_session_id,
+                            binding_revision, updated_at_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                        """,
+                        (
+                            binding_id,
+                            origin_client,
+                            req.harness.value,
+                            profile,
+                            session_id,
+                            session_id,
+                            now_ms,
+                        ),
+                    )
 
             initial_workflow = (
                 WorkflowStatus.WAITING_FOR_INPUT if req.await_input else WorkflowStatus.IDLE
@@ -1072,6 +1104,9 @@ class ArtifactDatabase:
             workflow_status = art["workflow_status"]
             last_reply = art["last_agent_reply"]
             last_reply_at = art["last_agent_reply_at_ms"]
+            effective_await_input = (
+                req.await_input if req.await_input is not None else bool(art["await_input"])
+            )
 
             if req.ack_event_id:
                 acked_seq = await self._mark_event_acked_in_tx(
@@ -1082,6 +1117,12 @@ class ArtifactDatabase:
                     now_ms=now_ms,
                 )
                 latest_handled_seq = max(latest_handled_seq, acked_seq)
+                if latest_handled_seq >= latest_user_seq:
+                    workflow_status = (
+                        WorkflowStatus.WAITING_FOR_INPUT.value
+                        if effective_await_input
+                        else WorkflowStatus.REPLIED.value
+                    )
 
             if req.reply_message is not None:
                 last_reply = req.reply_message
@@ -1091,15 +1132,25 @@ class ArtifactDatabase:
                 if latest_handled_seq >= latest_user_seq:
                     workflow_status = (
                         WorkflowStatus.WAITING_FOR_INPUT.value
-                        if (req.await_input if req.await_input is not None else bool(art["await_input"]))
+                        if effective_await_input
                         else WorkflowStatus.REPLIED.value
                     )
+
+            latest_dlv_status = art["latest_delivery_status"]
+            if req.ack_event_id and art["latest_delivery_id"]:
+                cur_d = await conn.execute(
+                    "SELECT status FROM deliveries WHERE delivery_id = ?",
+                    (art["latest_delivery_id"],),
+                )
+                drow = await cur_d.fetchone()
+                if drow is not None:
+                    latest_dlv_status = drow["status"]
 
             title = req.title if req.title is not None else art["title"]
             description = req.description if req.description is not None else art["description"]
             push_mode = req.push_mode.value if req.push_mode is not None else art["push_mode"]
             debounce_ms = req.debounce_ms if req.debounce_ms is not None else int(art["debounce_ms"])
-            await_input = (1 if req.await_input else 0) if req.await_input is not None else int(art["await_input"])
+            await_input = 1 if effective_await_input else 0
 
             # Never modify lifecycle_status here; archived artifacts stay archived.
             await conn.execute(
@@ -1109,6 +1160,7 @@ class ArtifactDatabase:
                     push_mode = ?, debounce_ms = ?, await_input = ?,
                     workflow_status = ?, latest_handled_event_seq = ?,
                     last_agent_reply = ?, last_agent_reply_at_ms = ?,
+                    latest_delivery_status = ?,
                     updated_at_ms = ?
                 WHERE artifact_id = ?
                 """,
@@ -1123,6 +1175,7 @@ class ArtifactDatabase:
                     latest_handled_seq,
                     last_reply,
                     last_reply_at,
+                    latest_dlv_status,
                     now_ms,
                     artifact_id,
                 ),
@@ -1144,6 +1197,24 @@ class ArtifactDatabase:
                     now_ms,
                 )
             )
+            if req.reply_message is not None:
+                changes.append(
+                    await self._insert_change(
+                        conn,
+                        artifact_id,
+                        SSE_ARTIFACT_REPLIED,
+                        {
+                            "artifact_id": artifact_id,
+                            "message": req.reply_message,
+                            "status": summary.workflow_status.value,
+                            "workflow_status": summary.workflow_status.value,
+                            "host_data": None,
+                            "latest_handled_event_seq": summary.latest_handled_event_seq,
+                            "display_badge": summary.display_badge,
+                        },
+                        now_ms,
+                    )
+                )
             await self._store_idempotency(
                 conn, "update", idempotency_key, req_hash, summary.model_dump(mode="json"), now_ms
             )
@@ -1302,7 +1373,9 @@ class ArtifactDatabase:
                         "artifact_id": artifact_id,
                         "event_id": event_id,
                         "message": req.message,
+                        "status": req.status.value,
                         "workflow_status": summary.workflow_status.value,
+                        "host_data": req.host_data,
                         "latest_handled_event_seq": summary.latest_handled_event_seq,
                         "display_badge": summary.display_badge,
                     },
@@ -1840,6 +1913,31 @@ class ArtifactDatabase:
                         conn, artifact_id, art["binding_id"], now_ms
                     )
                 )
+            if art["latest_delivery_id"]:
+                cur_d = await conn.execute(
+                    "SELECT status FROM deliveries WHERE delivery_id = ?",
+                    (art["latest_delivery_id"],),
+                )
+                drow = await cur_d.fetchone()
+                if drow is not None and drow["status"] == DeliveryStatus.SUPERSEDED.value:
+                    new_wf = (
+                        WorkflowStatus.WAITING_FOR_INPUT.value
+                        if bool(art["await_input"])
+                        else WorkflowStatus.IDLE.value
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE artifacts
+                        SET latest_delivery_status = 'superseded',
+                            workflow_status = CASE
+                                WHEN workflow_status = 'pending_agent' THEN ?
+                                ELSE workflow_status
+                            END,
+                            updated_at_ms = ?
+                        WHERE artifact_id = ?
+                        """,
+                        (new_wf, now_ms, artifact_id),
+                    )
             await conn.execute(
                 """
                 INSERT INTO events (
@@ -2155,6 +2253,9 @@ class ArtifactDatabase:
                     f"Cannot manually retry delivery in status {status!r}.",
                 )
             new_max_attempts = max(int(dlv["max_attempts"]), int(dlv["attempt_count"]) + 1)
+            new_confirm_gen = int(dlv["confirm_generation"])
+            if status == DeliveryStatus.UNCERTAIN.value and req.confirm_uncertain:
+                new_confirm_gen += 1
             await conn.execute(
                 """
                 UPDATE deliveries
@@ -2165,10 +2266,11 @@ class ArtifactDatabase:
                     lease_expires_at_ms = NULL,
                     lease_deadline_at_ms = NULL,
                     max_attempts = ?,
+                    confirm_generation = ?,
                     updated_at_ms = ?
                 WHERE delivery_id = ?
                 """,
-                (now_ms, new_max_attempts, now_ms, req.delivery_id),
+                (now_ms, new_max_attempts, new_confirm_gen, now_ms, req.delivery_id),
             )
             await conn.execute(
                 """
@@ -2278,10 +2380,12 @@ class ArtifactDatabase:
         available_credits: dict[str, int],
         *,
         public_base_url: str | None = None,
+        client_harnesses: dict[str, set[str]] | None = None,
     ) -> list[DeliveryDispatchFrame]:
         pairs = await self.claim_next_deliveries_with_targets(
             available_credits,
             public_base_url=public_base_url,
+            client_harnesses=client_harnesses,
         )
         return [frame for _client_id, frame in pairs]
 
@@ -2290,6 +2394,7 @@ class ArtifactDatabase:
         available_credits: dict[str, int],
         *,
         public_base_url: str | None = None,
+        client_harnesses: dict[str, set[str]] | None = None,
     ) -> list[tuple[str, DeliveryDispatchFrame]]:
         """Atomically claim due FIFO-eligible deliveries up to each client's credit budget."""
         credits = {cid: int(cnt) for cid, cnt in available_credits.items() if int(cnt) > 0}
@@ -2349,6 +2454,10 @@ class ArtifactDatabase:
                 bid = row["binding_id"]
                 if credits.get(cid, 0) <= 0 or bid in claimed_bindings:
                     continue
+                if client_harnesses is not None:
+                    allowed_h = client_harnesses.get(cid)
+                    if allowed_h and row["harness"] not in allowed_h:
+                        continue
 
                 delivery_id = row["delivery_id"]
                 lease_id = generate_id("lse")
@@ -2421,6 +2530,7 @@ class ArtifactDatabase:
                             delivery_id=delivery_id,
                             lease_id=lease_id,
                             attempt=attempt_num,
+                            confirm_generation=int(row["confirm_generation"]),
                             lease_expires_at_ms=lease_expires_at_ms,
                             lease_deadline_at_ms=lease_deadline_at_ms,
                             artifact=DispatchArtifactInfo(
@@ -2503,6 +2613,49 @@ class ArtifactDatabase:
             )
             return HeartbeatResult(ok=True, lease_expires_at_ms=new_expires)
 
+    async def _apply_lineage_rotation_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        binding_id: str,
+        resolved_session_id: str | None,
+        expected_binding_revision: int | None,
+        now_ms: int,
+    ) -> tuple[int | None, bool]:
+        lineage_conflict = False
+        if resolved_session_id and resolved_session_id.strip():
+            new_sid = resolved_session_id.strip()
+            cur_b = await conn.execute(
+                "SELECT current_session_id, binding_revision FROM session_bindings WHERE binding_id = ?",
+                (binding_id,),
+            )
+            brow = await cur_b.fetchone()
+            if brow is not None and brow["current_session_id"] != new_sid:
+                target_rev = (
+                    expected_binding_revision
+                    if expected_binding_revision is not None
+                    else int(brow["binding_revision"])
+                )
+                upd_b = await conn.execute(
+                    """
+                    UPDATE session_bindings
+                    SET current_session_id = ?,
+                        binding_revision = binding_revision + 1,
+                        updated_at_ms = ?
+                    WHERE binding_id = ? AND binding_revision = ?
+                    """,
+                    (new_sid, now_ms, binding_id, target_rev),
+                )
+                if upd_b.rowcount != 1:
+                    lineage_conflict = True
+
+        cur_breq = await conn.execute(
+            "SELECT binding_revision FROM session_bindings WHERE binding_id = ?",
+            (binding_id,),
+        )
+        breq_row = await cur_breq.fetchone()
+        final_rev = int(breq_row["binding_revision"]) if breq_row is not None else None
+        return final_rev, lineage_conflict
+
     async def ack_delivery(
         self,
         delivery_id: str,
@@ -2517,7 +2670,7 @@ class ArtifactDatabase:
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
 
-            # Check for duplicate ACK of an already-completed successful attempt
+            # Check existing delivery attempt for idempotent duplicate ACK OR mid-turn agent ACK.
             cur_att = await conn.execute(
                 """
                 SELECT da.completed_at_ms, da.outcome, d.binding_id, d.status,
@@ -2548,7 +2701,39 @@ class ArtifactDatabase:
                     ok=True,
                     deduplicated=True,
                     binding_revision=int(att["binding_revision"]),
+                    lineage_conflict=False,
                     status=att["status"],
+                )
+
+            # Mid-turn agent ACK/reply may have already marked the delivery 'delivered'
+            # and cleared lease_id while the wake CLI subprocess was still running.
+            # Preserve session lineage rotation and complete the attempt cleanly.
+            if (
+                att is not None
+                and att["completed_at_ms"] is None
+                and att["status"] == DeliveryStatus.DELIVERED.value
+            ):
+                await conn.execute(
+                    """
+                    UPDATE delivery_attempts
+                    SET completed_at_ms = ?, outcome = ?
+                    WHERE lease_id = ?
+                    """,
+                    (now_ms, outcome.value, lease_id),
+                )
+                final_rev, lineage_conflict = await self._apply_lineage_rotation_in_tx(
+                    conn,
+                    att["binding_id"],
+                    resolved_session_id,
+                    expected_binding_revision,
+                    now_ms,
+                )
+                return AckDeliveryResult(
+                    ok=True,
+                    deduplicated=False,
+                    binding_revision=final_rev,
+                    lineage_conflict=lineage_conflict,
+                    status=DeliveryStatus.DELIVERED.value,
                 )
 
             cur_d = await conn.execute(
@@ -2611,45 +2796,13 @@ class ArtifactDatabase:
                 (new_status, now_ms, drow["artifact_id"], delivery_id),
             )
 
-            # Lineage rotation CAS on session_bindings.binding_revision
-            binding_id = drow["binding_id"]
-            if resolved_session_id and resolved_session_id.strip():
-                new_sid = resolved_session_id.strip()
-                cur_b = await conn.execute(
-                    "SELECT current_session_id, binding_revision FROM session_bindings WHERE binding_id = ?",
-                    (binding_id,),
-                )
-                brow = await cur_b.fetchone()
-                if brow is not None and brow["current_session_id"] != new_sid:
-                    if expected_binding_revision is not None:
-                        await conn.execute(
-                            """
-                            UPDATE session_bindings
-                            SET current_session_id = ?,
-                                binding_revision = binding_revision + 1,
-                                updated_at_ms = ?
-                            WHERE binding_id = ? AND binding_revision = ?
-                            """,
-                            (new_sid, now_ms, binding_id, expected_binding_revision),
-                        )
-                    else:
-                        await conn.execute(
-                            """
-                            UPDATE session_bindings
-                            SET current_session_id = ?,
-                                binding_revision = binding_revision + 1,
-                                updated_at_ms = ?
-                            WHERE binding_id = ? AND binding_revision = ?
-                            """,
-                            (new_sid, now_ms, binding_id, int(brow["binding_revision"])),
-                        )
-
-            cur_breq = await conn.execute(
-                "SELECT binding_revision FROM session_bindings WHERE binding_id = ?",
-                (binding_id,),
+            final_rev, lineage_conflict = await self._apply_lineage_rotation_in_tx(
+                conn,
+                drow["binding_id"],
+                resolved_session_id,
+                expected_binding_revision,
+                now_ms,
             )
-            breq_row = await cur_breq.fetchone()
-            final_rev = int(breq_row["binding_revision"]) if breq_row is not None else None
 
             changes.append(
                 await self._insert_change(
@@ -2671,6 +2824,7 @@ class ArtifactDatabase:
             ok=True,
             deduplicated=False,
             binding_revision=final_rev,
+            lineage_conflict=lineage_conflict,
             status=new_status,
         )
 
@@ -2875,6 +3029,58 @@ class ArtifactDatabase:
             )
         return self._row_to_delivery(row)
 
+    async def get_bridge_event_status(self, event_id: str, client_id: str) -> dict[str, Any]:
+        """Return reconciliation status for an event strictly scoped to client_id's deliveries."""
+        conn = self._require_reader()
+        cur = await conn.execute(
+            """
+            SELECT e.event_id, e.artifact_id, e.acked_by_agent_at_ms, d.delivery_id, d.status
+            FROM deliveries d
+            JOIN events e ON e.event_id = d.event_id
+            WHERE d.event_id = ? AND d.target_client_id = ?
+            LIMIT 1
+            """,
+            (event_id, client_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise LocalArtifactsError(
+                ErrorCode.EVENT_NOT_FOUND, f"Event {event_id!r} not found for bridge client."
+            )
+        return {
+            "event_id": row["event_id"],
+            "artifact_id": row["artifact_id"],
+            "delivery_id": row["delivery_id"],
+            "delivery_status": row["status"],
+            "acked_by_agent_at_ms": row["acked_by_agent_at_ms"],
+        }
+
+    async def get_bridge_delivery_status(self, delivery_id: str, client_id: str) -> dict[str, Any]:
+        """Return reconciliation status for a delivery strictly scoped to client_id."""
+        conn = self._require_reader()
+        cur = await conn.execute(
+            """
+            SELECT e.event_id, e.artifact_id, e.acked_by_agent_at_ms, d.delivery_id, d.status
+            FROM deliveries d
+            JOIN events e ON e.event_id = d.event_id
+            WHERE d.delivery_id = ? AND d.target_client_id = ?
+            LIMIT 1
+            """,
+            (delivery_id, client_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise LocalArtifactsError(
+                ErrorCode.DELIVERY_NOT_FOUND, f"Delivery {delivery_id!r} not found for bridge client."
+            )
+        return {
+            "event_id": row["event_id"],
+            "artifact_id": row["artifact_id"],
+            "delivery_id": row["delivery_id"],
+            "delivery_status": row["status"],
+            "acked_by_agent_at_ms": row["acked_by_agent_at_ms"],
+        }
+
     # ------------------------------------------------------------------
     # Bridge client credential management
     # ------------------------------------------------------------------
@@ -2908,18 +3114,24 @@ class ArtifactDatabase:
     ) -> tuple[str, str]:
         raw_token = token.strip() if token and token.strip() else generate_token(32)
         tok_hash = sha256_hex(raw_token)
-        async with self._transaction() as conn:
-            now_ms = self.clock.now_ms()
-            await conn.execute(
-                """
-                INSERT INTO bridge_clients (client_id, token_hash, created_at_ms, revoked_at_ms)
-                VALUES (?, ?, ?, NULL)
-                ON CONFLICT(client_id) DO UPDATE SET
-                    token_hash = excluded.token_hash,
-                    revoked_at_ms = NULL
-                """,
-                (client_id, tok_hash, now_ms),
-            )
+        try:
+            async with self._transaction() as conn:
+                now_ms = self.clock.now_ms()
+                await conn.execute(
+                    """
+                    INSERT INTO bridge_clients (client_id, token_hash, created_at_ms, revoked_at_ms)
+                    VALUES (?, ?, ?, NULL)
+                    ON CONFLICT(client_id) DO UPDATE SET
+                        token_hash = excluded.token_hash,
+                        revoked_at_ms = NULL
+                    """,
+                    (client_id, tok_hash, now_ms),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise LocalArtifactsError(
+                ErrorCode.CLIENT_ID_CONFLICT,
+                "Bridge token is already assigned to another client_id.",
+            ) from exc
         return client_id, raw_token
 
     async def revoke_bridge_client(self, client_id: str) -> bool:
