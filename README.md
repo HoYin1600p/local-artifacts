@@ -1,8 +1,8 @@
 # local-artifacts
 
-Self-hosted interactive HTML artifact server with a **zero-LLM push bridge** for **Antigravity**, **Hermes**, and **Codex**.
+Self-hosted interactive HTML artifact server with **disk-backed media/fullscreen lightbox**, a **zero-LLM push bridge**, and **auto-pickup hooks** for **Antigravity (Desktop App, CLI, IDE)**, **Hermes**, and **Codex**.
 
-Agents publish rich, mobile-friendly HTML artifacts (dashboards, forms, approval checklists, charts, diagrams) over HTTPS, and user submissions push directly back into the originating agent session over an outbound WebSocket bridge — **zero background polling and zero idle LLM token burn** (agent turns still execute normally when woken by a submission).
+Agents publish rich, mobile-friendly HTML artifacts (dashboards, forms, approval checklists, charts, diagrams, image/video galleries) over HTTPS, and user submissions push directly into a local `session_inbox` (with zero-token hook pickup and optional live CLI wakes) over an outbound WebSocket bridge — **zero background polling and zero idle LLM token burn** (agent turns still execute normally when woken by a submission or deferred pickup).
 
 ## Architecture
 
@@ -24,11 +24,14 @@ flowchart LR
 
     subgraph Client["Workstation (Outbound WS only)"]
         Bridge["local-artifacts-bridge (OS service)"]
-        Ledger["Local SQLite Ledger (dedup + reconcile)"]
-        Harnesses["Antigravity / Hermes / Codex CLI"]
+        Ledger["Local SQLite Ledger + session_inbox"]
+        Hook["local-artifacts-hook (auto-pickup)"]
+        Harnesses["Antigravity / Hermes / Codex"]
         MCP["local-artifacts-mcp / CLI"]
         Bridge <--> Ledger
         Bridge --> Harnesses
+        Ledger --> Hook
+        Hook --> Harnesses
         Harnesses --> MCP
     end
 
@@ -117,7 +120,7 @@ local-artifacts setup \
 
 *(You can also pipe a single token at a time with `--token-stdin` or `--bridge-token-stdin`, but do not pass both stdin flags in the same invocation.)*
 
-Install MCP server configs and skills for your harnesses (Antigravity, Hermes, Codex):
+Install MCP server configs, skills, and auto-pickup hooks for your harnesses (Antigravity, Hermes, Codex — including the Antigravity CLI `mcp(local-artifacts/*)` allow rule):
 
 ```bash
 local-artifacts install-harness
@@ -201,6 +204,13 @@ Local-artifacts stores images, video, and audio on disk under `<data_dir>/media/
 
 - **`explicit_submit` (default):** State saves silently; the agent wakes only when the user submits (and confirms in host chrome).
 - **`debounced_live`:** Draft saves schedule a trailing-edge server-side debounce timer (`500`–`30000` ms) that coalesces rapid edits before waking the agent.
+
+### Session Inbox, Auto-Pickup Hooks & Zero-Token Wait
+
+- **Local `session_inbox` (`bridge_state.db`):** Every pushed event is stored locally keyed to `(harness, session_id)` with an `inject_source` provenance column (`direct` vs `hook`) so direct CLI wakes and deferred hook injections never double-deliver the same event.
+- **Auto-pickup hooks (`local-artifacts-hook`):** Installed by `local-artifacts install-harness` for Antigravity (`PreInvocation`), Codex (`UserPromptSubmit`), and Hermes (`pre_llm_call`). When a session was closed or unreachable during push delivery, the hook checks `session_inbox` with zero network/token overhead and injects pending `<artifact_event>` payloads on the next turn.
+- **Optional zero-token waiter:** Run `local-artifacts wait --artifact <artifact_id>` to block locally on `bridge_state.db` without burning tokens until a submission arrives.
+- **Local ACK sync:** Replying, updating, or acknowledging an event with `ack_event_id` (via MCP or CLI) also marks the corresponding row acknowledged in the local `session_inbox`.
 
 ### Vendored Libraries & CSP
 

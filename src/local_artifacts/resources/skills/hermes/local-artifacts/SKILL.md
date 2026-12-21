@@ -1,6 +1,6 @@
 ---
 name: local-artifacts
-description: Publish, update, and respond to interactive sandboxed HTML artifacts hosted on the user's self-hosted local-artifacts server. Use whenever presenting interactive dashboards, checklists, review forms, charts, diagrams, or visual UIs that users can interact with and submit back to this Hermes session.
+description: Publish, update, and respond to interactive sandboxed HTML artifacts (including image/video media galleries with fullscreen lightbox) hosted on the user's self-hosted local-artifacts server. Use whenever presenting interactive dashboards, checklists, review forms, charts, diagrams, media galleries, or visual UIs that users can interact with and submit back to this Hermes session.
 ---
 
 # Local Artifacts (Hermes)
@@ -26,6 +26,8 @@ If your Hermes runtime expands environment variables inside MCP tool arguments, 
 
 If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${HERMES_SESSION_ID}` binding, fall back immediately to `local-artifacts publish` in your shell.
 
+**Shell `PYTHONPATH` tip:** If Hermes exports `PYTHONPATH` pointing at its own environment, clear it when invoking the CLI (for example, `env -u PYTHONPATH local-artifacts publish ...` or invoking the `local-artifacts` binary from its virtualenv with `PYTHONPATH` unset) to avoid `pydantic` version conflicts (`ImportError: cannot import name 'ArgsKwargs'`). Relative paths in `--media alias=path` resolve against the shell working directory, and the HTML references them as `media:alias`.
+
 ## Authoring Rules (Summary)
 
 - No external CDN links. Request vendored libraries via `libraries: ["chartjs", "marked", "mermaid", "lucide"]`.
@@ -37,7 +39,7 @@ If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${H
 
 - Do **not** inline images, video, or audio as `data:...;base64,...`. Attach local files as disk-backed media so HTML stays small and streams with HTTP `Range`.
 - **Clean v1 publish via reservation:** pass repeated `--media <[alias=]path>` to `local-artifacts publish` (or `media_paths=[...]` to `publish_artifact`) and reference them in HTML as `media:<alias_or_basename>` — the server reserves a draft slot, uploads attachments, substitutes signed capability URLs, and commits v1 cleanly.
-- **Manage existing attachments:** CLI `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`; MCP `upload_media`, `list_media`, `delete_media`. Deleting an attachment removes its disk file, so historical artifact versions referencing it will 404.
+- **Manage existing attachments:** CLI `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`, or `local-artifacts update <artifact_id> --media <[alias=]path>` to attach media during an HTML update; MCP `upload_media`, `list_media`, `delete_media`. Deleting an attachment removes its disk file, so historical artifact versions referencing it will 404.
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG (never SVG, HTML, or JS attachments). Header validation does not guarantee browser codec support across all devices.
 - **Mobile video & host lightbox:** render videos with `<video controls playsinline>`. `<img>` tags auto-open the built-in host fullscreen lightbox on tap/click; opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or call `ArtifactBridge.openLightbox({ items, index })` / `ArtifactBridge.mediaUrl(...)`.
 
@@ -45,7 +47,8 @@ If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${H
 
 Every event pushed from the server to your local bridge is saved in the local `session_inbox` (inside `bridge_state.db`), keyed to `(harness, session_id)`.
 
-- **Automatic deferred pickup:** An installed `pre_llm_call` shell hook checks `session_inbox` with zero network/token overhead on every turn. Even if a direct `hermes chat --resume` wake fails while the session is busy or closed, returning to the session later automatically injects the pending `<artifact_event>`. (Hermes prompts once for consent on first interactive launch; inspect with `hermes hooks list`.)
+- **Automatic deferred pickup:** An installed `pre_llm_call` shell hook checks `session_inbox` with zero network/token overhead on every turn. `inject_source` provenance deduplicates direct `hermes chat --resume` wakes against hook injection, so returning to a busy or closed session automatically delivers pending `<artifact_event>` items without double-delivery. (Hermes prompts once for consent on first interactive launch; inspect with `hermes hooks list`.)
+- **Local ACK sync:** Calling `reply_to_artifact`, `update_artifact(..., ack_event_id=...)`, or `ack_event` (via MCP or CLI) also marks the event acknowledged in the local `session_inbox`.
 - **Optional zero-token wait:** `local-artifacts wait --artifact <artifact_id>` waits locally on `bridge_state.db` until a submission arrives.
 
 When a user interacts with and submits an artifact, this session receives a message wrapped in `<artifact_event ...>...</artifact_event>`.

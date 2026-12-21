@@ -110,7 +110,7 @@ Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact
 - **Clean v1 publish via reservation:** pass `media_paths=[...]` to `publish_artifact(...)` (MCP) or repeated `--media <[alias=]path>` flags to `local-artifacts publish` (CLI). The server reserves an unpublished draft slot, streams the files to disk under `<data_dir>/media/`, replaces `media:<alias_or_basename>` placeholders in your HTML with signed capability URLs, and commits a clean **v1** publish with no broken image flash.
 - **Standalone upload / list / delete:**
   - MCP: `upload_media`, `list_media`, `delete_media`
-  - CLI: `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`
+  - CLI: `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`, or `local-artifacts update <artifact_id> --media <[alias=]path>` (uploads attachments before updating HTML)
 - **Historical version caveat:** deleting an attachment removes its backing file from `<data_dir>/media/`; any historical artifact version that still references that `media_id` will receive `404` for that asset.
 
 ### Supported Formats & Codec Caveat
