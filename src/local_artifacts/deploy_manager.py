@@ -205,9 +205,8 @@ def resolve_windowless_python(python_exec: str | None = None, *, platform_name: 
 
 def _run_cmd(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
     # shell=False with explicit argv list (no shell interpolation).
-    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
     return subprocess.run(  # nosec B603
-        cmd,
+        cmd,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         shell=False,
         check=check,
         capture_output=True,

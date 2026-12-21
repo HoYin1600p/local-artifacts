@@ -105,9 +105,8 @@ def _default_codex_appx_probe() -> str | None:
     ]
     try:
         # shell=False with fixed argv and sanitized_child_env().
-        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
         completed = subprocess.run(  # nosec B603
-            cmd,
+            cmd,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             shell=False,
             capture_output=True,
             text=True,

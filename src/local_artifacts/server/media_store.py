@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import stat
 import struct
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -860,8 +861,8 @@ class MediaStore:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if _IS_POSIX:
                         with contextlib.suppress(OSError):
-                            os.chmod(self.media_dir, 0o700)
-                            os.chmod(target.parent, 0o700)
+                            self.media_dir.chmod(stat.S_IRWXU)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+                            target.parent.chmod(stat.S_IRWXU)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
                     try:
                         return open(target, "wb")  # noqa: SIM115
                     except FileNotFoundError:

@@ -110,8 +110,7 @@
       type: type,
     });
     // Opaque null-origin srcdoc iframes require "*" targetOrigin per WHATWG; per-load hostNonce authenticates messages.
-    // nosemgrep: javascript.browser.security.wildcard-postmessage-configuration
-    iframe.contentWindow.postMessage(msg, "*");
+    iframe.contentWindow.postMessage(msg, "*"); // nosemgrep: javascript.browser.security.wildcard-postmessage-configuration.wildcard-postmessage-configuration
   }
 
   function respondToFrame(reqId, ok, fields) {
