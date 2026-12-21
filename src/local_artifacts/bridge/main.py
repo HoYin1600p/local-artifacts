@@ -1,0 +1,312 @@
+"""Bridge daemon entrypoint: single-instance lock, rotating redacted logs, loopback /health."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+import signal
+import sys
+from collections.abc import Awaitable, Callable, Sequence
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+from local_artifacts.bridge.adapters import (
+    AntigravityWakeAdapter,
+    CodexWakeAdapter,
+    HermesWakeAdapter,
+)
+from local_artifacts.bridge.discovery import BinaryDiscovery
+from local_artifacts.bridge.state_store import BridgeStateStore
+from local_artifacts.bridge.ws_client import BridgeDaemonClient
+from local_artifacts.core.config import ClientConfig
+from local_artifacts.core.constants import Harness
+
+logger = logging.getLogger(__name__)
+
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_LOG_BACKUP_COUNT = 3
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_ARTIFACT_EVENT_RE = re.compile(r"<artifact_event\b.*?</artifact_event>", re.DOTALL | re.IGNORECASE)
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Redacts bearer tokens, configured secrets, and artifact payload blocks from logs."""
+
+    def __init__(self, secrets: Sequence[str] = ()) -> None:
+        super().__init__()
+        self._secrets = [s for s in secrets if s and len(s) >= 4]
+
+    def _redact(self, text: str) -> str:
+        out = _BEARER_RE.sub(r"\1[REDACTED]", text)
+        out = _ARTIFACT_EVENT_RE.sub("<artifact_event>[REDACTED]</artifact_event>", out)
+        for secret in self._secrets:
+            if secret in out:
+                out = out.replace(secret, "[REDACTED]")
+        return out
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            return True
+        redacted = self._redact(rendered)
+        if redacted != rendered:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+def configure_bridge_logging(
+    state_dir: Path,
+    *,
+    secrets: Sequence[str] = (),
+    level: int = logging.INFO,
+) -> Path:
+    """Configure rotating 5 MB x 3 log file at ``state_dir/logs/bridge.log`` with redaction."""
+    log_dir = Path(state_dir) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "bridge.log"
+
+    root = logging.getLogger("local_artifacts.bridge")
+    root.setLevel(level)
+    root.propagate = False
+
+    # Clear existing handlers owned by previous runs in-process
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+    handler = RotatingFileHandler(
+        log_path,
+        maxBytes=_LOG_MAX_BYTES,
+        backupCount=_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    handler.addFilter(SecretRedactingFilter(secrets))
+    root.addHandler(handler)
+    return log_path
+
+
+class SingleInstanceLock:
+    """Cross-platform non-blocking OS file lock preventing duplicate bridge daemons."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = Path(lock_path)
+        self._fh: Any = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = self.lock_path.open("a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            raise RuntimeError(f"Another bridge instance already holds lock: {self.lock_path}") from exc
+        self._fh = fh
+
+    def release(self) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is None:
+            return
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> SingleInstanceLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+_ALLOWED_HEALTH_KEYS = frozenset(
+    {
+        "ok",
+        "connected",
+        "last_successful_heartbeat_ms",
+        "active_leases",
+        "pending_local_acks",
+        "uncertain_deliveries",
+        "adapter_availability",
+        "last_connection_error_code",
+    }
+)
+
+
+async def start_health_server(
+    port: int,
+    snapshot_fn: Callable[[], Awaitable[dict[str, Any]]],
+) -> asyncio.AbstractServer:
+    """Start minimal loopback-only HTTP health server exposing ``GET /health``."""
+
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            # Drain remaining headers cleanly
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+            parts = request_line.decode("ascii", errors="ignore").strip().split()
+            method = parts[0].upper() if len(parts) >= 1 else ""
+            path = parts[1].split("?", 1)[0] if len(parts) >= 2 else ""
+
+            if method == "GET" and path == "/health":
+                raw_snap = await snapshot_fn()
+                sanitized = {k: raw_snap[k] for k in _ALLOWED_HEALTH_KEYS if k in raw_snap}
+                body = json.dumps(sanitized, separators=(",", ":")).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+            else:
+                body = b'{"error":"not_found"}'
+                response = (
+                    b"HTTP/1.1 404 Not Found\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+            writer.write(response)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    return await asyncio.start_server(_handle_client, host="127.0.0.1", port=port)
+
+
+def build_default_adapters(config: ClientConfig) -> dict[Harness, Any]:
+    discovery = BinaryDiscovery(config.binaries)
+    return {
+        Harness.ANTIGRAVITY: AntigravityWakeAdapter(discovery),
+        Harness.HERMES: HermesWakeAdapter(discovery),
+        Harness.CODEX: CodexWakeAdapter(discovery),
+    }
+
+
+async def run_daemon(config: ClientConfig) -> None:
+    if not config.client_id:
+        raise ValueError("client_id is required to run local-artifacts-bridge")
+    if not config.bridge_token:
+        raise ValueError("bridge_token is required to run local-artifacts-bridge")
+
+    configure_bridge_logging(
+        config.state_dir,
+        secrets=(config.bridge_token, config.agent_token),
+    )
+
+    lock = SingleInstanceLock(config.state_dir / "bridge.lock")
+    lock.acquire()
+    state_store = BridgeStateStore(config.bridge_db_path)
+    health_server: asyncio.AbstractServer | None = None
+    client: BridgeDaemonClient | None = None
+
+    try:
+        await state_store.open()
+        adapters = build_default_adapters(config)
+        client = BridgeDaemonClient(
+            config,
+            state_store=state_store,
+            adapters=adapters,
+        )
+        health_server = await start_health_server(
+            config.bridge_health_port,
+            client.health_snapshot,
+        )
+
+        loop = asyncio.get_running_loop()
+
+        def _stop() -> None:
+            if client is not None:
+                client.request_stop()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _stop)
+            except (NotImplementedError, RuntimeError):
+                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(_stop))
+
+        logger.info("Bridge daemon started (client_id=%s)", config.client_id)
+        await client.run()
+    finally:
+        if health_server is not None:
+            health_server.close()
+            try:
+                await health_server.wait_closed()
+            except Exception:
+                pass
+        if client is not None:
+            await client.close()
+        await state_store.close()
+        lock.release()
+        logger.info("Bridge daemon stopped")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="local-artifacts zero-LLM push bridge daemon")
+    parser.add_argument("--config", type=Path, default=None, help="Path to config.toml")
+    args = parser.parse_args(argv)
+
+    config = ClientConfig.load(args.config)
+    try:
+        asyncio.run(run_daemon(config))
+    except KeyboardInterrupt:
+        return 0
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,230 @@
+"""Authentication, CSRF protection, and rate limiting helpers."""
+
+from __future__ import annotations
+
+from collections import deque
+from threading import Lock
+from typing import TYPE_CHECKING
+
+from fastapi import Request, WebSocket
+
+from local_artifacts.core.clock import Clock, SystemClock
+from local_artifacts.core.config import ServerConfig
+from local_artifacts.core.constants import AuthMode, ErrorCode
+from local_artifacts.core.errors import LocalArtifactsError
+from local_artifacts.core.security import (
+    constant_time_equals,
+    sign_csrf_token,
+    sign_session_cookie,
+    verify_csrf_token,
+    verify_session_cookie,
+)
+
+if TYPE_CHECKING:
+    from local_artifacts.server.db import ArtifactDatabase
+
+BROWSER_SESSION_COOKIE_NAME = "la_session"
+BROWSER_SESSION_SUBJECT = "browser_user"
+CSRF_HEADER_NAME = "X-Artifact-CSRF"
+TAILSCALE_LOGIN_HEADER = "Tailscale-User-Login"
+
+
+def extract_bearer_token(headers: object) -> str:
+    """Extract a Bearer token from HTTP/WebSocket headers mapping."""
+    auth_header = ""
+    if hasattr(headers, "get"):
+        auth_header = headers.get("authorization") or headers.get("Authorization") or ""
+    if not auth_header:
+        return ""
+    scheme, sep, token = auth_header.partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return ""
+    return token.strip()
+
+
+def require_agent_auth(request: Request, config: ServerConfig) -> str:
+    """Validate Bearer token for agent REST endpoints."""
+    token = extract_bearer_token(request.headers)
+    if not config.agent_token or not constant_time_equals(token, config.agent_token):
+        raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Valid agent bearer token required.")
+    return "agent"
+
+
+def require_admin_auth(request: Request, config: ServerConfig) -> str:
+    """Validate Bearer token for admin REST endpoints."""
+    token = extract_bearer_token(request.headers)
+    if not config.admin_token or not constant_time_equals(token, config.admin_token):
+        raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Valid admin bearer token required.")
+    return "admin"
+
+
+async def require_bridge_auth(request: Request, db: ArtifactDatabase) -> str:
+    """Authenticate a bridge HTTP request strictly from its DB-backed bearer token."""
+    token = extract_bearer_token(request.headers)
+    if not token:
+        raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Valid bridge bearer token required.")
+    client_id = await db.authenticate_bridge_token(token)
+    if not client_id:
+        raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Invalid or revoked bridge token.")
+    header_cid = (request.headers.get("X-Bridge-Client-Id") or "").strip()
+    if header_cid and header_cid != client_id:
+        raise LocalArtifactsError(
+            ErrorCode.CLIENT_ID_CONFLICT,
+            f"Header client_id {header_cid!r} does not match authenticated credential.",
+        )
+    return client_id
+
+
+async def authenticate_bridge_websocket(websocket: WebSocket, db: ArtifactDatabase) -> str | None:
+    """Authenticate a bridge WebSocket handshake strictly from its Authorization header."""
+    token = extract_bearer_token(websocket.headers)
+    if not token:
+        return None
+    return await db.authenticate_bridge_token(token)
+
+
+def authenticate_browser_request(
+    request: Request,
+    config: ServerConfig,
+    clock: Clock | None = None,
+) -> str:
+    """Authenticate a browser request and return its stable auth subject string."""
+    clk = clock or SystemClock()
+    now_sec = clk.now_ms() // 1000
+
+    if config.auth_mode == AuthMode.TAILSCALE_HEADER:
+        # Strictly trust Tailscale-User-Login only; NEVER fall back to Tailscale-User-Name.
+        login = (request.headers.get(TAILSCALE_LOGIN_HEADER) or "").strip().lower()
+        if not login:
+            raise LocalArtifactsError(
+                ErrorCode.UNAUTHORIZED,
+                f"Missing required {TAILSCALE_LOGIN_HEADER} header.",
+            )
+        if config.allowed_tailscale_users:
+            allowed = {u.strip().lower() for u in config.allowed_tailscale_users if u.strip()}
+            if login not in allowed:
+                raise LocalArtifactsError(
+                    ErrorCode.FORBIDDEN_USER,
+                    f"User {login!r} is not permitted to access this server.",
+                )
+        return f"ts:{login}"
+
+    if config.auth_mode == AuthMode.BEARER_ONLY:
+        cookie_val = request.cookies.get(BROWSER_SESSION_COOKIE_NAME, "")
+        if cookie_val and verify_session_cookie(
+            config.csrf_secret,
+            cookie_val,
+            BROWSER_SESSION_SUBJECT,
+            ttl_sec=config.csrf_ttl_sec * 7,
+            now_sec=now_sec,
+        ):
+            return f"bearer:{BROWSER_SESSION_SUBJECT}"
+        # Only accept browser_token — never agent_token or bridge tokens.
+        token = extract_bearer_token(request.headers)
+        if token and config.browser_token and constant_time_equals(token, config.browser_token):
+            return f"bearer:{BROWSER_SESSION_SUBJECT}"
+        raise LocalArtifactsError(
+            ErrorCode.UNAUTHORIZED,
+            "Valid browser session cookie or browser bearer token required.",
+        )
+
+    # AuthMode.NONE (validated localhost-only at startup)
+    return "local:anon"
+
+
+def issue_browser_session_cookie(config: ServerConfig, clock: Clock | None = None) -> str:
+    clk = clock or SystemClock()
+    return sign_session_cookie(
+        config.csrf_secret,
+        BROWSER_SESSION_SUBJECT,
+        issued_at_sec=clk.now_ms() // 1000,
+    )
+
+
+def issue_csrf_token(
+    config: ServerConfig,
+    subject: str,
+    clock: Clock | None = None,
+) -> str:
+    clk = clock or SystemClock()
+    if not config.csrf_secret:
+        return ""
+    return sign_csrf_token(config.csrf_secret, subject, issued_at_sec=clk.now_ms() // 1000)
+
+
+def verify_browser_csrf(
+    request: Request,
+    config: ServerConfig,
+    subject: str,
+    clock: Clock | None = None,
+) -> None:
+    """Enforce Origin, Sec-Fetch-Site, and HMAC X-Artifact-CSRF checks for browser mutations."""
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/").lower()
+    expected_origin = config.public_origin.rstrip("/").lower()
+    if not origin or origin != expected_origin:
+        raise LocalArtifactsError(
+            ErrorCode.FORBIDDEN_CSRF,
+            f"Invalid or missing Origin header (expected {expected_origin}).",
+        )
+
+    sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site != "same-origin":
+        raise LocalArtifactsError(
+            ErrorCode.FORBIDDEN_CSRF,
+            f"Cross-site request blocked (Sec-Fetch-Site={sec_fetch_site!r}).",
+        )
+
+    if config.auth_mode != AuthMode.NONE or config.csrf_secret:
+        csrf_token = (request.headers.get(CSRF_HEADER_NAME) or "").strip()
+        clk = clock or SystemClock()
+        if not verify_csrf_token(
+            config.csrf_secret,
+            subject,
+            csrf_token,
+            ttl_sec=config.csrf_ttl_sec,
+            now_sec=clk.now_ms() // 1000,
+        ):
+            raise LocalArtifactsError(
+                ErrorCode.FORBIDDEN_CSRF,
+                f"Invalid or missing {CSRF_HEADER_NAME} token.",
+            )
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe sliding-window rate limiter backed by an injectable Clock."""
+
+    def __init__(
+        self,
+        max_events: int,
+        window_ms: int = 60_000,
+        *,
+        clock: Clock | None = None,
+    ) -> None:
+        self.max_events = max(1, int(max_events))
+        self.window_ms = max(1, int(window_ms))
+        self.clock: Clock = clock or SystemClock()
+        self._buckets: dict[str, deque[int]] = {}
+        self._lock = Lock()
+
+    def allow(self, key: str) -> bool:
+        now_ms = self.clock.now_ms()
+        cutoff = now_ms - self.window_ms
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = deque()
+                self._buckets[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_events:
+                return False
+            dq.append(now_ms)
+            return True
+
+    def check(self, key: str) -> None:
+        if not self.allow(key):
+            raise LocalArtifactsError(
+                ErrorCode.RATE_LIMITED,
+                "Wake rate limit exceeded. Please wait before submitting again.",
+                details={"limit_per_window": self.max_events, "window_ms": self.window_ms},
+            )

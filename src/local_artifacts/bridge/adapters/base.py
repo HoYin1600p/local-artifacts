@@ -1,0 +1,274 @@
+"""Shared safe subprocess execution and local policy enforcement for wake adapters."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from local_artifacts.bridge.discovery import BinaryDiscovery, is_batch_shim
+from local_artifacts.core.config import BridgePolicy
+from local_artifacts.core.constants import (
+    MAX_SUBPROCESS_OUTPUT_BYTES,
+    Harness,
+    WakeOutcome,
+)
+from local_artifacts.core.models import WakeResult
+from local_artifacts.core.protocol import DeliveryDispatchFrame
+
+RESTRICTED_ENV_KEYS = frozenset(
+    {
+        "LOCAL_ARTIFACTS_BRIDGE_TOKEN",
+        "LOCAL_ARTIFACTS_AGENT_TOKEN",
+        "LOCAL_ARTIFACTS_ADMIN_TOKEN",
+        "LOCAL_ARTIFACTS_CSRF_SECRET",
+    }
+)
+
+_TERMINATE_GRACE_SEC = 2.0
+
+
+@dataclass(frozen=True)
+class SubprocessResult:
+    """Bounded result from ``run_bounded_subprocess``."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    timed_out: bool = False
+
+
+def sanitized_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of the environment with bridge/server secret tokens stripped."""
+    source = os.environ if base_env is None else base_env
+    return {k: v for k, v in source.items() if k not in RESTRICTED_ENV_KEYS}
+
+
+def is_cwd_allowed(cwd: str, policy: BridgePolicy) -> bool:
+    """Verify ``cwd`` resolves inside one of ``policy.allowed_cwds``."""
+    raw = (cwd or "").strip()
+    if not raw or not policy.allowed_cwds:
+        return False
+    try:
+        target = Path(raw).resolve(strict=False)
+    except (OSError, ValueError):
+        return False
+    for allowed in policy.allowed_cwds:
+        allowed_raw = (allowed or "").strip()
+        if not allowed_raw:
+            continue
+        try:
+            root = Path(allowed_raw).resolve(strict=False)
+            if target.is_relative_to(root):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def is_profile_allowed(profile: str, policy: BridgePolicy) -> bool:
+    """Verify ``profile`` is explicitly listed in ``policy.allowed_profiles``."""
+    normalized = (profile or "default").strip() or "default"
+    return normalized in set(policy.allowed_profiles)
+
+
+def is_project_allowed(project_id: str, policy: BridgePolicy) -> bool:
+    """Verify ``project_id`` is explicitly listed in ``policy.allowed_projects``."""
+    normalized = (project_id or "").strip()
+    if not normalized:
+        return False
+    return normalized in set(policy.allowed_projects)
+
+
+async def _drain_stream(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Drain ``stream`` completely while storing at most ``max_bytes`` to prevent deadlocks."""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    stored = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        remaining = max_bytes - stored
+        if remaining > 0:
+            if len(chunk) <= remaining:
+                chunks.append(chunk)
+                stored += len(chunk)
+            else:
+                chunks.append(chunk[:remaining])
+                stored += remaining
+                truncated = True
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
+
+
+async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=_TERMINATE_GRACE_SEC)
+    except TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_TERMINATE_GRACE_SEC)
+        except Exception:
+            pass
+
+
+async def run_bounded_subprocess(
+    argv: list[str],
+    *,
+    cwd: str | None = None,
+    timeout_sec: float = 540.0,
+    env: Mapping[str, str] | None = None,
+    max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+) -> SubprocessResult:
+    """Spawn a subprocess with ``create_subprocess_exec`` (never ``shell=True``).
+
+    Drains stdout and stderr concurrently with bounded memory caps, enforces an explicit
+    timeout, strips restricted secret env vars, and terminates cleanly on cancellation.
+    """
+    child_env = sanitized_child_env(env)
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=cwd or None,
+        env=child_env,
+    )
+
+    stdout_task = asyncio.create_task(_drain_stream(proc.stdout, max_output_bytes))
+    stderr_task = asyncio.create_task(_drain_stream(proc.stderr, max_output_bytes))
+
+    async def _wait_all() -> tuple[tuple[bytes, bool], tuple[bytes, bool], int]:
+        out_res, err_res, rc = await asyncio.gather(stdout_task, stderr_task, proc.wait())
+        return out_res, err_res, rc
+
+    try:
+        (out_bytes, out_trunc), (err_bytes, err_trunc), returncode = await asyncio.wait_for(
+            _wait_all(),
+            timeout=timeout_sec,
+        )
+    except TimeoutError:
+        await _terminate_process(proc)
+        for task in (stdout_task, stderr_task):
+            if not task.done():
+                task.cancel()
+        out_res = await asyncio.gather(stdout_task, return_exceptions=True)
+        err_res = await asyncio.gather(stderr_task, return_exceptions=True)
+        out_b, out_t = out_res[0] if isinstance(out_res[0], tuple) else (b"", False)
+        err_b, err_t = err_res[0] if isinstance(err_res[0], tuple) else (b"", False)
+        return SubprocessResult(
+            returncode=-1,
+            stdout=out_b.decode("utf-8", errors="replace"),
+            stderr=err_b.decode("utf-8", errors="replace"),
+            stdout_truncated=out_t,
+            stderr_truncated=err_t,
+            timed_out=True,
+        )
+    except asyncio.CancelledError:
+        await _terminate_process(proc)
+        for task in (stdout_task, stderr_task):
+            task.cancel()
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        raise
+
+    return SubprocessResult(
+        returncode=returncode,
+        stdout=out_bytes.decode("utf-8", errors="replace"),
+        stderr=err_bytes.decode("utf-8", errors="replace"),
+        stdout_truncated=out_trunc,
+        stderr_truncated=err_trunc,
+        timed_out=False,
+    )
+
+
+SubprocessRunner = Callable[..., Any]
+
+
+class BaseWakeAdapter:
+    """Shared base class implementing binary probing, batch-shim checks, and safe execution."""
+
+    harness: Harness
+    allow_batch_shim_with_query_file: bool = False
+
+    def __init__(
+        self,
+        discovery: BinaryDiscovery | None = None,
+        *,
+        subprocess_runner: SubprocessRunner | None = None,
+        version_str: str = "",
+    ) -> None:
+        self._discovery = discovery or BinaryDiscovery()
+        self._runner: SubprocessRunner = subprocess_runner or run_bounded_subprocess
+        self._version_str = version_str
+
+    def probe_binary(self) -> str | None:
+        return self._discovery.resolve(self.harness)
+
+    def version(self) -> str:
+        return self._version_str
+
+    def _reject_batch_shim(self, binary_path: str) -> WakeResult | None:
+        if not self.allow_batch_shim_with_query_file and is_batch_shim(binary_path):
+            return WakeResult(
+                outcome=WakeOutcome.REJECTED,
+                retryable=False,
+                diagnostic_code="batch_shim_unsafe",
+                harness_version=self._version_str,
+                message=(
+                    f"Refusing to pass untrusted inline prompt through batch shim "
+                    f"{Path(binary_path).name}"
+                ),
+            )
+        return None
+
+    async def _exec(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None = None,
+        timeout_sec: float = 540.0,
+    ) -> SubprocessResult:
+        try:
+            return await self._runner(argv, cwd=cwd, timeout_sec=timeout_sec)
+        except FileNotFoundError:
+            # Re-probe once after invalidating cache (e.g. Appx package updated)
+            old_bin = argv[0]
+            self._discovery.invalidate(self.harness)
+            new_bin = self.probe_binary()
+            if new_bin and new_bin != old_bin:
+                retry_argv = [new_bin, *argv[1:]]
+                if not self.allow_batch_shim_with_query_file and is_batch_shim(new_bin):
+                    raise
+                return await self._runner(retry_argv, cwd=cwd, timeout_sec=timeout_sec)
+            raise
+
+    async def wake(
+        self,
+        frame: DeliveryDispatchFrame,
+        prompt_text: str,
+        policy: BridgePolicy,
+        *,
+        timeout_sec: int,
+    ) -> WakeResult:
+        raise NotImplementedError

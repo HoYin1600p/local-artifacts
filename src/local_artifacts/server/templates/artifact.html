@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ARTIFACT_TITLE}} — Local Artifacts</title>
+  <link rel="stylesheet" href="/static/host.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a href="/" class="btn" aria-label="Back to hub">Hub</a>
+        <h1 id="artifact-title" class="topbar-title">{{ARTIFACT_TITLE}}</h1>
+        <span id="version-badge" class="badge hide-sm">v-</span>
+        <span id="artifact-status" class="badge">loading</span>
+      </div>
+      <div class="topbar-right">
+        <button id="theme-toggle" type="button" class="btn">Light</button>
+        <button id="btn-archive" type="button" class="btn hide-sm">Archive</button>
+        <button id="btn-delete" type="button" class="btn btn-danger hide-sm">Delete</button>
+      </div>
+    </header>
+
+    <div class="chrome-meta">
+      <div class="topbar-left">
+        <span id="push-mode-badge" class="badge badge-info">Manual submit</span>
+        <span id="bridge-badge" class="badge">Bridge</span>
+        <span id="artifact-lifecycle" class="badge badge-info">BOOTING</span>
+      </div>
+      <label class="auto-confirm-label" title="Skip the host confirmation prompt for submits during this session">
+        <input id="auto-confirm-toggle" type="checkbox">
+        <span>Auto-confirm submissions for this session</span>
+      </label>
+    </div>
+
+    <div id="confirm-banner" class="banner banner-warn" hidden>
+      <span id="confirm-text">Confirm send to agent?</span>
+      <div class="topbar-right">
+        <button id="btn-confirm-send" type="button" class="btn btn-primary">Confirm send</button>
+        <button id="btn-confirm-cancel" type="button" class="btn">Cancel</button>
+      </div>
+    </div>
+
+    <div id="update-banner" class="banner banner-info" hidden>
+      <span id="update-text">Update available — Reload</span>
+      <button id="btn-reload-update" type="button" class="btn btn-primary">Reload</button>
+    </div>
+
+    <div id="conflict-banner" class="banner banner-err" hidden>
+      <span>State conflict detected (updated elsewhere).</span>
+      <button id="btn-conflict-reload" type="button" class="btn btn-primary">Reload latest</button>
+    </div>
+
+    <div id="retry-banner" class="banner banner-warn" hidden>
+      <span>Last delivery did not complete cleanly.</span>
+      <button id="btn-retry-delivery" type="button" class="btn btn-primary">Retry delivery</button>
+    </div>
+
+    <div id="reply-banner" class="banner banner-ok" hidden>
+      <span id="reply-text"></span>
+    </div>
+
+    <main class="frame-wrap">
+      <iframe
+        id="artifact-frame"
+        title="Sandboxed artifact content"
+        sandbox="allow-scripts allow-forms"
+        referrerpolicy="no-referrer"
+      ></iframe>
+    </main>
+
+    <footer class="bottom-bar">
+      <span id="viewer-conn" class="badge badge-info">Connecting</span>
+      <span>Sandboxed opaque origin</span>
+    </footer>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
+  <script src="/static/host.js"></script>
+</body>
+</html>

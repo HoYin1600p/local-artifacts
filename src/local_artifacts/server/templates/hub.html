@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Local Artifacts</title>
+  <link rel="stylesheet" href="/static/host.css">
+</head>
+<body class="hub-page">
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1 class="topbar-title">Local Artifacts</h1>
+      <span id="hub-conn" class="badge badge-info">Connecting</span>
+    </div>
+    <div class="topbar-right">
+      <span class="badge hide-sm">{{USER_LABEL}}</span>
+      <button id="theme-toggle" type="button" class="btn">Light</button>
+    </div>
+  </header>
+
+  <main class="hub-main">
+    <div class="hub-toolbar">
+      <input id="hub-search" class="search-input" type="search" placeholder="Search artifacts..." autocomplete="off">
+      <select id="hub-filter" class="search-input" style="flex: 0 0 auto; width: auto;">
+        <option value="active">Active</option>
+        <option value="archived">Archived</option>
+        <option value="all">All</option>
+      </select>
+    </div>
+    <section id="artifact-grid" class="artifact-grid" aria-live="polite"></section>
+  </main>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
+  <script src="/static/host.js"></script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+{
+  "libraries": {
+    "chartjs": {
+      "alias": "chartjs",
+      "display_name": "Chart.js",
+      "filename": "chart.umd.c40877e8.min.js",
+      "global_symbol": "Chart",
+      "homepage": "https://www.chartjs.org/",
+      "legacy_paths": [
+        "/vendor/chartjs.js",
+        "/vendor/chartjs.min.js",
+        "/vendor/chart.umd.js",
+        "/vendor/chart.umd.min.js"
+      ],
+      "license": "MIT",
+      "sha256": "c40877e88de4df7201532014e14fb707f0f07a196a4ec63e070544b80184fb00",
+      "size_bytes": 206553,
+      "source_url": "https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js",
+      "version": "4.4.8"
+    },
+    "lucide": {
+      "alias": "lucide",
+      "display_name": "Lucide",
+      "filename": "lucide.umd.9ea1767e.min.js",
+      "global_symbol": "lucide",
+      "homepage": "https://lucide.dev/",
+      "legacy_paths": [
+        "/vendor/lucide.js",
+        "/vendor/lucide.min.js",
+        "/vendor/lucide.umd.js",
+        "/vendor/lucide.umd.min.js"
+      ],
+      "license": "ISC",
+      "sha256": "9ea1767ef7cb5017bb6ddcaab294253d0d767c9efd8214f80137b05cf2738475",
+      "size_bytes": 344872,
+      "source_url": "https://cdn.jsdelivr.net/npm/lucide@0.475.0/dist/umd/lucide.min.js",
+      "version": "0.475.0"
+    },
+    "marked": {
+      "alias": "marked",
+      "display_name": "Marked",
+      "filename": "marked.umd.934e3e36.min.js",
+      "global_symbol": "marked",
+      "homepage": "https://marked.js.org/",
+      "legacy_paths": [
+        "/vendor/marked.js",
+        "/vendor/marked.min.js",
+        "/vendor/marked.umd.js",
+        "/vendor/marked.umd.min.js"
+      ],
+      "license": "MIT",
+      "sha256": "934e3e36e9e2da0afb1a6e75075bb0f09af05293a844e84a7477ef40911c349a",
+      "size_bytes": 39589,
+      "source_url": "https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js",
+      "version": "15.0.7"
+    },
+    "mermaid": {
+      "alias": "mermaid",
+      "display_name": "Mermaid",
+      "filename": "mermaid.a43bc1af.min.js",
+      "global_symbol": "mermaid",
+      "homepage": "https://mermaid.js.org/",
+      "legacy_paths": [
+        "/vendor/mermaid.js",
+        "/vendor/mermaid.min.js",
+        "/vendor/mermaid.js",
+        "/vendor/mermaid.min.js"
+      ],
+      "license": "MIT",
+      "sha256": "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e",
+      "size_bytes": 2571900,
+      "source_url": "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js",
+      "version": "11.4.1"
+    }
+  },
+  "manifest_version": 1
+}

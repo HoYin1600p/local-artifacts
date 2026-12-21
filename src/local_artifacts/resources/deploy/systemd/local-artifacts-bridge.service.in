@@ -1,0 +1,18 @@
+[Unit]
+Description=local-artifacts zero-LLM push bridge daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@WORK_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=LOCAL_ARTIFACTS_CONFIG=@CONFIG_PATH@
+ExecStart=@PYTHON_EXEC@ -m local_artifacts.bridge.main
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

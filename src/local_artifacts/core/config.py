@@ -151,7 +151,7 @@ class ServerConfig(BaseModel):
                 raise ValueError("LOCAL_ARTIFACTS_CSRF_SECRET is required")
 
     @classmethod
-    def from_env(cls, overrides: dict[str, Any] | None = None) -> "ServerConfig":
+    def from_env(cls, overrides: dict[str, Any] | None = None) -> ServerConfig:
         auth_raw = os.environ.get("LOCAL_ARTIFACTS_AUTH_MODE", AuthMode.TAILSCALE_HEADER.value).strip().lower()
         data: dict[str, Any] = {
             "bind_host": os.environ.get("LOCAL_ARTIFACTS_BIND_HOST", DEFAULT_SERVER_BIND_HOST).strip(),
@@ -235,7 +235,7 @@ class ClientConfig(BaseModel):
         return f"{ws_scheme}://{parsed.netloc}{parsed.path}/api/v1/bridge/ws"
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "ClientConfig":
+    def load(cls, path: Path | None = None) -> ClientConfig:
         cfg_path = path or default_client_config_path()
         raw: dict[str, Any] = {}
         if cfg_path.is_file():

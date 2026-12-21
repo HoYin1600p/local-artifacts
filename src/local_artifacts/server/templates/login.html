@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Sign in — Local Artifacts</title>
+  <link rel="stylesheet" href="/static/host.css">
+</head>
+<body class="login-page">
+  <form id="login-form" class="login-card">
+    <h1 style="margin: 0; font-size: 20px;">Local Artifacts</h1>
+    <p style="margin: 0; color: var(--muted); font-size: 14px;">
+      Enter your browser access token to start a session.
+    </p>
+    <input
+      id="browser-token"
+      name="token"
+      type="password"
+      autocomplete="current-password"
+      placeholder="Browser token"
+      required
+    >
+    <div id="login-error" class="badge badge-err" hidden>Invalid token</div>
+    <button type="submit" class="btn btn-primary" style="min-height: 44px;">Sign in</button>
+  </form>
+
+  <script>
+    (function () {
+      "use strict";
+      var form = document.getElementById("login-form");
+      var input = document.getElementById("browser-token");
+      var errEl = document.getElementById("login-error");
+      var nextUrl = {{NEXT_URL_JSON}};
+
+      form.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        errEl.hidden = true;
+        try {
+          var resp = await fetch("/api/v1/browser/auth/session", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: input.value }),
+          });
+          if (!resp.ok) {
+            errEl.textContent = "Sign-in failed (HTTP " + resp.status + ")";
+            errEl.hidden = false;
+            return;
+          }
+          var dest = nextUrl && nextUrl.charAt(0) === "/" && nextUrl.indexOf("//") !== 0 ? nextUrl : "/";
+          window.location.href = dest;
+        } catch (_err) {
+          errEl.textContent = "Network error";
+          errEl.hidden = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

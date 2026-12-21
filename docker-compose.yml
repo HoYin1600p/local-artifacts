@@ -1,0 +1,41 @@
+services:
+  local-artifacts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Inside the container's isolated network namespace, bind 0.0.0.0 so Docker
+      # port forwarding reaches the process. Host exposure stays strictly loopback below.
+      LOCAL_ARTIFACTS_BIND_HOST: "0.0.0.0"
+      LOCAL_ARTIFACTS_BIND_PORT: "8195"
+      LOCAL_ARTIFACTS_ALLOW_PROXY_BIND: "true"
+      LOCAL_ARTIFACTS_DB_PATH: "/data/artifacts.db"
+    ports:
+      # Loopback-only host publish (never 0.0.0.0:8195:8195). Place Tailscale Serve
+      # or another authenticated HTTPS reverse proxy in front of 127.0.0.1:8195.
+      - "127.0.0.1:${LOCAL_ARTIFACTS_BIND_PORT:-8195}:8195"
+    volumes:
+      - artifacts_data:/data
+    tmpfs:
+      - /tmp
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional Tailscale sidecar pattern (see README.md for setup instructions):
+  # tailscale:
+  #   image: tailscale/tailscale:latest
+  #   hostname: your-server
+  #   environment:
+  #     - TS_STATE_DIR=/var/lib/tailscale
+  #     - TS_USERSPACE=true
+  #   volumes:
+  #     - tailscale_state:/var/lib/tailscale
+  #   restart: unless-stopped
+
+volumes:
+  artifacts_data:
+  # tailscale_state:

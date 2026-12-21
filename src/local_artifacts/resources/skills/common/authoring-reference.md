@@ -1,0 +1,244 @@
+# Local Artifacts Authoring Reference
+
+This reference describes how to build sandboxed, interactive HTML artifacts hosted by `local-artifacts`.
+
+## Runtime Environment & Sandbox Constraints
+
+Each artifact renders inside an isolated `<iframe sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer">` with an opaque `null` origin.
+
+The host automatically injects the following before author scripts execute:
+- A strict `<meta http-equiv="Content-Security-Policy">` tag as the first child of `<head>`:
+  - `default-src 'none'`
+  - `script-src 'unsafe-inline' <public_origin>/vendor/`
+  - `style-src 'unsafe-inline' <public_origin>/vendor/`
+  - `img-src data: blob: <public_origin>/vendor/`
+  - `font-src data: <public_origin>/vendor/`
+  - `media-src data: blob:`
+  - `connect-src 'none'` (no `fetch`, `XMLHttpRequest`, `WebSocket`, or `EventSource`)
+  - `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`
+- `artifact-theme.css` (dark/light CSS variables and mobile-first utilities)
+- `artifact-bridge.js` (exposing frozen `window.ArtifactBridge`)
+- An in-memory `localStorage` / `sessionStorage` polyfill if opaque-origin storage access throws `SecurityError`.
+
+### Important Rules
+- **Do NOT use external CDNs** (no Google Fonts, jsDelivr, unpkg, or cdnjs URLs).
+- **Do NOT call `fetch()`, `XMLHttpRequest`, or `WebSocket`** from artifact HTML — `connect-src 'none'` blocks them. Use `window.ArtifactBridge` instead.
+- **Do NOT add your own `<meta http-equiv="Content-Security-Policy">` or `<base>` tags** — the server strips them.
+- **Do NOT rely on `window.parent` directly** — only communicate through `window.ArtifactBridge`.
+
+## Vendored Libraries
+
+Request optional libraries via the `libraries` parameter on `publish_artifact` / `update_artifact` (or repeated `--library` flags in the CLI).
+
+Supported aliases:
+- `chartjs` — Chart.js 4.x (`window.Chart`)
+- `marked` — Marked 15.x (`window.marked`)
+- `mermaid` — Mermaid 11.x (`window.mermaid`)
+- `lucide` — Lucide icons UMD (`window.lucide`)
+
+Pass the library aliases in `libraries: ["chartjs", "marked"]`; the host injects their content-addressed `<public_origin>/vendor/...` scripts automatically.
+
+## `window.ArtifactBridge` SDK API
+
+`window.ArtifactBridge` is frozen (`Object.freeze`) and available immediately when author scripts execute.
+
+### `getState() -> object`
+Synchronous deep clone of the current persisted artifact state (seeded from `initial_state` and updated with saved drafts).
+
+### `saveState(patchOrState, opts?) -> Promise<{ stateRevision: number }>`
+Persists draft state to the server with optimistic concurrency control.
+- `opts.merge` (boolean, default `true`):
+  - `true`: sends an RFC 7396 JSON Merge Patch (`PATCH`). Set a key to `null` to delete it.
+  - `false`: replaces the entire state object (`PUT`).
+- Returns a Promise resolving with `{ stateRevision }`.
+
+### `submit(action, payload?, opts?) -> Promise<object>`
+Sends a user action to the server and (for interactive artifacts) wakes the bound agent session.
+- `action` (string): concise event name such as `"approve"`, `"submit_form"`, or `"request_revision"`.
+- `payload` (object, optional): structured JSON payload delivered to the agent.
+- `opts.state` (object, optional): state snapshot to persist atomically with the submission (defaults to current state).
+- `opts.allowConcurrent` (boolean, optional): set `true` only if intentional rapid repeated submits are expected; by default accidental double-clicks are suppressed.
+- In `explicit_submit` mode, the host shows a trusted host-owned confirmation bar before sending to the agent (unless the user enabled auto-confirm for the session).
+
+### `notify(message, level?) -> void`
+Displays a non-blocking host toast message.
+- `level`: `"info"` (default), `"success"`, `"warning"`, or `"error"`.
+
+### `setDirty(isDirty) -> void`
+Updates the host chrome unsaved-changes indicator (`CLEAN` vs `DIRTY`). When dirty, incoming HTML version updates show a non-destructive **"Update available — Reload"** banner instead of auto-reloading over the user's input.
+
+### `onHostMessage(handler) -> unsubscribeFn`
+Subscribes to live replies sent by the agent via `reply_to_artifact` (or `update_artifact` with `reply_message`) without reloading the iframe HTML.
+- Handler receives `{ message, status, hostData, artifactVersion, timestamp }`.
+- Returns an unsubscribe function.
+
+### `onStateChanged(handler) -> unsubscribeFn`
+Subscribes to authoritative state updates (for example after an agent `state_patch` or another browser tab saving state).
+- Handler receives `{ state, stateRevision, source }`.
+- Returns an unsubscribe function.
+
+### `onBeforeReload(handler) -> unsubscribeFn`
+Called before the host reloads the iframe for a new HTML version, giving you a chance to flush pending UI state or clean up timers.
+- Returns an unsubscribe function.
+
+### `ready() -> void`
+Signals to the host chrome that initial rendering is complete (`BOOTING -> READY`). Call once after binding DOM handlers and rendering initial state.
+
+### `getMeta() -> object`
+Returns read-only metadata:
+`{ artifactId, version, pushMode, debounceMs, stateSchemaVersion, sdkVersion, theme }`.
+
+## Push Modes: `explicit_submit` vs `debounced_live`
+
+| Mode | When to use | Agent wake trigger |
+|---|---|---|
+| `explicit_submit` (default) | Reviews, approvals, questionnaires, wizards, forms where the user clicks a button when ready. | Only when `ArtifactBridge.submit(...)` is confirmed by the user. |
+| `debounced_live` | Live scratchpads, filters, calculators, interactive configurators where edits should coalesce automatically. | Server-side durable trailing-edge debounce after `debounce_ms` (500–30000 ms, default 2000 ms) of idle draft saves. |
+
+Prefer `explicit_submit` unless the user explicitly wants continuous live updates.
+
+## Mobile-First Design Guidelines
+
+- Design for narrow phone viewports first (360–430 px wide), scaling gracefully to desktop.
+- Use `min-height: 100dvh` instead of `100vh` so mobile browser chrome does not clip content.
+- Keep `<input>`, `<select>`, and `<textarea>` font sizes at **>= 16px** (`1rem`) to prevent unwanted iOS Safari auto-zoom on focus.
+- Respect bottom safe areas with `padding-bottom: env(safe-area-inset-bottom, 0px)`.
+- Ensure interactive tap targets are at least `44px` tall.
+- Use the theme CSS custom properties provided by `artifact-theme.css` so light and dark modes stay legible automatically.
+
+## Canonical Minimal Example
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deployment Checklist</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
+      min-height: 100dvh;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--la-bg, #0f172a);
+      color: var(--la-fg, #e2e8f0);
+    }
+    .card {
+      max-width: 640px;
+      margin: 0 auto;
+      padding: 1.25rem;
+      border-radius: 12px;
+      background: var(--la-surface, #1e293b);
+      border: 1px solid var(--la-border, #334155);
+    }
+    label { display: flex; align-items: center; gap: 0.6rem; min-height: 44px; }
+    textarea {
+      width: 100%;
+      min-height: 96px;
+      margin-top: 0.75rem;
+      padding: 0.75rem;
+      font-size: 16px;
+      border-radius: 8px;
+      border: 1px solid var(--la-border, #475569);
+      background: var(--la-input-bg, #0f172a);
+      color: inherit;
+    }
+    button {
+      margin-top: 0.75rem;
+      min-height: 44px;
+      padding: 0 1.25rem;
+      font-size: 16px;
+      font-weight: 600;
+      border: 0;
+      border-radius: 8px;
+      cursor: pointer;
+      background: var(--la-accent, #3b82f6);
+      color: #fff;
+    }
+    .reply {
+      margin-top: 1rem;
+      padding: 0.75rem;
+      border-radius: 8px;
+      background: rgba(59, 130, 246, 0.14);
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Release Sign-Off</h1>
+    <label><input type="checkbox" id="tests-ok"> Tests passed</label>
+    <label><input type="checkbox" id="docs-ok"> Docs updated</label>
+    <textarea id="notes" placeholder="Optional notes for the agent..."></textarea>
+    <button type="button" id="submit-btn">Send Review</button>
+    <div id="agent-reply" class="reply"></div>
+  </main>
+  <script>
+    (function () {
+      const bridge = window.ArtifactBridge;
+      const testsEl = document.getElementById("tests-ok");
+      const docsEl = document.getElementById("docs-ok");
+      const notesEl = document.getElementById("notes");
+      const btn = document.getElementById("submit-btn");
+      const replyEl = document.getElementById("agent-reply");
+
+      function applyState(state) {
+        testsEl.checked = Boolean(state.testsOk);
+        docsEl.checked = Boolean(state.docsOk);
+        notesEl.value = typeof state.notes === "string" ? state.notes : "";
+      }
+
+      function currentState() {
+        return {
+          testsOk: testsEl.checked,
+          docsOk: docsEl.checked,
+          notes: notesEl.value,
+        };
+      }
+
+      applyState(bridge.getState());
+
+      function markChanged() {
+        bridge.setDirty(true);
+        bridge.saveState(currentState(), { merge: true }).then(() => {
+          bridge.setDirty(false);
+        }).catch(() => {});
+      }
+
+      testsEl.addEventListener("change", markChanged);
+      docsEl.addEventListener("change", markChanged);
+      notesEl.addEventListener("input", markChanged);
+
+      btn.addEventListener("click", async function () {
+        btn.disabled = true;
+        try {
+          const state = currentState();
+          await bridge.submit("submit_review", state, { state });
+          bridge.setDirty(false);
+          bridge.notify("Review sent to agent.", "success");
+        } catch (err) {
+          bridge.notify("Could not send review: " + (err && err.message ? err.message : err), "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      bridge.onStateChanged(function (evt) {
+        if (evt && evt.state) applyState(evt.state);
+      });
+
+      bridge.onHostMessage(function (msg) {
+        if (msg && msg.message) {
+          replyEl.textContent = msg.message;
+          replyEl.style.display = "block";
+        }
+      });
+
+      bridge.ready();
+    })();
+  </script>
+</body>
+</html>
+```

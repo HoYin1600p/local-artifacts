@@ -1,0 +1,220 @@
+"""Cross-platform harness CLI binary discovery (zero hardcoded personal paths)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+from local_artifacts.core.config import HarnessBinaryOverrides
+from local_artifacts.core.constants import Harness
+
+_CODEX_APPX_CACHE_TTL_SEC = 300.0
+_BATCH_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+
+
+def is_batch_shim(path: str | Path | None) -> bool:
+    """Return True if ``path`` points to a Windows ``.cmd`` or ``.bat`` wrapper."""
+    if not path:
+        return False
+    return Path(str(path)).suffix.lower() in _BATCH_SHIM_SUFFIXES
+
+
+def _is_usable_file(path: Path, *, platform: str) -> bool:
+    if not path.is_file():
+        return False
+    if platform == "win32":
+        return True
+    return os.access(path, os.X_OK)
+
+
+def _expand_path(raw: str, *, env: Mapping[str, str], home: Path) -> Path:
+    expanded = raw
+    for key, value in env.items():
+        expanded = expanded.replace(f"%{key}%", value)
+    expanded = os.path.expandvars(expanded)
+    if expanded.startswith("~"):
+        expanded = str(home) + expanded[1:]
+    return Path(expanded)
+
+
+def _default_codex_appx_probe() -> str | None:
+    """Query the installed OpenAI.Codex Appx package path via PowerShell (never list WindowsApps)."""
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        (
+            "(Get-AppxPackage -Name 'OpenAI.Codex' | "
+            "Sort-Object Version -Descending | "
+            "Select-Object -First 1).InstallLocation"
+        ),
+    ]
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    location = (completed.stdout or "").strip()
+    if not location:
+        return None
+    candidate = Path(location) / "app" / "resources" / "codex.exe"
+    return str(candidate) if candidate.is_file() else None
+
+
+class BinaryDiscovery:
+    """Resolves CLI binaries for Antigravity, Hermes, and Codex across platforms.
+
+    Precedence:
+    1. Explicit ``overrides.<harness>`` from config
+    2. ``shutil.which`` on PATH
+    3. OS-specific standard install locations (including Appx PowerShell lookup for Windows Codex)
+    """
+
+    def __init__(
+        self,
+        overrides: HarnessBinaryOverrides | None = None,
+        *,
+        platform: str | None = None,
+        env: Mapping[str, str] | None = None,
+        home: Path | None = None,
+        which_fn: Callable[[str], str | None] | None = None,
+        appx_probe_fn: Callable[[], str | None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._overrides = overrides or HarnessBinaryOverrides()
+        self._platform = platform if platform is not None else sys.platform
+        self._env = env if env is not None else os.environ
+        self._home = home if home is not None else Path.home()
+        self._which = which_fn or shutil.which
+        self._appx_probe = appx_probe_fn or _default_codex_appx_probe
+        self._monotonic = monotonic_fn or time.monotonic
+
+        self._codex_appx_cached: str | None = None
+        self._codex_appx_checked_at: float | None = None
+
+    def invalidate(self, harness: Harness | None = None) -> None:
+        """Drop cached discovery results (e.g. after ``FileNotFoundError``)."""
+        if harness is None or harness == Harness.CODEX:
+            self._codex_appx_cached = None
+            self._codex_appx_checked_at = None
+
+    def _override_for(self, harness: Harness) -> str:
+        if harness == Harness.ANTIGRAVITY:
+            return self._overrides.antigravity.strip()
+        if harness == Harness.HERMES:
+            return self._overrides.hermes.strip()
+        if harness == Harness.CODEX:
+            return self._overrides.codex.strip()
+        return ""
+
+    def _command_names(self, harness: Harness) -> tuple[str, ...]:
+        if harness == Harness.ANTIGRAVITY:
+            return ("agy",)
+        if harness == Harness.HERMES:
+            return ("hermes",)
+        if harness == Harness.CODEX:
+            return ("codex",)
+        return ()
+
+    def _windows_standard_candidates(self, harness: Harness) -> list[Path]:
+        local_app_data = Path(
+            self._env.get("LOCALAPPDATA") or str(self._home / "AppData" / "Local")
+        )
+        if harness == Harness.ANTIGRAVITY:
+            return [local_app_data / "agy" / "bin" / "agy.exe"]
+        if harness == Harness.HERMES:
+            return [local_app_data / "hermes" / "bin" / "hermes.exe"]
+        return []
+
+    def _posix_standard_candidates(self, harness: Harness) -> list[Path]:
+        bin_dirs = [
+            self._home / ".local" / "bin",
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            self._home / ".npm-global" / "bin",
+            self._home / ".cargo" / "bin",
+        ]
+        names = self._command_names(harness)
+        candidates: list[Path] = []
+        for directory in bin_dirs:
+            for name in names:
+                candidates.append(directory / name)
+
+        if harness == Harness.ANTIGRAVITY:
+            candidates.extend(
+                [
+                    Path("/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+                    Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                ]
+            )
+        elif harness == Harness.HERMES:
+            candidates.append(self._home / ".hermes" / "bin" / "hermes")
+        return candidates
+
+    def _probe_windows_codex_appx(self) -> str | None:
+        now = self._monotonic()
+        if (
+            self._codex_appx_checked_at is not None
+            and (now - self._codex_appx_checked_at) < _CODEX_APPX_CACHE_TTL_SEC
+        ):
+            return self._codex_appx_cached
+        result = self._appx_probe()
+        self._codex_appx_cached = result
+        self._codex_appx_checked_at = now
+        return result
+
+    def resolve(self, harness: Harness) -> str | None:
+        """Return the resolved executable path for ``harness``, or ``None`` if unavailable."""
+        if harness == Harness.STANDALONE:
+            return None
+
+        # 1. Explicit config override
+        override = self._override_for(harness)
+        if override:
+            override_path = _expand_path(override, env=self._env, home=self._home)
+            if _is_usable_file(override_path, platform=self._platform):
+                return str(override_path)
+            return None
+
+        # 2. PATH lookup via shutil.which
+        for name in self._command_names(harness):
+            found = self._which(name)
+            if found:
+                return found
+
+        # 3. OS-specific standard install paths
+        if self._platform == "win32":
+            if harness == Harness.CODEX:
+                return self._probe_windows_codex_appx()
+            for candidate in self._windows_standard_candidates(harness):
+                if _is_usable_file(candidate, platform=self._platform):
+                    return str(candidate)
+            return None
+
+        for candidate in self._posix_standard_candidates(harness):
+            if _is_usable_file(candidate, platform=self._platform):
+                return str(candidate)
+        return None
+
+    def discover_all(self) -> dict[Harness, str | None]:
+        return {
+            Harness.ANTIGRAVITY: self.resolve(Harness.ANTIGRAVITY),
+            Harness.HERMES: self.resolve(Harness.HERMES),
+            Harness.CODEX: self.resolve(Harness.CODEX),
+        }
+
+    def availability(self) -> dict[str, bool]:
+        return {harness.value: (path is not None) for harness, path in self.discover_all().items()}

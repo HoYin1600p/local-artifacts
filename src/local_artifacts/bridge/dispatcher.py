@@ -1,0 +1,361 @@
+"""Per-binding FIFO delivery dispatcher with lease heartbeat and replay reconciliation."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from local_artifacts.bridge.prompt_builder import build_wake_prompt
+from local_artifacts.bridge.state_store import BridgeStateStore
+from local_artifacts.core.config import BridgePolicy
+from local_artifacts.core.constants import (
+    DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS,
+    DEFAULT_MAX_IN_FLIGHT,
+    Harness,
+    LedgerState,
+    WakeOutcome,
+)
+from local_artifacts.core.contracts import WakeAdapter
+from local_artifacts.core.protocol import DeliveryDispatchFrame
+
+logger = logging.getLogger(__name__)
+
+SendAckFn = Callable[..., Awaitable[bool]]
+SendNackFn = Callable[..., Awaitable[bool]]
+SendHeartbeatFn = Callable[[str, str], Awaitable[bool]]
+ReconcileEventFn = Callable[[str], Awaitable[tuple[bool, dict[str, Any] | None, str]]]
+
+
+@dataclass
+class _ActiveLease:
+    delivery_id: str
+    lease_id: str
+    lost: asyncio.Event = field(default_factory=asyncio.Event)
+    heartbeat_task: asyncio.Task[None] | None = None
+
+
+class DeliveryDispatcher:
+    """Dispatches WS deliveries with strict per-binding FIFO and global concurrency caps."""
+
+    def __init__(
+        self,
+        *,
+        state_store: BridgeStateStore,
+        adapters: Mapping[Harness, WakeAdapter],
+        policy: BridgePolicy,
+        send_ack: SendAckFn,
+        send_nack: SendNackFn,
+        send_heartbeat: SendHeartbeatFn,
+        reconcile_event: ReconcileEventFn,
+        max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
+        wake_timeout_sec: int = 540,
+        heartbeat_interval_sec: float = DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS / 1000.0,
+    ) -> None:
+        self._state = state_store
+        self._adapters = dict(adapters)
+        self._policy = policy
+        self._send_ack = send_ack
+        self._send_nack = send_nack
+        self._send_heartbeat = send_heartbeat
+        self._reconcile_event = reconcile_event
+        self._sem = asyncio.Semaphore(max(1, max_in_flight))
+        self._wake_timeout_sec = wake_timeout_sec
+        self._heartbeat_interval_sec = max(0.01, float(heartbeat_interval_sec))
+
+        self._binding_locks: dict[str, asyncio.Lock] = {}
+        self._active_leases: dict[str, _ActiveLease] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def active_lease_count(self) -> int:
+        return len(self._active_leases)
+
+    def available_harnesses(self) -> list[Harness]:
+        return [h for h, adapter in self._adapters.items() if adapter.probe_binary() is not None]
+
+    def adapter_availability(self) -> dict[str, bool]:
+        return {h.value: (adapter.probe_binary() is not None) for h, adapter in self._adapters.items()}
+
+    def _lock_for_binding(self, binding_id: str) -> asyncio.Lock:
+        lock = self._binding_locks.get(binding_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._binding_locks[binding_id] = lock
+        return lock
+
+    def handle_lease_lost(self, delivery_id: str, lease_id: str) -> None:
+        """Stop lease heartbeat immediately when server reports ``delivery.lease_lost``."""
+        active = self._active_leases.get(delivery_id)
+        if active is None or active.lease_id != lease_id:
+            return
+        active.lost.set()
+        if active.heartbeat_task is not None and not active.heartbeat_task.done():
+            active.heartbeat_task.cancel()
+        logger.warning("Lease lost for delivery_id=%s", delivery_id)
+
+    def submit_dispatch(self, frame: DeliveryDispatchFrame) -> asyncio.Task[None]:
+        """Schedule dispatch handling in the background and track the task."""
+        task = asyncio.create_task(self.dispatch(frame))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def wait_idle(self) -> None:
+        while self._tasks:
+            pending = list(self._tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        for active in list(self._active_leases.values()):
+            active.lost.set()
+            if active.heartbeat_task is not None and not active.heartbeat_task.done():
+                active.heartbeat_task.cancel()
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def _send_ack_or_enqueue(
+        self,
+        delivery_id: str,
+        lease_id: str,
+        *,
+        outcome: WakeOutcome = WakeOutcome.ACCEPTED,
+        resolved_session_id: str | None = None,
+        expected_binding_revision: int | None = None,
+    ) -> None:
+        ok = False
+        try:
+            ok = await self._send_ack(
+                delivery_id,
+                lease_id,
+                outcome=outcome,
+                resolved_session_id=resolved_session_id,
+                expected_binding_revision=expected_binding_revision,
+            )
+        except Exception as exc:
+            logger.warning("ACK send failed for delivery_id=%s: %s", delivery_id, type(exc).__name__)
+        if not ok:
+            await self._state.enqueue_pending_ack(
+                delivery_id,
+                lease_id,
+                outcome=outcome,
+                resolved_session_id=resolved_session_id,
+                expected_binding_revision=expected_binding_revision,
+            )
+
+    async def _send_nack_or_enqueue(
+        self,
+        delivery_id: str,
+        lease_id: str,
+        *,
+        retryable: bool,
+        uncertain: bool,
+        error: str,
+    ) -> None:
+        ok = False
+        try:
+            ok = await self._send_nack(
+                delivery_id,
+                lease_id,
+                retryable=retryable,
+                uncertain=uncertain,
+                error=error,
+            )
+        except Exception as exc:
+            logger.warning("NACK send failed for delivery_id=%s: %s", delivery_id, type(exc).__name__)
+        if not ok:
+            await self._state.enqueue_pending_nack(
+                delivery_id,
+                lease_id,
+                retryable=retryable,
+                uncertain=uncertain,
+                error=error,
+            )
+
+    async def _heartbeat_loop(self, active: _ActiveLease) -> None:
+        try:
+            while not active.lost.is_set():
+                try:
+                    await asyncio.wait_for(
+                        active.lost.wait(),
+                        timeout=self._heartbeat_interval_sec,
+                    )
+                    break
+                except TimeoutError:
+                    pass
+                if active.lost.is_set():
+                    break
+                try:
+                    alive = await self._send_heartbeat(active.delivery_id, active.lease_id)
+                except Exception:
+                    alive = True
+                if not alive:
+                    active.lost.set()
+                    break
+        except asyncio.CancelledError:
+            return
+
+    async def dispatch(self, frame: DeliveryDispatchFrame) -> None:
+        """Process a single ``delivery.dispatch`` frame with FIFO ordering and crash safety."""
+        binding_lock = self._lock_for_binding(frame.target.binding_id)
+        async with binding_lock, self._sem:
+            await self._dispatch_locked(frame)
+
+    async def _dispatch_locked(self, frame: DeliveryDispatchFrame) -> None:
+        delivery_id = frame.delivery_id
+        lease_id = frame.lease_id
+
+        existing = await self._state.record_received(frame)
+
+        # Replay of already-accepted or completed delivery -> do NOT re-invoke, re-send ACK!
+        if existing.state in {LedgerState.ACCEPTED, LedgerState.COMPLETED}:
+            logger.info("Replayed delivery_id=%s already in state=%s; re-ACKing", delivery_id, existing.state.value)
+            await self._send_ack_or_enqueue(
+                delivery_id,
+                lease_id,
+                outcome=existing.outcome or WakeOutcome.ACCEPTED,
+                resolved_session_id=existing.resolved_session_id,
+                expected_binding_revision=existing.expected_binding_revision,
+            )
+            return
+
+        # Replay of invoking/unknown delivery -> reconcile with server first!
+        if existing.state in {LedgerState.INVOKING, LedgerState.UNKNOWN}:
+            acked, _, rec_err = await self._reconcile_event(frame.event.event_id)
+            if acked:
+                logger.info("Reconciled delivery_id=%s as already acked by agent", delivery_id)
+                await self._state.mark_completed(delivery_id, lease_id=lease_id)
+                await self._send_ack_or_enqueue(
+                    delivery_id,
+                    lease_id,
+                    outcome=WakeOutcome.COMPLETED,
+                )
+                return
+
+            if not self._policy.auto_retry_uncertain:
+                err_msg = rec_err or "previous_invocation_uncertain"
+                logger.warning("Marking replayed delivery_id=%s unknown (auto_retry_uncertain=False)", delivery_id)
+                await self._state.mark_unknown(delivery_id, lease_id=lease_id, error=err_msg)
+                await self._send_nack_or_enqueue(
+                    delivery_id,
+                    lease_id,
+                    retryable=False,
+                    uncertain=True,
+                    error=err_msg,
+                )
+                return
+
+        adapter = self._adapters.get(frame.target.harness)
+        if adapter is None:
+            await self._state.mark_failed(
+                delivery_id,
+                lease_id=lease_id,
+                error="adapter_unavailable",
+            )
+            await self._send_nack_or_enqueue(
+                delivery_id,
+                lease_id,
+                retryable=True,
+                uncertain=False,
+                error=f"adapter_unavailable:{frame.target.harness.value}",
+            )
+            return
+
+        active = _ActiveLease(delivery_id=delivery_id, lease_id=lease_id)
+        self._active_leases[delivery_id] = active
+        hb_task = asyncio.create_task(self._heartbeat_loop(active))
+        active.heartbeat_task = hb_task
+
+        try:
+            # CRITICAL GATE: persist `invoking` BEFORE spawning any child subprocess!
+            await self._state.mark_invoking(
+                delivery_id,
+                lease_id=lease_id,
+                attempt=frame.attempt,
+            )
+
+            prompt = build_wake_prompt(frame)
+            result = await adapter.wake(
+                frame,
+                prompt,
+                self._policy,
+                timeout_sec=self._wake_timeout_sec,
+            )
+        except asyncio.CancelledError:
+            await self._state.mark_unknown(
+                delivery_id,
+                lease_id=lease_id,
+                error="dispatcher_cancelled",
+            )
+            raise
+        except Exception as exc:
+            err_msg = f"adapter_exception:{type(exc).__name__}"
+            logger.exception("Unexpected error waking delivery_id=%s", delivery_id)
+            await self._state.mark_unknown(delivery_id, lease_id=lease_id, error=err_msg)
+            await self._send_nack_or_enqueue(
+                delivery_id,
+                lease_id,
+                retryable=False,
+                uncertain=True,
+                error=err_msg,
+            )
+            return
+        finally:
+            active.lost.set()
+            if not hb_task.done():
+                hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
+            self._active_leases.pop(delivery_id, None)
+
+        if result.accepted:
+            expected_rev = (
+                frame.target.binding_revision if result.resolved_session_id else None
+            )
+            if result.outcome == WakeOutcome.COMPLETED:
+                await self._state.mark_completed(
+                    delivery_id,
+                    lease_id=lease_id,
+                    outcome=result.outcome,
+                    resolved_session_id=result.resolved_session_id,
+                    expected_binding_revision=expected_rev,
+                )
+            else:
+                await self._state.mark_accepted(
+                    delivery_id,
+                    lease_id=lease_id,
+                    outcome=result.outcome,
+                    resolved_session_id=result.resolved_session_id,
+                    expected_binding_revision=expected_rev,
+                )
+            await self._send_ack_or_enqueue(
+                delivery_id,
+                lease_id,
+                outcome=result.outcome,
+                resolved_session_id=result.resolved_session_id,
+                expected_binding_revision=expected_rev,
+            )
+        elif result.outcome == WakeOutcome.UNKNOWN:
+            err_msg = result.diagnostic_code or result.message or "wake_outcome_unknown"
+            await self._state.mark_unknown(delivery_id, lease_id=lease_id, error=err_msg)
+            await self._send_nack_or_enqueue(
+                delivery_id,
+                lease_id,
+                retryable=False,
+                uncertain=True,
+                error=err_msg,
+            )
+        else:
+            err_msg = result.diagnostic_code or result.message or "wake_rejected"
+            await self._state.mark_failed(delivery_id, lease_id=lease_id, error=err_msg)
+            await self._send_nack_or_enqueue(
+                delivery_id,
+                lease_id,
+                retryable=result.retryable,
+                uncertain=False,
+                error=err_msg,
+            )

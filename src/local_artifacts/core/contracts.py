@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from local_artifacts.core.clock import Clock
 from local_artifacts.core.config import BridgePolicy, ServerConfig
-from local_artifacts.core.constants import Harness, LifecycleStatus, WakeOutcome, WorkflowStatus
+from local_artifacts.core.constants import (
+    Harness,
+    LifecycleStatus,
+    WorkflowStatus,
+)
 from local_artifacts.core.models import (
     ArtifactFullResponse,
     ArtifactListResponse,

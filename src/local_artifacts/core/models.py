@@ -67,7 +67,7 @@ class PublishArtifactRequest(BaseModel):
         return _validate_libraries(value)
 
     @model_validator(mode="after")
-    def check_binding(self) -> "PublishArtifactRequest":
+    def check_binding(self) -> PublishArtifactRequest:
         if self.harness == Harness.STANDALONE:
             self.await_input = False if not self.session_id else self.await_input
         elif self.await_input and not self.session_id.strip():
@@ -295,7 +295,7 @@ class WakeResult(BaseModel):
     message: str = ""
 
     @model_validator(mode="after")
-    def check_consistency(self) -> "WakeResult":
+    def check_consistency(self) -> WakeResult:
         if self.outcome in {
             WakeOutcome.ACCEPTED,
             WakeOutcome.QUEUED,
@@ -305,9 +305,7 @@ class WakeResult(BaseModel):
         }:
             self.accepted = True
             self.retryable = False
-        elif self.outcome == WakeOutcome.UNKNOWN:
-            self.accepted = False
-        elif self.outcome == WakeOutcome.REJECTED:
+        elif self.outcome == WakeOutcome.UNKNOWN or self.outcome == WakeOutcome.REJECTED:
             self.accepted = False
         return self
 

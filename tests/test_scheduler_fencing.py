@@ -1,0 +1,368 @@
+"""Tests for per-binding FIFO, lease fencing, lineage rotation, scheduler, and WS bridge hub."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from local_artifacts.core.clock import FakeClock
+from local_artifacts.core.config import ServerConfig
+from local_artifacts.core.constants import (
+    PROTOCOL_VERSION,
+    DeliveryStatus,
+    ErrorCode,
+    Harness,
+    WakeOutcome,
+)
+from local_artifacts.core.contracts import BridgeRegistry
+from local_artifacts.core.errors import LocalArtifactsError
+from local_artifacts.core.models import (
+    BrowserEventCreateRequest,
+    BrowserRetryDeliveryRequest,
+    PublishArtifactRequest,
+)
+from local_artifacts.server.app import create_app
+from local_artifacts.server.db import ArtifactDatabase
+from local_artifacts.server.pubsub import InMemoryEventBus
+from local_artifacts.server.routes_bridge import LiveBridgeRegistry
+
+
+@pytest.fixture
+async def db(tmp_path: Path, fake_clock: FakeClock) -> ArtifactDatabase:
+    database = ArtifactDatabase(
+        tmp_path / "sched.db",
+        clock=fake_clock,
+        lease_ttl_ms=10_000,
+        lease_max_duration_ms=30_000,
+        max_delivery_attempts=2,
+        retry_base_ms=1_000,
+        retry_max_ms=5_000,
+        public_base_url="https://artifacts.example.ts.net",
+        event_bus=InMemoryEventBus(),
+    )
+    await database.open()
+    await database.bootstrap_bridge_clients({"workstation-1": "tok-1", "workstation-2": "tok-2"})
+    yield database
+    await database.close()
+
+
+async def test_per_binding_fifo_and_lease_fencing_and_lineage_rotation(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="FIFO Art",
+            html="<p>fifo</p>",
+            harness=Harness.HERMES,
+            session_id="sess-orig",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+
+    ev1 = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="fifo-evt-0001",
+        ),
+    )
+    ev2 = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 2},
+            expected_revision=1,
+            artifact_version=1,
+            client_event_id="fifo-evt-0002",
+        ),
+    )
+
+    # Even with 8 credits, only 1 in_flight delivery per binding_id is claimed!
+    batch1 = await db.claim_next_deliveries({"workstation-1": 8})
+    assert len(batch1) == 1
+    assert batch1[0].delivery_id == ev1.delivery_id
+    assert batch1[0].target.binding_revision == 1
+    assert batch1[0].target.session_id == "sess-orig"
+
+    # Second claim while ev1 is in_flight yields nothing for this binding
+    assert await db.claim_next_deliveries({"workstation-1": 8}) == []
+
+    # Heartbeat with wrong client or wrong lease_id is rejected
+    assert (await db.heartbeat_delivery(ev1.delivery_id, "workstation-2", batch1[0].lease_id)).ok is False
+    assert (await db.heartbeat_delivery(ev1.delivery_id, "workstation-1", "bad-lease")).ok is False
+
+    # Valid heartbeat extends lease
+    fake_clock.advance_ms(5_000)
+    hb = await db.heartbeat_delivery(ev1.delivery_id, "workstation-1", batch1[0].lease_id)
+    assert hb.ok is True
+    assert hb.lease_expires_at_ms == fake_clock.now_ms() + 10_000
+
+    # ACK with resolved_session_id rotates session lineage via CAS
+    ack1 = await db.ack_delivery(
+        ev1.delivery_id,
+        "workstation-1",
+        batch1[0].lease_id,
+        resolved_session_id="sess-rotated",
+        expected_binding_revision=1,
+        outcome=WakeOutcome.ACCEPTED,
+    )
+    assert ack1.ok is True
+    assert ack1.deduplicated is False
+    assert ack1.binding_revision == 2
+
+    # Duplicate ACK for the exact same completed lease_id returns deduplicated=True
+    ack1_dup = await db.ack_delivery(
+        ev1.delivery_id,
+        "workstation-1",
+        batch1[0].lease_id,
+        outcome=WakeOutcome.ACCEPTED,
+    )
+    assert ack1_dup.ok is True
+    assert ack1_dup.deduplicated is True
+    assert ack1_dup.binding_revision == 2
+
+    # Now ev2 becomes eligible and carries the rotated session_id and binding_revision=2!
+    batch2 = await db.claim_next_deliveries({"workstation-1": 8})
+    assert len(batch2) == 1
+    assert batch2[0].delivery_id == ev2.delivery_id
+    assert batch2[0].target.session_id == "sess-rotated"
+    assert batch2[0].target.binding_revision == 2
+
+
+async def test_lease_expiry_reclaim_backoff_dead_letter_and_uncertain_retry(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="Retry Art",
+            html="<p>r</p>",
+            harness=Harness.CODEX,
+            session_id="sess-r",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    ev = await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="retry-evt-0001",
+        ),
+    )
+
+    c1 = await db.claim_next_deliveries({"workstation-1": 1})
+    assert len(c1) == 1
+
+    # Advance past lease TTL -> reclaim transitions to retry_scheduled
+    fake_clock.advance_ms(11_000)
+    # Late ACK after lease expiry must fail
+    late = await db.ack_delivery(c1[0].delivery_id, "workstation-1", c1[0].lease_id)
+    assert late.ok is False
+
+    reclaimed = await db.reclaim_expired_leases()
+    assert reclaimed == [ev.delivery_id]
+    assert (await db.get_delivery(ev.delivery_id)).status == DeliveryStatus.RETRY_SCHEDULED
+
+    # Advance past retry backoff -> attempt 2
+    fake_clock.advance_ms(2_000)
+    c2 = await db.claim_next_deliveries({"workstation-1": 1})
+    assert len(c2) == 1
+    assert c2[0].attempt == 2
+
+    # Second expiry exhausts max_attempts=2 -> dead_letter
+    fake_clock.advance_ms(11_000)
+    await db.reclaim_expired_leases()
+    assert (await db.get_delivery(ev.delivery_id)).status == DeliveryStatus.DEAD_LETTER
+
+    # Manual retry from dead_letter re-queues it
+    retried = await db.retry_delivery(
+        art.artifact_id,
+        BrowserRetryDeliveryRequest(delivery_id=ev.delivery_id),
+    )
+    assert retried.status == DeliveryStatus.QUEUED
+
+    c3 = await db.claim_next_deliveries({"workstation-1": 1})
+    assert len(c3) == 1
+    await db.nack_delivery(
+        c3[0].delivery_id,
+        "workstation-1",
+        c3[0].lease_id,
+        uncertain=True,
+        error="ambiguous_exit",
+    )
+    assert (await db.get_delivery(ev.delivery_id)).status == DeliveryStatus.UNCERTAIN
+
+    # Retrying uncertain without confirm_uncertain=True fails with DELIVERY_UNCERTAIN
+    with pytest.raises(LocalArtifactsError) as exc:
+        await db.retry_delivery(
+            art.artifact_id,
+            BrowserRetryDeliveryRequest(delivery_id=ev.delivery_id, confirm_uncertain=False),
+        )
+    assert exc.value.code == ErrorCode.DELIVERY_UNCERTAIN
+
+    # Retrying with confirm_uncertain=True succeeds
+    confirmed = await db.retry_delivery(
+        art.artifact_id,
+        BrowserRetryDeliveryRequest(delivery_id=ev.delivery_id, confirm_uncertain=True),
+    )
+    assert confirmed.status == DeliveryStatus.QUEUED
+
+
+def test_ws_bridge_auth_generation_fencing_and_http_fallback(
+    server_config: ServerConfig, fake_clock: FakeClock, agent_headers: dict[str, str]
+) -> None:
+    cfg = server_config.model_copy(
+        update={
+            "bridge_tokens": {
+                "workstation-1": "bridge-secret-1",
+                "workstation-2": "bridge-secret-2",
+            },
+            "scheduler_tick_sec": 0.05,
+        }
+    )
+    app = create_app(cfg, clock=fake_clock)
+    assert isinstance(app.state.bridges, LiveBridgeRegistry)
+    assert isinstance(app.state.bridges, BridgeRegistry)
+
+    with TestClient(app) as client:
+        # 1. Bad token rejected
+        with client.websocket_connect(
+            "/api/v1/bridge/ws",
+            headers={"Authorization": "Bearer wrong-token"},
+        ) as ws:
+            err = ws.receive_json()
+            assert err["type"] == "bridge.error"
+            assert err["code"] == ErrorCode.UNAUTHORIZED.value
+
+        # 2. Mismatched hello.client_id rejected with CLIENT_ID_CONFLICT
+        with client.websocket_connect(
+            "/api/v1/bridge/ws",
+            headers={"Authorization": "Bearer bridge-secret-1"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "type": "bridge.hello",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "client_id": "workstation-2",  # spoofing!
+                    "harnesses": ["hermes"],
+                    "max_in_flight": 4,
+                    "req_id": "r-spoof",
+                }
+            )
+            err = ws.receive_json()
+            assert err["type"] == "bridge.error"
+            assert err["code"] == ErrorCode.CLIENT_ID_CONFLICT.value
+
+        # 3. Valid connect, publish + submit event, dispatch -> heartbeat -> ack roundtrip
+        with client.websocket_connect(
+            "/api/v1/bridge/ws",
+            headers={"Authorization": "Bearer bridge-secret-1"},
+        ) as ws1:
+            ws1.send_json(
+                {
+                    "type": "bridge.hello",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "client_id": "workstation-1",
+                    "harnesses": ["hermes"],
+                    "max_in_flight": 4,
+                    "req_id": "hello-1",
+                }
+            )
+            welcome1 = ws1.receive_json()
+            assert welcome1["type"] == "bridge.welcome"
+            assert welcome1["req_id"] == "hello-1"
+            gen1 = welcome1["connection_generation"]
+
+            # Second connection for same client_id increments generation and fences ws1
+            with client.websocket_connect(
+                "/api/v1/bridge/ws",
+                headers={"Authorization": "Bearer bridge-secret-1"},
+            ) as ws2:
+                ws2.send_json(
+                    {
+                        "type": "bridge.hello",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "client_id": "workstation-1",
+                        "harnesses": ["hermes"],
+                        "max_in_flight": 4,
+                        "req_id": "hello-2",
+                    }
+                )
+                welcome2 = ws2.receive_json()
+                assert welcome2["type"] == "bridge.welcome"
+                assert welcome2["connection_generation"] > gen1
+
+                # Create artifact and submit event directly via repo + trigger scheduler
+                art_resp = client.post(
+                    "/api/v1/artifacts",
+                    headers=agent_headers,
+                    json={
+                        "title": "WS Test",
+                        "html": "<p>ws</p>",
+                        "harness": "hermes",
+                        "session_id": "sess-ws",
+                        "origin_client_id": "workstation-1",
+                    },
+                )
+                assert art_resp.status_code == 201
+                art_id = art_resp.json()["artifact_id"]
+
+                # Submit event using portal to call async repo method
+                client.portal.call(
+                    app.state.db.submit_browser_event,
+                    art_id,
+                    BrowserEventCreateRequest(
+                        state={"ok": True},
+                        expected_revision=0,
+                        artifact_version=1,
+                        client_event_id="ws-evt-00001",
+                    ),
+                )
+
+                dispatch = ws2.receive_json()
+                assert dispatch["type"] == "delivery.dispatch"
+                did = dispatch["delivery_id"]
+                lid = dispatch["lease_id"]
+
+                # Heartbeat over WS
+                ws2.send_json(
+                    {
+                        "type": "delivery.heartbeat",
+                        "delivery_id": did,
+                        "lease_id": lid,
+                        "req_id": "hb-1",
+                    }
+                )
+                hb_ok = ws2.receive_json()
+                assert hb_ok["type"] == "delivery.heartbeat_ok"
+                assert hb_ok["req_id"] == "hb-1"
+                assert hb_ok["lease_expires_at_ms"] > fake_clock.now_ms()
+
+                # ACK over HTTP fallback works and deduplicates subsequent WS ACK
+                r_ack = client.post(
+                    f"/api/v1/bridge/deliveries/{did}/ack",
+                    headers={"Authorization": "Bearer bridge-secret-1"},
+                    json={"lease_id": lid, "outcome": "accepted"},
+                )
+                assert r_ack.status_code == 200
+                assert r_ack.json()["deduplicated"] is False
+
+                ws2.send_json(
+                    {
+                        "type": "delivery.ack",
+                        "delivery_id": did,
+                        "lease_id": lid,
+                        "outcome": "accepted",
+                        "req_id": "ack-dup",
+                    }
+                )
+                ack_ok = ws2.receive_json()
+                assert ack_ok["type"] == "delivery.ack_ok"
+                assert ack_ok["deduplicated"] is True
+                assert ack_ok["req_id"] == "ack-dup"

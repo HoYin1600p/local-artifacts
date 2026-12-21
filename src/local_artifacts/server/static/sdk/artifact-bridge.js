@@ -1,0 +1,433 @@
+/* local-artifacts ArtifactBridge SDK v1.0.0 (runs inside sandboxed srcdoc iframe) */
+(function () {
+  "use strict";
+
+  var CHANNEL = "local-artifacts:v1";
+  var bootstrapEl = document.getElementById("la-bootstrap");
+  var bootstrap = {};
+  if (bootstrapEl) {
+    try {
+      bootstrap = JSON.parse(bootstrapEl.textContent || "{}");
+    } catch (_err) {
+      bootstrap = {};
+    }
+    if (bootstrapEl.parentNode) {
+      bootstrapEl.parentNode.removeChild(bootstrapEl);
+    }
+  }
+
+  // Keep nonces strictly inside private closure scope.
+  var frameNonce = String(bootstrap.frameNonce || "");
+  var hostNonce = String(bootstrap.hostNonce || "");
+  var parentOrigin = String(bootstrap.parentOrigin || "");
+  var rawMeta = bootstrap.meta && typeof bootstrap.meta === "object" ? bootstrap.meta : {};
+
+  var meta = Object.freeze({
+    artifactId: String(rawMeta.artifactId || ""),
+    version: Number(rawMeta.version || 1),
+    pushMode: String(rawMeta.pushMode || "explicit_submit"),
+    debounceMs: Number(rawMeta.debounceMs || 2000),
+    stateSchemaVersion: Number(rawMeta.stateSchemaVersion || 1),
+    sdkVersion: String(rawMeta.sdkVersion || "1.0.0"),
+    theme: rawMeta.theme === "light" ? "light" : "dark",
+  });
+
+  function deepClone(value) {
+    if (value === null || typeof value !== "object") {
+      return value;
+    }
+    if (typeof structuredClone === "function") {
+      try {
+        return structuredClone(value);
+      } catch (_err) {
+        // Fallback below for non-cloneable edge objects.
+      }
+    }
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch (_err2) {
+      return {};
+    }
+  }
+
+  function createMemoryStorage() {
+    var store = Object.create(null);
+    return {
+      get length() {
+        return Object.keys(store).length;
+      },
+      key: function (index) {
+        var keys = Object.keys(store);
+        return index >= 0 && index < keys.length ? keys[index] : null;
+      },
+      getItem: function (key) {
+        var k = String(key);
+        return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
+      },
+      setItem: function (key, value) {
+        store[String(key)] = String(value);
+      },
+      removeItem: function (key) {
+        delete store[String(key)];
+      },
+      clear: function () {
+        store = Object.create(null);
+      },
+    };
+  }
+
+  function ensureStorage(propName) {
+    var ok = false;
+    try {
+      var ref = window[propName];
+      if (ref && typeof ref.getItem === "function") {
+        ref.getItem("__la_probe__");
+        ok = true;
+      }
+    } catch (_err) {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        Object.defineProperty(window, propName, {
+          value: createMemoryStorage(),
+          configurable: true,
+          enumerable: true,
+          writable: false,
+        });
+      } catch (_err2) {
+        // Ignore if environment forbids redefining the property.
+      }
+    }
+  }
+
+  ensureStorage("localStorage");
+  ensureStorage("sessionStorage");
+
+  var currentState =
+    bootstrap.state && typeof bootstrap.state === "object" ? deepClone(bootstrap.state) : {};
+  var stateRevision = Number(rawMeta.stateRevision || 0);
+  var disposed = false;
+  var readySent = false;
+  var submitInFlight = false;
+  var lastSubmitAtMs = 0;
+  var reqCounter = 0;
+  var pending = new Map();
+
+  var hostMessageHandlers = new Set();
+  var stateChangedHandlers = new Set();
+  var beforeReloadHandlers = new Set();
+
+  function nextReqId() {
+    reqCounter += 1;
+    return "req_" + reqCounter + "_" + Date.now();
+  }
+
+  function postToHost(type, payload) {
+    if (disposed || !window.parent || window.parent === window) {
+      return;
+    }
+    var msg = Object.assign({}, payload || {}, {
+      channel: CHANNEL,
+      nonce: frameNonce,
+      type: type,
+    });
+    window.parent.postMessage(msg, parentOrigin || "*");
+  }
+
+  function requestHost(type, payload, timeoutMs) {
+    if (disposed) {
+      return Promise.reject(new Error("ArtifactBridge disposed"));
+    }
+    var reqId = nextReqId();
+    var limit = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 30000;
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        pending.delete(reqId);
+        reject(new Error("Bridge request timed out: " + type));
+      }, limit);
+      pending.set(reqId, { resolve: resolve, reject: reject, timer: timer });
+      postToHost(type, Object.assign({ reqId: reqId }, payload || {}));
+    });
+  }
+
+  function rejectAllPending(reason) {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    var err = new Error(reason || "Bridge disposed");
+    pending.forEach(function (entry) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    });
+    pending.clear();
+  }
+
+  function invokeHandlers(set, arg) {
+    var results = [];
+    set.forEach(function (fn) {
+      try {
+        results.push(fn(deepClone(arg)));
+      } catch (_err) {
+        // Isolate subscriber errors so remaining handlers still fire.
+      }
+    });
+    return results;
+  }
+
+  function applyTheme(theme) {
+    if (theme === "light" || theme === "dark") {
+      document.documentElement.setAttribute("data-theme", theme);
+    }
+  }
+
+  applyTheme(meta.theme);
+
+  window.addEventListener("message", function (event) {
+    if (disposed) {
+      return;
+    }
+    if (event.source !== window.parent) {
+      return;
+    }
+    if (!parentOrigin || event.origin !== parentOrigin) {
+      return;
+    }
+    var data = event.data;
+    if (!data || typeof data !== "object" || data.channel !== CHANNEL) {
+      return;
+    }
+    if (!hostNonce || data.hostNonce !== hostNonce) {
+      return;
+    }
+
+    var type = String(data.type || "");
+    if (type === "host.response") {
+      var entry = pending.get(data.reqId);
+      if (!entry) {
+        return;
+      }
+      pending.delete(data.reqId);
+      clearTimeout(entry.timer);
+      if (data.ok) {
+        if (typeof data.stateRevision === "number") {
+          stateRevision = data.stateRevision;
+        }
+        if (data.state && typeof data.state === "object") {
+          currentState = deepClone(data.state);
+        }
+        entry.resolve(data.result || { stateRevision: stateRevision });
+      } else {
+        var e = new Error(String(data.error || "Host rejected request"));
+        if (data.code) {
+          e.code = String(data.code);
+        }
+        entry.reject(e);
+      }
+      return;
+    }
+
+    if (type === "host.state_updated") {
+      if (data.state && typeof data.state === "object") {
+        currentState = deepClone(data.state);
+      }
+      if (typeof data.stateRevision === "number") {
+        stateRevision = data.stateRevision;
+      }
+      invokeHandlers(stateChangedHandlers, {
+        state: currentState,
+        stateRevision: stateRevision,
+        source: String(data.source || "host"),
+      });
+      return;
+    }
+
+    if (type === "host.message") {
+      invokeHandlers(hostMessageHandlers, data.payload !== undefined ? data.payload : data);
+      return;
+    }
+
+    if (type === "host.before_reload") {
+      var outcomes = invokeHandlers(beforeReloadHandlers, {
+        newVersion: Number(data.newVersion || meta.version),
+      });
+      Promise.allSettled(outcomes).then(function () {
+        postToHost("bridge.before_reload_ack", { reqId: data.reqId || "" });
+      });
+      return;
+    }
+
+    if (type === "host.theme") {
+      applyTheme(data.theme);
+      return;
+    }
+
+    if (type === "host.dispose") {
+      rejectAllPending("Frame disposed by host");
+    }
+  });
+
+  // Prevent default browser navigation on form submission while allowing
+  // author <form onsubmit="..."> handlers and native reportValidity() to run.
+  document.addEventListener(
+    "submit",
+    function (event) {
+      if (!event.defaultPrevented) {
+        event.preventDefault();
+      }
+    },
+    false
+  );
+
+  // Cleanly reject pending promises on frame teardown.
+  window.addEventListener("pagehide", function () {
+    rejectAllPending("Frame unloaded");
+  });
+  window.addEventListener("beforeunload", function () {
+    rejectAllPending("Frame unloading");
+  });
+
+  function subscribe(set, handler) {
+    if (typeof handler !== "function") {
+      throw new TypeError("Handler must be a function");
+    }
+    set.add(handler);
+    return function unsubscribe() {
+      set.delete(handler);
+    };
+  }
+
+  function applyLocalMerge(target, patch) {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return patch;
+    }
+    var next = target && typeof target === "object" && !Array.isArray(target) ? deepClone(target) : {};
+    Object.keys(patch).forEach(function (key) {
+      var val = patch[key];
+      if (val === null) {
+        delete next[key];
+      } else if (val && typeof val === "object" && !Array.isArray(val)) {
+        next[key] = applyLocalMerge(next[key], val);
+      } else {
+        next[key] = deepClone(val);
+      }
+    });
+    return next;
+  }
+
+  function emitReady() {
+    if (readySent || disposed) {
+      return;
+    }
+    readySent = true;
+    postToHost("bridge.ready", {
+      sdkVersion: meta.sdkVersion,
+      artifactId: meta.artifactId,
+      version: meta.version,
+      stateRevision: stateRevision,
+    });
+  }
+
+  var api = {
+    getState: function getState() {
+      return deepClone(currentState);
+    },
+
+    saveState: function saveState(patchOrState, opts) {
+      var options = opts && typeof opts === "object" ? opts : {};
+      var merge = options.merge !== false;
+      var body = patchOrState && typeof patchOrState === "object" ? deepClone(patchOrState) : {};
+      var prevState = deepClone(currentState);
+      var sentRevision = stateRevision;
+      if (merge) {
+        currentState = applyLocalMerge(currentState, body);
+      } else {
+        currentState = deepClone(body);
+      }
+      return requestHost("bridge.save_state", {
+        merge: merge,
+        data: body,
+        expectedRevision: sentRevision,
+      }).then(
+        function (res) {
+          var rev = typeof res.stateRevision === "number" ? res.stateRevision : stateRevision;
+          stateRevision = rev;
+          return { stateRevision: rev };
+        },
+        function (err) {
+          if (stateRevision === sentRevision) {
+            currentState = prevState;
+          }
+          throw err;
+        }
+      );
+    },
+
+    submit: function submit(action, payload, opts) {
+      var options = opts && typeof opts === "object" ? opts : {};
+      var allowConcurrent = Boolean(options.allowConcurrent);
+      var now = Date.now();
+      if (!allowConcurrent && (submitInFlight || now - lastSubmitAtMs < 350)) {
+        return Promise.reject(new Error("Submission already in progress"));
+      }
+      var nextState =
+        options.state && typeof options.state === "object" ? deepClone(options.state) : deepClone(currentState);
+      submitInFlight = true;
+      lastSubmitAtMs = now;
+      return requestHost("bridge.submit", {
+        action: String(action || "submit"),
+        payload: payload && typeof payload === "object" ? deepClone(payload) : {},
+        state: nextState,
+        expectedRevision: stateRevision,
+      }).finally(function () {
+        submitInFlight = false;
+      });
+    },
+
+    notify: function notify(message, level) {
+      postToHost("bridge.notify", {
+        message: String(message || ""),
+        level: String(level || "info"),
+      });
+    },
+
+    setDirty: function setDirty(flag) {
+      postToHost("bridge.dirty", { dirty: Boolean(flag) });
+    },
+
+    onHostMessage: function onHostMessage(handler) {
+      return subscribe(hostMessageHandlers, handler);
+    },
+
+    onStateChanged: function onStateChanged(handler) {
+      return subscribe(stateChangedHandlers, handler);
+    },
+
+    onBeforeReload: function onBeforeReload(handler) {
+      return subscribe(beforeReloadHandlers, handler);
+    },
+
+    ready: function ready() {
+      emitReady();
+    },
+
+    getMeta: function getMeta() {
+      return Object.assign({}, meta);
+    },
+  };
+
+  Object.freeze(api);
+  Object.defineProperty(window, "ArtifactBridge", {
+    value: api,
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", emitReady, { once: true });
+  } else {
+    emitReady();
+  }
+})();

@@ -1,5 +1,236 @@
 # local-artifacts
 
-Self-hosted interactive HTML artifact server with a zero-LLM push bridge for Antigravity, Hermes, and Codex.
+Self-hosted interactive HTML artifact server with a **zero-LLM push bridge** for **Antigravity**, **Hermes**, and **Codex**.
 
-*(Full documentation is being generated during the initial build.)*
+Agents publish rich, mobile-friendly HTML artifacts (dashboards, forms, approval checklists, charts, diagrams) over HTTPS, and user submissions push directly back into the originating agent session over an outbound WebSocket bridge — **zero background polling and zero idle LLM token burn** (agent turns still execute normally when woken by a submission).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser["Phone / Desktop Browser"]
+        UI["Host Shell (Hub / SSE)"]
+        Frame["Sandboxed iframe (srcdoc, null origin)"]
+        UI <-->|"postMessage + nonces"| Frame
+    end
+
+    subgraph Server["Self-Hosted Server (127.0.0.1:8195)"]
+        TS["tailscale serve (HTTPS, zero Funnel)"]
+        API["FastAPI + SSE + WS Hub"]
+        DB["SQLite WAL (outbox + state + leases)"]
+        TS --> API
+        API <--> DB
+    end
+
+    subgraph Client["Workstation (Outbound WS only)"]
+        Bridge["local-artifacts-bridge (OS service)"]
+        Ledger["Local SQLite Ledger (dedup + reconcile)"]
+        Harnesses["Antigravity / Hermes / Codex CLI"]
+        MCP["local-artifacts-mcp / CLI"]
+        Bridge <--> Ledger
+        Bridge --> Harnesses
+        Harnesses --> MCP
+    end
+
+    UI <-->|"HTTPS + SSE"| TS
+    Bridge <-->|"WSS /api/v1/bridge/ws"| TS
+    MCP -->|"HTTPS + Bearer token"| TS
+```
+
+## Security Model & Sandbox Trust Boundary
+
+- **Opaque `null`-origin iframe:** Every artifact renders inside `<iframe sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer">` (never `allow-same-origin`). Author JavaScript cannot read host cookies, CSRF tokens, `localStorage`, or reach the server API directly.
+- **Strict CSP & parent inheritance:** Artifacts receive a strict `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'`, `connect-src 'none'`, `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, vendored assets only from `<public_origin>/vendor/`). Because `srcdoc` frames inherit parent CSP, the host shell allows `'unsafe-inline'` for child scripts/styles while locking down `connect-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, and `form-action 'self'`.
+- **Host submit confirmation:** Untrusted iframe JS can call `ArtifactBridge.submit(...)`. In `explicit_submit` mode, the host chrome renders a trusted submit confirmation bar (with an optional per-session auto-confirm toggle). `debounced_live` mode displays a visible live-sync indicator.
+- **Scoped credentials:** Separate CSPRNG secrets isolate `agent`, `admin`, `browser` (`bearer_only` mode), and per-client `bridge` tokens (stored SHA-256 hashed in `bridge_clients`, never shared with browsers).
+- **CSRF & origin enforcement:** Browser mutations require `Origin == public_origin`, `Sec-Fetch-Site: same-origin` (when sent), and HMAC-verified `X-Artifact-CSRF`.
+- **Tailscale Serve only (zero Funnel):** `tailscale_header` mode trusts `Tailscale-User-Login` strictly behind loopback-bound `tailscale serve` (optional allowlist via `LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS`, e.g., `alice@example.com`). Public Tailscale Funnel is never enabled.
+- **At-least-once delivery & local ledger:** The bridge records each `delivery_id` in its local SQLite ledger (`invoking` is persisted **before** spawning any harness subprocess) and reconciles uncertain deliveries via `GET /api/v1/events/{event_id}` instead of blindly double-waking agents.
+- **Subprocess wake policy:** Unattended fallbacks (`allow_new_session_fallback`, `allow_unattended_exec`) default to `false` and validate `allowed_cwds`, `allowed_profiles`, and `allowed_projects` locally before running.
+
+## Quickstart: Server
+
+### Option A — Linux systemd + Tailscale Serve (Recommended)
+
+Run from a checkout on your always-on Linux host:
+
+```bash
+sudo ./scripts/install-server.sh \
+  --configure-tailscale \
+  --client-id workstation-1
+```
+
+Preview changes first without touching the system:
+
+```bash
+./scripts/install-server.sh --configure-tailscale --dry-run
+```
+
+What `install-server.sh` does:
+1. Creates a dedicated system user (`local-artifacts`) and Python 3.11+ virtualenv under `/opt/local-artifacts/.venv`.
+2. Installs `.[server]` and runs `scripts/bundle_vendor.py --verify` (strictly offline).
+3. Generates `/etc/local-artifacts/server.env` (`chmod 600`, owned by the service user) with separate CSPRNG secrets if absent — never printed to logs or world-readable files.
+4. Installs and starts `local-artifacts-server.service` hardened with `StateDirectory=local-artifacts`, `NoNewPrivileges=true`, `PrivateTmp=true`, and `ProtectSystem=strict`.
+5. Inspects `tailscale serve status --json` before configuring `tailscale serve --bg --https=443 http://127.0.0.1:8195`. If port `443` is already occupied, it **refuses to overwrite** and suggests `--tailscale-https-port 8443`. It never runs `tailscale funnel`.
+
+### Option B — Docker Compose
+
+```bash
+cp .env.example .env
+# Fill in LOCAL_ARTIFACTS_PUBLIC_BASE_URL and generated tokens in .env
+docker compose up -d --build
+```
+
+Inside the container's isolated network namespace, `docker-compose.yml` sets `LOCAL_ARTIFACTS_BIND_HOST=0.0.0.0` and `LOCAL_ARTIFACTS_ALLOW_PROXY_BIND=true`, while publishing strictly to host loopback (`127.0.0.1:8195:8195`). Persistent SQLite WAL data is stored in the `artifacts_data` named volume mounted at `/data`.
+
+Put Tailscale Serve on the host in front of `127.0.0.1:8195`:
+
+```bash
+tailscale serve --bg --https=443 http://127.0.0.1:8195
+```
+
+> **Optional Tailscale sidecar:** `docker-compose.yml` includes a commented `tailscale` service block. If you prefer keeping Tailscale inside Compose, uncomment `tailscale` and `tailscale_state`, mount a Tailscale serve config pointing to `http://local-artifacts:8195`, attach both containers to the same Compose network (or use `network_mode: service:tailscale`), and remove the host `ports:` binding.
+
+## Quickstart: Client Workstation
+
+Install with bridge and MCP extras:
+
+```bash
+pip install ".[bridge,mcp]"
+```
+
+Configure the client securely (tokens read via stdin or hidden prompt — never pass secrets in command history):
+
+```bash
+local-artifacts setup \
+  --url https://your-server.your-tailnet.ts.net \
+  --client-id workstation-1 \
+  --token-stdin \
+  --bridge-token-stdin
+```
+
+Install MCP server configs and skills for your harnesses (Antigravity, Hermes, Codex):
+
+```bash
+local-artifacts install-harness
+```
+
+Register and start the OS-native push bridge background service (Windows Scheduled Task via `pythonw.exe`, macOS LaunchAgent, or Linux `systemd --user`):
+
+```bash
+local-artifacts install-bridge --start
+```
+
+Verify connectivity, bridge health, and harness discovery:
+
+```bash
+local-artifacts doctor
+```
+
+## Artifact Authoring Guide
+
+Artifacts are standalone HTML documents or fragments communicating with the host shell via `window.ArtifactBridge`:
+
+```html
+<!doctype html>
+<html lang="en">
+<body>
+  <main class="la-card">
+    <h2>Deploy Approval</h2>
+    <textarea id="notes" placeholder="Optional notes..."></textarea>
+    <button id="approve">Approve</button>
+  </main>
+  <script src="/vendor/chart.umd.min.js"></script>
+  <script>
+    const bridge = window.ArtifactBridge;
+    const initial = bridge.getState();
+    const notes = document.getElementById("notes");
+    notes.value = initial.notes || "";
+
+    notes.addEventListener("input", () => {
+      bridge.setDirty(true);
+      bridge.saveState({ notes: notes.value }); // merge PATCH by default
+    });
+
+    document.getElementById("approve").addEventListener("click", () => {
+      bridge.submit("approve", { notes: notes.value });
+    });
+
+    bridge.onHostMessage((msg) => {
+      if (msg.type === "reply") bridge.notify("Agent replied: " + msg.text, "success");
+    });
+
+    bridge.ready();
+  </script>
+</body>
+</html>
+```
+
+### Key SDK Methods
+
+- `getState()` — Synchronous deep clone of the current persisted state.
+- `saveState(patchOrState, { merge: true })` — Saves draft state (`PATCH` RFC 7396 when `merge: true`, full `PUT` replace when `merge: false`).
+- `submit(action, payload?, { state?, allowConcurrent? })` — Sends an interactive event back to the bound agent session.
+- `notify(message, level?)` — Displays a toast inside the host chrome.
+- `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input.
+- `onHostMessage(fn)` / `onStateChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
+- `ready()` / `getMeta()` — Signals readiness and exposes metadata (`artifactId`, `version`, `pushMode`, `debounceMs`, `sdkVersion`).
+
+### Push Modes
+
+- **`explicit_submit` (default):** State saves silently; the agent wakes only when the user submits (and confirms in host chrome).
+- **`debounced_live`:** Draft saves schedule a trailing-edge server-side debounce timer (`500`–`30000` ms) that coalesces rapid edits before waking the agent.
+
+### Vendored Libraries & CSP
+
+External CDNs and `fetch()` are blocked inside artifacts. Reference built-in vendored libraries using `/vendor/...` (automatically rewritten to content-addressed URLs):
+
+- `chartjs` — Charts (`Chart`)
+- `marked` — Markdown rendering (`marked`)
+- `mermaid` — Diagrams (`mermaid`)
+- `lucide` — Icons (`lucide`)
+
+## Operations
+
+### Online Backup
+
+Create a consistent SQLite backup while the server is running:
+
+```bash
+local-artifacts-server --backup /var/lib/local-artifacts/backups/artifacts-$(date +%Y%m%d).db
+```
+
+### Retention & Maintenance
+
+The server runs hourly retention pruning controlled by environment variables (see [`.env.example`](.env.example)):
+
+- `LOCAL_ARTIFACTS_RETENTION_DELIVERIES_DAYS` (default: `14`)
+- `LOCAL_ARTIFACTS_RETENTION_CHANGELOG_DAYS` (default: `7`)
+- `LOCAL_ARTIFACTS_RETENTION_LIVE_EVENTS_DAYS` (default: `3`)
+
+### Troubleshooting
+
+- Run `local-artifacts doctor` on the workstation to verify `/api/v1/health`, local bridge health (`127.0.0.1:8196/health`), and harness binary discovery.
+- On Linux server: `journalctl -u local-artifacts-server -f`
+- On Linux bridge: `journalctl --user -u local-artifacts-bridge -f`
+- On macOS/Windows bridge: inspect logs under your OS state directory (`logs/bridge.log`).
+
+### Uninstall
+
+**Server (preserves data):**
+
+```bash
+sudo ./scripts/install-server.sh --uninstall
+```
+
+This disables and removes `local-artifacts-server.service` while **preserving** `/var/lib/local-artifacts` and `/etc/local-artifacts/server.env`.
+
+**Bridge service:**
+
+```bash
+local-artifacts install-bridge --uninstall
+```
+
+## License
+
+Released under the [MIT License](LICENSE).
