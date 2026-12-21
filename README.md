@@ -45,7 +45,7 @@ flowchart LR
 - **Scoped credentials:** Separate CSPRNG secrets isolate `agent`, `admin`, `browser` (generated and used only in `bearer_only` mode; disabled in `tailscale_header` mode), and per-client `bridge` tokens (stored SHA-256 hashed in `bridge_clients`, never shared with browsers).
 - **CSRF & origin enforcement:** Browser mutations require `Origin == public_origin`, `Sec-Fetch-Site: same-origin` (when sent), and HMAC-verified `X-Artifact-CSRF`.
 - **Tailscale Serve only (zero Funnel):** `tailscale_header` mode trusts `Tailscale-User-Login` strictly behind loopback-bound `tailscale serve` (optional allowlist via `LOCAL_ARTIFACTS_ALLOWED_TAILSCALE_USERS`, e.g., `alice@example.com`). Public Tailscale Funnel is never enabled.
-- **At-least-once delivery & local ledger:** The bridge records each `delivery_id` in its local SQLite ledger (`invoking` is persisted **before** spawning any harness subprocess) and reconciles uncertain deliveries via `GET /api/v1/events/{event_id}` instead of blindly double-waking agents.
+- **At-least-once delivery & local ledger:** The bridge records each `delivery_id` in its local SQLite ledger (`invoking` is persisted **before** spawning any harness subprocess) and reconciles uncertain deliveries via the bridge-scoped `GET /api/v1/bridge/events/{event_id}` endpoint instead of blindly double-waking agents. Artifacts sharing `(client_id, harness, profile, session_id)` share one `session_bindings` row for per-session FIFO ordering and lineage rotation.
 - **Subprocess wake policy:** Unattended fallbacks (`allow_new_session_fallback`, `allow_unattended_exec`) default to `false` and validate `allowed_cwds`, `allowed_profiles`, and `allowed_projects` locally before running.
 
 ## Quickstart: Server

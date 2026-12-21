@@ -278,10 +278,10 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
             raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, "Invalid JSON body.") from exc
         if not isinstance(data, dict):
             raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, "JSON body must be an object.")
+        client_ip = request.client.host if request.client else "unknown"
+        login_rate_limiter.check(f"login:{client_ip}")
         token = str(data.get("token", ""))
         if not config.browser_token or not constant_time_equals(token, config.browser_token):
-            client_ip = request.client.host if request.client else "unknown"
-            login_rate_limiter.check(f"login_fail:{client_ip}")
             raise LocalArtifactsError(ErrorCode.UNAUTHORIZED, "Invalid browser token.")
 
         cookie_val = issue_browser_session_cookie(config, clock=deps.clock)
@@ -749,11 +749,8 @@ def create_browser_router(deps: BrowserDeps) -> APIRouter:
                 while True:
                     if await request.is_disconnected():
                         break
-                    if getattr(queue, "_overflowed", False):
-                        try:
-                            queue._overflowed = False  # type: ignore[attr-defined]
-                        except AttributeError:
-                            pass
+                    pop_overflowed = getattr(deps.pubsub, "pop_overflowed", None)
+                    if callable(pop_overflowed) and pop_overflowed(queue):
                         current_cursor = await deps.changelog.current_cursor()
                         last_seq = max(last_seq, current_cursor)
                         yield _format_sse(

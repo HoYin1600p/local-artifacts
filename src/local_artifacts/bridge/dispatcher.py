@@ -74,11 +74,20 @@ class DeliveryDispatcher:
     def active_lease_count(self) -> int:
         return len(self._active_leases)
 
+    @staticmethod
+    def _is_usable_binary(adapter: WakeAdapter) -> bool:
+        path = adapter.probe_binary()
+        if path is None:
+            return False
+        from local_artifacts.bridge.discovery import is_batch_shim
+
+        return not is_batch_shim(path)
+
     def available_harnesses(self) -> list[Harness]:
-        return [h for h, adapter in self._adapters.items() if adapter.probe_binary() is not None]
+        return [h for h, adapter in self._adapters.items() if self._is_usable_binary(adapter)]
 
     def adapter_availability(self) -> dict[str, bool]:
-        return {h.value: (adapter.probe_binary() is not None) for h, adapter in self._adapters.items()}
+        return {h.value: self._is_usable_binary(adapter) for h, adapter in self._adapters.items()}
 
     def _acquire_binding_lock(self, binding_id: str) -> asyncio.Lock:
         lock = self._binding_locks.get(binding_id)

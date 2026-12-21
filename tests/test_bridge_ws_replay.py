@@ -806,3 +806,31 @@ async def test_missing_adapter_nacks_non_retryable(tmp_path: Path) -> None:
         assert "adapter_unavailable" in nacks[0]["error"]
     finally:
         await store.close()
+
+
+async def test_dispatcher_excludes_batch_shim_only_harness(tmp_path: Path) -> None:
+    store = BridgeStateStore(tmp_path / "bridge_state.db")
+    await store.open()
+    try:
+        async def _noop(*_: Any, **__: Any) -> bool:
+            return True
+
+        async def _reconcile(_: str) -> tuple[bool, dict[str, Any] | None, str]:
+            return False, None, ""
+
+        disp = DeliveryDispatcher(
+            state_store=store,
+            adapters={
+                Harness.CODEX: FakeWakeAdapter(Harness.CODEX, binary="/opt/npm/codex.cmd"),
+                Harness.HERMES: FakeWakeAdapter(Harness.HERMES, binary="/usr/local/bin/hermes"),
+            },
+            policy=BridgePolicy(),
+            send_ack=_noop,
+            send_nack=_noop,
+            send_heartbeat=_noop,
+            reconcile_event=_reconcile,
+        )
+        assert disp.available_harnesses() == [Harness.HERMES]
+        assert disp.adapter_availability() == {"codex": False, "hermes": True}
+    finally:
+        await store.close()
