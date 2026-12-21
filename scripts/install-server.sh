@@ -583,7 +583,7 @@ chown -R "root:${SERVICE_GROUP}" "${VENV_DIR}"
 chmod -R g+rX,o-w "${VENV_DIR}"
 
 # Verify service user can actually execute the server entrypoint before enabling unit
-su -s /bin/sh "${SERVICE_USER}" -c 'test -x "$1"' -- "${VENV_DIR}/bin/local-artifacts-server" \
+su -s /bin/sh "${SERVICE_USER}" -c 'test -x "$1"' -- _ "${VENV_DIR}/bin/local-artifacts-server" \
     || die "Service user '${SERVICE_USER}' cannot execute ${VENV_DIR}/bin/local-artifacts-server (check parent directory permissions)."
 
 # 3. Verify vendored assets offline (never hits the network)
