@@ -13,7 +13,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape as xml_escape
 
 from local_artifacts.core.config import (
     default_client_config_path,
@@ -40,12 +39,23 @@ def load_deploy_template(rel_path: str) -> str:
     return resource.read_text(encoding="utf-8")
 
 
+def _xml_escape(value: str) -> str:
+    """Escape XML special characters for safe interpolation into plist text nodes."""
+    return (
+        value.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
 def _render_placeholders(template: str, mapping: dict[str, str], *, xml_escape_values: bool = False) -> str:
     rendered = template
     for key, raw_value in mapping.items():
         value = _validate_single_line(key, raw_value)
         if xml_escape_values:
-            value = xml_escape(value, entities={'"': "&quot;", "'": "&apos;"})
+            value = _xml_escape(value)
         rendered = rendered.replace(f"@{key}@", value)
     return rendered
 

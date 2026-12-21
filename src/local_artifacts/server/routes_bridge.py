@@ -256,6 +256,218 @@ async def _send_error_and_close(
         pass
 
 
+async def _authenticate_and_hello(
+    websocket: WebSocket,
+    db: ArtifactDatabase,
+) -> tuple[str, BridgeHelloFrame] | None:
+    authenticated_client_id = await authenticate_bridge_websocket(websocket, db)
+    if not authenticated_client_id:
+        await _send_error_and_close(
+            websocket,
+            code=ErrorCode.UNAUTHORIZED,
+            message="Invalid or missing bridge bearer token.",
+            close_code=4401,
+            reason="unauthorized",
+        )
+        return None
+
+    # Require bridge.hello as the first frame
+    try:
+        raw_hello = await asyncio.wait_for(websocket.receive_json(), timeout=15.0)
+        hello = BridgeHelloFrame.model_validate(raw_hello)
+    except TimeoutError:
+        await _send_error_and_close(
+            websocket,
+            code=ErrorCode.INVALID_REQUEST,
+            message="Timed out waiting for bridge.hello.",
+            close_code=4408,
+            reason="hello_timeout",
+        )
+        return None
+    except (ValidationError, ValueError) as exc:
+        await _send_error_and_close(
+            websocket,
+            code=ErrorCode.INVALID_REQUEST,
+            message=f"Invalid bridge.hello frame: {exc}",
+            close_code=1008,
+            reason="invalid_hello",
+        )
+        return None
+    except WebSocketDisconnect:
+        return None
+
+    if hello.protocol_version != PROTOCOL_VERSION:
+        await _send_error_and_close(
+            websocket,
+            code=ErrorCode.INVALID_REQUEST,
+            message=f"Unsupported protocol_version={hello.protocol_version}; expected {PROTOCOL_VERSION}.",
+            close_code=1008,
+            reason="protocol_mismatch",
+            req_id=hello.req_id,
+        )
+        return None
+
+    # Never trust hello.client_id over the authenticated credential.
+    if hello.client_id != authenticated_client_id:
+        await _send_error_and_close(
+            websocket,
+            code=ErrorCode.CLIENT_ID_CONFLICT,
+            message=(
+                f"hello.client_id {hello.client_id!r} does not match authenticated "
+                f"bridge credential {authenticated_client_id!r}."
+            ),
+            close_code=4409,
+            reason="client_id_conflict",
+            req_id=hello.req_id,
+        )
+        return None
+
+    # Re-check token revocation right before registering in case credentials changed during hello.
+    recheck_client_id = await authenticate_bridge_websocket(websocket, db)
+    if recheck_client_id != authenticated_client_id:
+        await _send_error_and_close(
+            websocket,
+            code=ErrorCode.UNAUTHORIZED,
+            message="Bridge credential was revoked or rotated during handshake.",
+            close_code=4401,
+            reason="unauthorized",
+            req_id=hello.req_id,
+        )
+        return None
+
+    return authenticated_client_id, hello
+
+
+async def _handle_heartbeat_frame(
+    raw: dict[str, Any],
+    authenticated_client_id: str,
+    db: ArtifactDatabase,
+) -> Any:
+    hb = DeliveryHeartbeatFrame.model_validate(raw)
+    res = await db.heartbeat_delivery(hb.delivery_id, authenticated_client_id, hb.lease_id)
+    if res.ok and res.lease_expires_at_ms is not None:
+        return DeliveryHeartbeatOkFrame(
+            delivery_id=hb.delivery_id,
+            lease_id=hb.lease_id,
+            lease_expires_at_ms=res.lease_expires_at_ms,
+            req_id=hb.req_id,
+        )
+    return DeliveryLeaseLostFrame(
+        delivery_id=hb.delivery_id,
+        lease_id=hb.lease_id,
+        reason=res.reason,
+        req_id=hb.req_id,
+    )
+
+
+async def _handle_ack_frame(
+    raw: dict[str, Any],
+    authenticated_client_id: str,
+    db: ArtifactDatabase,
+    event_bus: InMemoryEventBus,
+) -> Any:
+    ack = DeliveryAckFrame.model_validate(raw)
+    res = await db.ack_delivery(
+        ack.delivery_id,
+        authenticated_client_id,
+        ack.lease_id,
+        resolved_session_id=ack.resolved_session_id,
+        expected_binding_revision=ack.expected_binding_revision,
+        outcome=ack.outcome,
+    )
+    if res.ok:
+        event_bus.notify_scheduler()
+        return DeliveryAckOkFrame(
+            delivery_id=ack.delivery_id,
+            lease_id=ack.lease_id,
+            deduplicated=res.deduplicated,
+            binding_revision=res.binding_revision,
+            lineage_conflict=res.lineage_conflict,
+            req_id=ack.req_id,
+        )
+    return DeliveryLeaseLostFrame(
+        delivery_id=ack.delivery_id,
+        lease_id=ack.lease_id,
+        reason=res.reason,
+        req_id=ack.req_id,
+    )
+
+
+async def _handle_nack_frame(
+    raw: dict[str, Any],
+    authenticated_client_id: str,
+    db: ArtifactDatabase,
+    event_bus: InMemoryEventBus,
+) -> Any:
+    nack = DeliveryNackFrame.model_validate(raw)
+    res = await db.nack_delivery(
+        nack.delivery_id,
+        authenticated_client_id,
+        nack.lease_id,
+        retryable=nack.retryable,
+        uncertain=nack.uncertain,
+        error=nack.error,
+    )
+    if res.ok:
+        event_bus.notify_scheduler()
+        return DeliveryNackOkFrame(
+            delivery_id=nack.delivery_id,
+            lease_id=nack.lease_id,
+            status=res.status,
+            next_attempt_at_ms=res.next_attempt_at_ms,
+            req_id=nack.req_id,
+        )
+    return DeliveryLeaseLostFrame(
+        delivery_id=nack.delivery_id,
+        lease_id=nack.lease_id,
+        reason=res.reason,
+        req_id=nack.req_id,
+    )
+
+
+async def _dispatch_bridge_ws_frame(
+    raw: dict[str, Any],
+    *,
+    authenticated_client_id: str,
+    generation: int,
+    db: ArtifactDatabase,
+    registry: LiveBridgeRegistry,
+    event_bus: InMemoryEventBus,
+) -> None:
+    frame_type = raw.get("type")
+    req_id = str(raw.get("req_id") or "")
+    try:
+        if frame_type == "delivery.heartbeat":
+            reply: Any = await _handle_heartbeat_frame(raw, authenticated_client_id, db)
+        elif frame_type == "delivery.ack":
+            reply = await _handle_ack_frame(raw, authenticated_client_id, db, event_bus)
+        elif frame_type == "delivery.nack":
+            reply = await _handle_nack_frame(raw, authenticated_client_id, db, event_bus)
+        else:
+            reply = BridgeErrorFrame(
+                code=ErrorCode.INVALID_REQUEST.value,
+                message=f"Unknown frame type: {frame_type!r}",
+                req_id=req_id,
+            )
+    except (ValidationError, ValueError, TypeError) as exc:
+        reply = BridgeErrorFrame(
+            code=ErrorCode.INVALID_REQUEST.value,
+            message=str(exc),
+            req_id=req_id,
+        )
+    except LocalArtifactsError as exc:
+        reply = BridgeErrorFrame(
+            code=exc.code.value,
+            message=exc.message,
+            req_id=req_id,
+        )
+    await registry.send_frame(
+        authenticated_client_id,
+        reply.model_dump(mode="json"),
+        expected_generation=generation,
+    )
+
+
 def _make_bridge_auth_route_class(db: ArtifactDatabase) -> type[APIRoute]:
     class BridgeAuthAPIRoute(APIRoute):
         def get_route_handler(self) -> Callable[[Request], Any]:
@@ -295,80 +507,10 @@ def create_bridge_router(
     @router.websocket("/api/v1/bridge/ws")
     async def bridge_websocket(websocket: WebSocket) -> None:
         await websocket.accept()
-        authenticated_client_id = await authenticate_bridge_websocket(websocket, db)
-        if not authenticated_client_id:
-            await _send_error_and_close(
-                websocket,
-                code=ErrorCode.UNAUTHORIZED,
-                message="Invalid or missing bridge bearer token.",
-                close_code=4401,
-                reason="unauthorized",
-            )
+        handshake = await _authenticate_and_hello(websocket, db)
+        if handshake is None:
             return
-
-        # Require bridge.hello as the first frame
-        try:
-            raw_hello = await asyncio.wait_for(websocket.receive_json(), timeout=15.0)
-            hello = BridgeHelloFrame.model_validate(raw_hello)
-        except TimeoutError:
-            await _send_error_and_close(
-                websocket,
-                code=ErrorCode.INVALID_REQUEST,
-                message="Timed out waiting for bridge.hello.",
-                close_code=4408,
-                reason="hello_timeout",
-            )
-            return
-        except (ValidationError, ValueError) as exc:
-            await _send_error_and_close(
-                websocket,
-                code=ErrorCode.INVALID_REQUEST,
-                message=f"Invalid bridge.hello frame: {exc}",
-                close_code=1008,
-                reason="invalid_hello",
-            )
-            return
-        except WebSocketDisconnect:
-            return
-
-        if hello.protocol_version != PROTOCOL_VERSION:
-            await _send_error_and_close(
-                websocket,
-                code=ErrorCode.INVALID_REQUEST,
-                message=f"Unsupported protocol_version={hello.protocol_version}; expected {PROTOCOL_VERSION}.",
-                close_code=1008,
-                reason="protocol_mismatch",
-                req_id=hello.req_id,
-            )
-            return
-
-        # Never trust hello.client_id over the authenticated credential.
-        if hello.client_id != authenticated_client_id:
-            await _send_error_and_close(
-                websocket,
-                code=ErrorCode.CLIENT_ID_CONFLICT,
-                message=(
-                    f"hello.client_id {hello.client_id!r} does not match authenticated "
-                    f"bridge credential {authenticated_client_id!r}."
-                ),
-                close_code=4409,
-                reason="client_id_conflict",
-                req_id=hello.req_id,
-            )
-            return
-
-        # Re-check token revocation right before registering in case credentials changed during hello.
-        recheck_client_id = await authenticate_bridge_websocket(websocket, db)
-        if recheck_client_id != authenticated_client_id:
-            await _send_error_and_close(
-                websocket,
-                code=ErrorCode.UNAUTHORIZED,
-                message="Bridge credential was revoked or rotated during handshake.",
-                close_code=4401,
-                reason="unauthorized",
-                req_id=hello.req_id,
-            )
-            return
+        authenticated_client_id, hello = handshake
 
         # C2: Register with ready=False, wrap everything immediately in try/finally: unregister(),
         # and only expose conn to the scheduler AFTER bridge.welcome finishes sending.
@@ -427,124 +569,14 @@ def create_bridge_router(
                     )
                     continue
 
-                frame_type = raw.get("type")
-                req_id = str(raw.get("req_id") or "")
-                try:
-                    if frame_type == "delivery.heartbeat":
-                        hb = DeliveryHeartbeatFrame.model_validate(raw)
-                        res = await db.heartbeat_delivery(hb.delivery_id, authenticated_client_id, hb.lease_id)
-                        if res.ok and res.lease_expires_at_ms is not None:
-                            reply: Any = DeliveryHeartbeatOkFrame(
-                                delivery_id=hb.delivery_id,
-                                lease_id=hb.lease_id,
-                                lease_expires_at_ms=res.lease_expires_at_ms,
-                                req_id=hb.req_id,
-                            )
-                        else:
-                            reply = DeliveryLeaseLostFrame(
-                                delivery_id=hb.delivery_id,
-                                lease_id=hb.lease_id,
-                                reason=res.reason,
-                                req_id=hb.req_id,
-                            )
-                        await registry.send_frame(
-                            authenticated_client_id,
-                            reply.model_dump(mode="json"),
-                            expected_generation=conn.generation,
-                        )
-                    elif frame_type == "delivery.ack":
-                        ack = DeliveryAckFrame.model_validate(raw)
-                        res = await db.ack_delivery(
-                            ack.delivery_id,
-                            authenticated_client_id,
-                            ack.lease_id,
-                            resolved_session_id=ack.resolved_session_id,
-                            expected_binding_revision=ack.expected_binding_revision,
-                            outcome=ack.outcome,
-                        )
-                        if res.ok:
-                            reply = DeliveryAckOkFrame(
-                                delivery_id=ack.delivery_id,
-                                lease_id=ack.lease_id,
-                                deduplicated=res.deduplicated,
-                                binding_revision=res.binding_revision,
-                                lineage_conflict=res.lineage_conflict,
-                                req_id=ack.req_id,
-                            )
-                            event_bus.notify_scheduler()
-                        else:
-                            reply = DeliveryLeaseLostFrame(
-                                delivery_id=ack.delivery_id,
-                                lease_id=ack.lease_id,
-                                reason=res.reason,
-                                req_id=ack.req_id,
-                            )
-                        await registry.send_frame(
-                            authenticated_client_id,
-                            reply.model_dump(mode="json"),
-                            expected_generation=conn.generation,
-                        )
-                    elif frame_type == "delivery.nack":
-                        nack = DeliveryNackFrame.model_validate(raw)
-                        res = await db.nack_delivery(
-                            nack.delivery_id,
-                            authenticated_client_id,
-                            nack.lease_id,
-                            retryable=nack.retryable,
-                            uncertain=nack.uncertain,
-                            error=nack.error,
-                        )
-                        if res.ok:
-                            reply = DeliveryNackOkFrame(
-                                delivery_id=nack.delivery_id,
-                                lease_id=nack.lease_id,
-                                status=res.status,
-                                next_attempt_at_ms=res.next_attempt_at_ms,
-                                req_id=nack.req_id,
-                            )
-                            event_bus.notify_scheduler()
-                        else:
-                            reply = DeliveryLeaseLostFrame(
-                                delivery_id=nack.delivery_id,
-                                lease_id=nack.lease_id,
-                                reason=res.reason,
-                                req_id=nack.req_id,
-                            )
-                        await registry.send_frame(
-                            authenticated_client_id,
-                            reply.model_dump(mode="json"),
-                            expected_generation=conn.generation,
-                        )
-                    else:
-                        await registry.send_frame(
-                            authenticated_client_id,
-                            BridgeErrorFrame(
-                                code=ErrorCode.INVALID_REQUEST.value,
-                                message=f"Unknown frame type: {frame_type!r}",
-                                req_id=req_id,
-                            ).model_dump(mode="json"),
-                            expected_generation=conn.generation,
-                        )
-                except (ValidationError, ValueError, TypeError) as exc:
-                    await registry.send_frame(
-                        authenticated_client_id,
-                        BridgeErrorFrame(
-                            code=ErrorCode.INVALID_REQUEST.value,
-                            message=str(exc),
-                            req_id=req_id,
-                        ).model_dump(mode="json"),
-                        expected_generation=conn.generation,
-                    )
-                except LocalArtifactsError as exc:
-                    await registry.send_frame(
-                        authenticated_client_id,
-                        BridgeErrorFrame(
-                            code=exc.code.value,
-                            message=exc.message,
-                            req_id=req_id,
-                        ).model_dump(mode="json"),
-                        expected_generation=conn.generation,
-                    )
+                await _dispatch_bridge_ws_frame(
+                    raw,
+                    authenticated_client_id=authenticated_client_id,
+                    generation=conn.generation,
+                    db=db,
+                    registry=registry,
+                    event_bus=event_bus,
+                )
         except WebSocketDisconnect:
             pass
         finally:

@@ -302,7 +302,8 @@ class BridgeStateStore:
                 (frame.delivery_id,),
             ) as cur:
                 row = await cur.fetchone()
-            assert row is not None
+            if row is None:
+                raise RuntimeError(f"Inserted delivery missing from ledger: {frame.delivery_id}")
             return _row_to_ledger(row)
 
         return await self._run_write(_op)

@@ -164,8 +164,8 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
         )
 
     @router.get("/login", response_class=HTMLResponse)
-    async def login_page(request: Request, next: str = Query(default="/")) -> HTMLResponse:
-        safe_next = _safe_next_path(next)
+    async def login_page(request: Request, next_url: str = Query(default="/", alias="next")) -> HTMLResponse:
+        safe_next = _safe_next_path(next_url)
         tpl = _read_template("login.html")
         rendered = _render_template(
             tpl,

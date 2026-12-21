@@ -630,6 +630,155 @@ class MediaRepoMixin:
                 break
         return dirs, tmp_files, media_files, empty_dirs, next_cursor
 
+    async def _prune_expired_reservations(self, now_ms: int) -> int:
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                DELETE FROM artifact_media
+                WHERE artifact_id IN (
+                    SELECT artifact_id FROM artifact_reservations WHERE expires_at_ms <= ?
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM artifacts WHERE artifacts.artifact_id = artifact_media.artifact_id
+                )
+                """,
+                (now_ms,),
+            )
+            cur = await conn.execute(
+                "DELETE FROM artifact_reservations WHERE expires_at_ms <= ?",
+                (now_ms,),
+            )
+            return int(cur.rowcount or 0)
+
+    def _collect_prune_candidates(
+        self,
+        dirs: list[tuple[str, Path]],
+        tmp_files: list[tuple[Path, float]],
+        media_files: list[tuple[str, str, str, Path]],
+        valid_owners: set[str],
+        valid_media: dict[str, tuple[str, str]],
+        tmp_grace_sec: int,
+    ) -> tuple[list[Path], list[tuple[str, str, str, Path]], list[tuple[str, Path]]]:
+        cutoff_sec = time.time() - tmp_grace_sec
+        cand_tmps: list[Path] = []
+        for path, mtime in tmp_files:
+            if self.coordinator.is_active_staging(path):
+                continue
+            if tmp_grace_sec <= 0 or mtime <= cutoff_sec:
+                cand_tmps.append(path)
+
+        cand_files: list[tuple[str, str, str, Path]] = []
+        for aid, mid, ext, path in media_files:
+            if aid not in valid_owners:
+                continue  # Handled via orphan directory removal
+            db_entry = valid_media.get(mid)
+            if db_entry is None or db_entry != (aid, ext):
+                cand_files.append((aid, mid, ext, path))
+
+        cand_orphan_dirs: list[tuple[str, Path]] = [
+            (aid, path) for aid, path in dirs if aid not in valid_owners
+        ]
+        return cand_tmps, cand_files, cand_orphan_dirs
+
+    async def _remove_stale_tmps(
+        self,
+        cand_tmps: list[Path],
+        tmp_grace_sec: int,
+        fresh_cutoff_sec: float,
+    ) -> int:
+        removed = 0
+        for path in cand_tmps:
+            if self.coordinator.is_active_staging(path):
+                continue
+            try:
+                st = await asyncio.to_thread(path.stat)
+            except OSError:
+                continue
+            if (
+                tmp_grace_sec <= 0 or st.st_mtime <= fresh_cutoff_sec
+            ) and await self.coordinator.remove_file_safe(path):
+                removed += 1
+        return removed
+
+    async def _remove_orphan_files(
+        self,
+        cand_files: list[tuple[str, str, str, Path]],
+        fresh_owners: set[str],
+        fresh_media: dict[str, tuple[str, str]],
+    ) -> int:
+        removed = 0
+        for aid, mid, ext, path in cand_files:
+            if self.coordinator.is_active_staging(path):
+                continue
+            if aid not in fresh_owners:
+                continue
+            if fresh_media.get(mid) == (aid, ext):
+                continue
+            if await self.coordinator.remove_file_safe(path):
+                removed += 1
+        return removed
+
+    async def _remove_orphan_dirs(
+        self,
+        cand_orphan_dirs: list[tuple[str, Path]],
+        fresh_owners: set[str],
+    ) -> int:
+        removed = 0
+        for aid, path in cand_orphan_dirs:
+            if aid in fresh_owners:
+                continue
+            # Never remove a directory containing an active staging upload.
+            if self.coordinator.has_active_staging_under(path):
+                continue
+            if await self.coordinator.remove_artifact_dir_safe(aid):
+                removed += 1
+        return removed
+
+    async def _remove_empty_dirs(
+        self,
+        empty_dirs: list[Path],
+        orphan_dir_names: set[str],
+    ) -> int:
+        removed = 0
+        for path in empty_dirs:
+            if path.name in orphan_dir_names:
+                continue
+            if self.coordinator.has_active_staging_under(path):
+                continue
+            if await self.coordinator.rmdir_if_empty_safe(path):
+                removed += 1
+        return removed
+
+    async def _apply_prune_candidates(
+        self,
+        cand_tmps: list[Path],
+        cand_files: list[tuple[str, str, str, Path]],
+        cand_orphan_dirs: list[tuple[str, Path]],
+        empty_dirs: list[Path],
+        tmp_grace_sec: int,
+    ) -> tuple[int, int, int]:
+        # Recheck all destructive candidates under coordinator.lock() with a fresh DB snapshot (P0 #1).
+        async with self.coordinator.lock():
+            fresh_now_ms = self.clock.now_ms()
+            fresh_cutoff_sec = time.time() - tmp_grace_sec
+            recheck_art_ids = {aid for aid, _p in cand_orphan_dirs} | {
+                aid for aid, _mid, _ext, _p in cand_files
+            }
+            recheck_media_ids = {
+                mid for _aid, mid, _ext, _p in cand_files if MEDIA_ID_RE.fullmatch(mid)
+            }
+            fresh_owners = await self._batch_existing_owners(recheck_art_ids, fresh_now_ms)
+            fresh_media = await self._batch_existing_media(recheck_media_ids)
+
+            tmp_removed = await self._remove_stale_tmps(cand_tmps, tmp_grace_sec, fresh_cutoff_sec)
+            orphan_files_removed = await self._remove_orphan_files(
+                cand_files, fresh_owners, fresh_media
+            )
+            orphan_dirs_removed = await self._remove_orphan_dirs(cand_orphan_dirs, fresh_owners)
+            orphan_dir_names = {aid for aid, _p in cand_orphan_dirs}
+            orphan_dirs_removed += await self._remove_empty_dirs(empty_dirs, orphan_dir_names)
+            return tmp_removed, orphan_files_removed, orphan_dirs_removed
+
     async def prune_media_orphans(
         self,
         *,
@@ -654,24 +803,7 @@ class MediaRepoMixin:
 
         reservations_removed = 0
         if expired_check is not None:
-            async with self._transaction() as conn:
-                await conn.execute(
-                    """
-                    DELETE FROM artifact_media
-                    WHERE artifact_id IN (
-                        SELECT artifact_id FROM artifact_reservations WHERE expires_at_ms <= ?
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM artifacts WHERE artifacts.artifact_id = artifact_media.artifact_id
-                    )
-                    """,
-                    (now_ms,),
-                )
-                cur = await conn.execute(
-                    "DELETE FROM artifact_reservations WHERE expires_at_ms <= ?",
-                    (now_ms,),
-                )
-                reservations_removed = int(cur.rowcount or 0)
+            reservations_removed = await self._prune_expired_reservations(now_ms)
 
         if not media_exists:
             return MediaPruneStats(
@@ -697,91 +829,20 @@ class MediaRepoMixin:
         valid_owners = await self._batch_existing_owners(all_art_ids, now_ms)
         valid_media = await self._batch_existing_media(all_media_ids)
 
-        cutoff_sec = time.time() - tmp_grace_sec
-        cand_tmps: list[Path] = []
-        for path, mtime in tmp_files:
-            if self.coordinator.is_active_staging(path):
-                continue
-            if tmp_grace_sec <= 0 or mtime <= cutoff_sec:
-                cand_tmps.append(path)
-
-        cand_files: list[tuple[str, str, str, Path]] = []
-        for aid, mid, ext, path in media_files:
-            if aid not in valid_owners:
-                continue  # Handled via orphan directory removal
-            db_entry = valid_media.get(mid)
-            if db_entry is None or db_entry != (aid, ext):
-                cand_files.append((aid, mid, ext, path))
-
-        cand_orphan_dirs: list[tuple[str, Path]] = [
-            (aid, path) for aid, path in dirs if aid not in valid_owners
-        ]
+        cand_tmps, cand_files, cand_orphan_dirs = self._collect_prune_candidates(
+            dirs, tmp_files, media_files, valid_owners, valid_media, tmp_grace_sec
+        )
 
         # Clean store fast exit: zero lock acquisition and zero SSD writes.
-        if not cand_tmps and not cand_files and not cand_orphan_dirs and not empty_dirs:
+        if not any((cand_tmps, cand_files, cand_orphan_dirs, empty_dirs)):
             return MediaPruneStats(
                 reservations_removed=reservations_removed,
                 deferred_retried=deferred_retried,
             )
 
-        tmp_removed = 0
-        orphan_files_removed = 0
-        orphan_dirs_removed = 0
-
-        # Recheck all destructive candidates under coordinator.lock() with a fresh DB snapshot (P0 #1).
-        async with self.coordinator.lock():
-            fresh_now_ms = self.clock.now_ms()
-            fresh_cutoff_sec = time.time() - tmp_grace_sec
-            recheck_art_ids = {aid for aid, _p in cand_orphan_dirs} | {
-                aid for aid, _mid, _ext, _p in cand_files
-            }
-            recheck_media_ids = {
-                mid for _aid, mid, _ext, _p in cand_files if MEDIA_ID_RE.fullmatch(mid)
-            }
-            fresh_owners = await self._batch_existing_owners(recheck_art_ids, fresh_now_ms)
-            fresh_media = await self._batch_existing_media(recheck_media_ids)
-
-            for path in cand_tmps:
-                if self.coordinator.is_active_staging(path):
-                    continue
-                try:
-                    st = await asyncio.to_thread(path.stat)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    continue
-                if (
-                    tmp_grace_sec <= 0 or st.st_mtime <= fresh_cutoff_sec
-                ) and await self.coordinator.remove_file_safe(path):
-                    tmp_removed += 1
-
-            for aid, mid, ext, path in cand_files:
-                if self.coordinator.is_active_staging(path):
-                    continue
-                if aid not in fresh_owners:
-                    continue
-                if fresh_media.get(mid) == (aid, ext):
-                    continue
-                if await self.coordinator.remove_file_safe(path):
-                    orphan_files_removed += 1
-
-            for aid, path in cand_orphan_dirs:
-                if aid in fresh_owners:
-                    continue
-                # Never remove a directory containing an active staging upload.
-                if self.coordinator.has_active_staging_under(path):
-                    continue
-                if await self.coordinator.remove_artifact_dir_safe(aid):
-                    orphan_dirs_removed += 1
-
-            orphan_dir_names = {aid for aid, _p in cand_orphan_dirs}
-            for path in empty_dirs:
-                if path.name in orphan_dir_names:
-                    continue
-                if self.coordinator.has_active_staging_under(path):
-                    continue
-                if await self.coordinator.rmdir_if_empty_safe(path):
-                    orphan_dirs_removed += 1
+        tmp_removed, orphan_files_removed, orphan_dirs_removed = await self._apply_prune_candidates(
+            cand_tmps, cand_files, cand_orphan_dirs, empty_dirs, tmp_grace_sec
+        )
 
         return MediaPruneStats(
             tmp_removed=tmp_removed,

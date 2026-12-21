@@ -84,23 +84,42 @@ def _open_conn(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
-def _pending_where_clause(
-    harness: str | None,
-    session_id: str | None,
-    artifact_id: str | None,
-) -> tuple[str, list[Any]]:
-    clauses = ["injected_at_ms IS NULL", "acked_at_ms IS NULL"]
-    params: list[Any] = []
-    if harness is not None and harness.strip():
-        clauses.append("harness = ?")
-        params.append(harness.strip().lower())
-    if session_id is not None and session_id.strip():
-        clauses.append("session_id = ?")
-        params.append(session_id.strip())
-    if artifact_id is not None and artifact_id.strip():
-        clauses.append("artifact_id = ?")
-        params.append(artifact_id.strip())
-    return " AND ".join(clauses), params
+_PENDING_SELECT_ONE_SQL = """
+SELECT 1 FROM session_inbox
+WHERE injected_at_ms IS NULL
+  AND acked_at_ms IS NULL
+  AND (? IS NULL OR harness = ?)
+  AND (? IS NULL OR session_id = ?)
+  AND (? IS NULL OR artifact_id = ?)
+LIMIT 1
+"""
+
+_PENDING_SELECT_ROWS_SQL = """
+SELECT * FROM session_inbox
+WHERE injected_at_ms IS NULL
+  AND acked_at_ms IS NULL
+  AND (? IS NULL OR harness = ?)
+  AND (? IS NULL OR session_id = ?)
+  AND (? IS NULL OR artifact_id = ?)
+ORDER BY created_at_ms ASC
+LIMIT ?
+"""
+
+_PENDING_COUNT_SQL = """
+SELECT COUNT(*) AS c FROM session_inbox
+WHERE injected_at_ms IS NULL
+  AND acked_at_ms IS NULL
+  AND (? IS NULL OR harness = ?)
+  AND (? IS NULL OR session_id = ?)
+  AND (? IS NULL OR artifact_id = ?)
+"""
+
+_MARK_INJECTED_SQL = """
+UPDATE session_inbox
+SET injected_at_ms = ?
+WHERE event_id = ?
+  AND injected_at_ms IS NULL
+"""
 
 
 def claim_pending_inbox_events(
@@ -129,20 +148,16 @@ def claim_pending_inbox_events(
     if not path.is_file():
         return [], 0
 
-    where_sql, params = _pending_where_clause(
-        clean_harness or None,
-        clean_session or None,
-        clean_artifact,
-    )
+    h = clean_harness or None
+    s = clean_session or None
+    a = clean_artifact
+    filter_params = (h, h, s, s, a, a)
 
     # Fast read-only probe: avoids acquiring a write lock or modifying WAL on empty turns.
     ro_conn: sqlite3.Connection | None = None
     try:
         ro_conn = _open_conn(path, readonly=True)
-        row = ro_conn.execute(
-            f"SELECT 1 FROM session_inbox WHERE {where_sql} LIMIT 1",
-            params,
-        ).fetchone()
+        row = ro_conn.execute(_PENDING_SELECT_ONE_SQL, filter_params).fetchone()
         if row is None:
             return [], 0
     except (sqlite3.Error, OSError):
@@ -160,33 +175,19 @@ def claim_pending_inbox_events(
         rw_conn.execute("BEGIN IMMEDIATE")
         try:
             rows = rw_conn.execute(
-                f"""
-                SELECT * FROM session_inbox
-                WHERE {where_sql}
-                ORDER BY created_at_ms ASC
-                LIMIT ?
-                """,
-                [*params, bounded_limit],
+                _PENDING_SELECT_ROWS_SQL,
+                (*filter_params, bounded_limit),
             ).fetchall()
             if not rows:
                 rw_conn.execute("COMMIT")
                 return [], 0
 
             event_ids = [str(r["event_id"]) for r in rows]
-            placeholders = ",".join("?" for _ in event_ids)
-            rw_conn.execute(
-                f"""
-                UPDATE session_inbox
-                SET injected_at_ms = ?
-                WHERE event_id IN ({placeholders})
-                  AND injected_at_ms IS NULL
-                """,
-                [now, *event_ids],
+            rw_conn.executemany(
+                _MARK_INJECTED_SQL,
+                [(now, eid) for eid in event_ids],
             )
-            rem_row = rw_conn.execute(
-                f"SELECT COUNT(*) AS c FROM session_inbox WHERE {where_sql}",
-                params,
-            ).fetchone()
+            rem_row = rw_conn.execute(_PENDING_COUNT_SQL, filter_params).fetchone()
             remaining = int(rem_row["c"]) if rem_row is not None else 0
             rw_conn.execute("COMMIT")
         except BaseException:

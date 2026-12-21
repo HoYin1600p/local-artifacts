@@ -109,6 +109,28 @@ def _has_conversation_not_found_warning(stderr: str, session_id: str) -> bool:
     return target in low or bool(_CONVERSATION_NOT_FOUND_RE.search(stderr))
 
 
+def _read_envelope_status_error(stdout: str) -> tuple[dict[str, Any] | None, str, str]:
+    envelope = _parse_agy_json_envelope(stdout)
+    if not envelope:
+        return None, "", ""
+    status = str(envelope.get("status") or "").strip().upper()
+    err = str(envelope.get("error") or "").strip()
+    return envelope, status, err
+
+
+def _envelope_succeeded(envelope: dict[str, Any] | None, status: str) -> bool:
+    return envelope is None or not status or status == "SUCCESS"
+
+
+def _format_failure_diag(envelope_err: str, stderr: str, stdout: str, status: str) -> str:
+    for candidate in (envelope_err, stderr, stdout):
+        if candidate:
+            return candidate
+    if status and status != "SUCCESS":
+        return f"agy status={status}"
+    return ""
+
+
 class AntigravityWakeAdapter(BaseWakeAdapter):
     """Wakes Antigravity CLI conversations directly and queues Desktop App chats for hook pickup."""
 
@@ -132,6 +154,199 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
             session_store_probe or _detect_antigravity_session_store
         )
 
+    def _validate_wake_inputs(
+        self,
+        frame: DeliveryDispatchFrame,
+    ) -> tuple[str, str, WakeResult | None]:
+        binary = self.probe_binary()
+        if not binary:
+            return (
+                "",
+                "",
+                WakeResult(
+                    outcome=WakeOutcome.REJECTED,
+                    retryable=True,
+                    diagnostic_code="binary_not_found",
+                    harness_version=self._version_str,
+                    message="Antigravity CLI binary not found",
+                ),
+            )
+
+        shim_err = self._reject_batch_shim(binary)
+        if shim_err is not None:
+            return "", "", shim_err
+
+        session_id, id_err = self._validate_arg(frame.target.session_id, field_name="session_id")
+        if id_err is not None:
+            return "", "", id_err
+
+        return binary, session_id, None
+
+    async def _run_primary_resume(
+        self,
+        binary: str,
+        session_id: str,
+        prompt_text: str,
+        timeout_sec: int,
+    ) -> tuple[WakeResult | None, bool, str]:
+        argv = [binary, "--conversation", session_id, "-p", prompt_text, "--output-format", "json"]
+        try:
+            result = await self._exec(argv, timeout_sec=timeout_sec)
+        except FileNotFoundError:
+            return (
+                WakeResult(
+                    outcome=WakeOutcome.REJECTED,
+                    retryable=True,
+                    diagnostic_code="binary_not_found",
+                    harness_version=self._version_str,
+                    message="Antigravity CLI executable disappeared",
+                ),
+                False,
+                "",
+            )
+
+        if result.timed_out:
+            return (
+                WakeResult(
+                    outcome=WakeOutcome.UNKNOWN,
+                    retryable=False,
+                    diagnostic_code="timeout",
+                    harness_version=self._version_str,
+                    message=f"Antigravity wake timed out after {timeout_sec}s",
+                ),
+                False,
+                "",
+            )
+
+        envelope, envelope_status, envelope_err = _read_envelope_status_error(result.stdout)
+        not_found_warning = _has_conversation_not_found_warning(result.stderr, session_id)
+        trajectory_missing = "trajectory not found" in f"{result.stderr}\n{envelope_err}".lower()
+        is_missing = trajectory_missing or not_found_warning
+
+        if (
+            result.returncode == 0
+            and not is_missing
+            and _envelope_succeeded(envelope, envelope_status)
+        ):
+            return (
+                WakeResult(
+                    outcome=WakeOutcome.ACCEPTED,
+                    accepted=True,
+                    diagnostic_code="ok",
+                    harness_version=self._version_str,
+                ),
+                False,
+                "",
+            )
+
+        diag_msg = _format_failure_diag(
+            envelope_err, result.stderr, result.stdout, envelope_status
+        )
+        return None, is_missing, diag_msg
+
+    def _validate_fallback_policy(
+        self,
+        fallback: dict[str, Any],
+        policy: BridgePolicy,
+    ) -> tuple[str, str | None, WakeResult | None]:
+        project_id, proj_err = self._validate_arg(
+            str(fallback.get("project_id", "")).strip(),
+            field_name="project_id",
+        )
+        if proj_err is not None:
+            return "", None, proj_err
+
+        if not is_project_allowed(project_id, policy):
+            return (
+                "",
+                None,
+                WakeResult(
+                    outcome=WakeOutcome.REJECTED,
+                    retryable=False,
+                    diagnostic_code="project_not_allowed",
+                    harness_version=self._version_str,
+                    message="Antigravity project_fallback rejected by local policy",
+                ),
+            )
+
+        fb_cwd = str(fallback.get("cwd", "")).strip()
+        resolved_fb_cwd: str | None = None
+        if fb_cwd or policy.allowed_cwds:
+            resolved_fb_cwd = resolve_allowed_cwd(fb_cwd, policy)
+            if resolved_fb_cwd is None:
+                return (
+                    "",
+                    None,
+                    WakeResult(
+                        outcome=WakeOutcome.REJECTED,
+                        retryable=False,
+                        diagnostic_code="cwd_not_allowed",
+                        harness_version=self._version_str,
+                        message="Antigravity fallback cwd rejected by local policy",
+                    ),
+                )
+
+        return project_id, resolved_fb_cwd, None
+
+    async def _run_project_fallback(
+        self,
+        binary: str,
+        prompt_text: str,
+        fallback: dict[str, Any],
+        policy: BridgePolicy,
+        timeout_sec: int,
+    ) -> WakeResult:
+        project_id, resolved_fb_cwd, policy_err = self._validate_fallback_policy(fallback, policy)
+        if policy_err is not None:
+            return policy_err
+
+        fb_argv = [binary, "--project", project_id, "-p", prompt_text, "--output-format", "json"]
+        try:
+            fb_result = await self._exec(
+                fb_argv,
+                cwd=resolved_fb_cwd,
+                timeout_sec=timeout_sec,
+            )
+        except FileNotFoundError:
+            return WakeResult(
+                outcome=WakeOutcome.REJECTED,
+                retryable=True,
+                diagnostic_code="binary_not_found",
+                harness_version=self._version_str,
+                message="Antigravity CLI executable disappeared during fallback",
+            )
+
+        if fb_result.timed_out:
+            return WakeResult(
+                outcome=WakeOutcome.UNKNOWN,
+                retryable=False,
+                diagnostic_code="timeout",
+                harness_version=self._version_str,
+                message=f"Antigravity project fallback timed out after {timeout_sec}s",
+            )
+
+        fb_envelope, fb_status, fb_err = _read_envelope_status_error(fb_result.stdout)
+        if fb_result.returncode == 0 and _envelope_succeeded(fb_envelope, fb_status):
+            new_cid = self._validate_resolved_session_id(
+                _extract_envelope_conversation_id(fb_envelope)
+                or _extract_structured_conversation_id(fb_result.stderr)
+            )
+            return WakeResult(
+                outcome=WakeOutcome.ACCEPTED,
+                accepted=True,
+                resolved_session_id=new_cid,
+                diagnostic_code="project_fallback_ok",
+                harness_version=self._version_str,
+            )
+
+        return WakeResult(
+            outcome=WakeOutcome.REJECTED,
+            retryable=False,
+            diagnostic_code="fallback_failed",
+            harness_version=self._version_str,
+            message=_format_failure_diag(fb_err, fb_result.stderr, fb_result.stdout, "")[:300],
+        )
+
     async def wake(
         self,
         frame: DeliveryDispatchFrame,
@@ -140,23 +355,9 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
         *,
         timeout_sec: int,
     ) -> WakeResult:
-        binary = self.probe_binary()
-        if not binary:
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=True,
-                diagnostic_code="binary_not_found",
-                harness_version=self._version_str,
-                message="Antigravity CLI binary not found",
-            )
-
-        shim_err = self._reject_batch_shim(binary)
-        if shim_err is not None:
-            return shim_err
-
-        session_id, id_err = self._validate_arg(frame.target.session_id, field_name="session_id")
-        if id_err is not None:
-            return id_err
+        binary, session_id, input_err = self._validate_wake_inputs(frame)
+        if input_err is not None:
+            return input_err
 
         fallback = frame.target.fallback_target or {}
         on_closed = str(fallback.get("on_closed", "notify_only"))
@@ -174,124 +375,25 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
                 message="Queued in local session inbox for Antigravity Desktop hook pickup",
             )
 
-        argv = [binary, "--conversation", session_id, "-p", prompt_text, "--output-format", "json"]
-        try:
-            result = await self._exec(argv, timeout_sec=timeout_sec)
-        except FileNotFoundError:
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=True,
-                diagnostic_code="binary_not_found",
-                harness_version=self._version_str,
-                message="Antigravity CLI executable disappeared",
-            )
-
-        if result.timed_out:
-            return WakeResult(
-                outcome=WakeOutcome.UNKNOWN,
-                retryable=False,
-                diagnostic_code="timeout",
-                harness_version=self._version_str,
-                message=f"Antigravity wake timed out after {timeout_sec}s",
-            )
-
-        envelope = _parse_agy_json_envelope(result.stdout)
-        envelope_status = str(envelope.get("status") or "").strip().upper() if envelope else ""
-        envelope_err = str(envelope.get("error") or "").strip() if envelope else ""
-        not_found_warning = _has_conversation_not_found_warning(result.stderr, session_id)
-        trajectory_missing = "trajectory not found" in f"{result.stderr}\n{envelope_err}".lower()
-
-        if (
-            result.returncode == 0
-            and not not_found_warning
-            and not trajectory_missing
-            and (envelope is None or not envelope_status or envelope_status == "SUCCESS")
-        ):
-            return WakeResult(
-                outcome=WakeOutcome.ACCEPTED,
-                accepted=True,
-                diagnostic_code="ok",
-                harness_version=self._version_str,
-            )
+        primary_result, is_missing, diag_msg = await self._run_primary_resume(
+            binary,
+            session_id,
+            prompt_text,
+            timeout_sec,
+        )
+        if primary_result is not None:
+            return primary_result
 
         if allow_proj_fb:
-            project_id, proj_err = self._validate_arg(
-                str(fallback.get("project_id", "")).strip(),
-                field_name="project_id",
-            )
-            if proj_err is not None:
-                return proj_err
-            fb_cwd = str(fallback.get("cwd", "")).strip()
-            if not is_project_allowed(project_id, policy):
-                return WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=False,
-                    diagnostic_code="project_not_allowed",
-                    harness_version=self._version_str,
-                    message="Antigravity project_fallback rejected by local policy",
-                )
-            resolved_fb_cwd: str | None = None
-            if fb_cwd or policy.allowed_cwds:
-                resolved_fb_cwd = resolve_allowed_cwd(fb_cwd, policy)
-                if resolved_fb_cwd is None:
-                    return WakeResult(
-                        outcome=WakeOutcome.REJECTED,
-                        retryable=False,
-                        diagnostic_code="cwd_not_allowed",
-                        harness_version=self._version_str,
-                        message="Antigravity fallback cwd rejected by local policy",
-                    )
-
-            fb_argv = [binary, "--project", project_id, "-p", prompt_text, "--output-format", "json"]
-            try:
-                fb_result = await self._exec(
-                    fb_argv,
-                    cwd=resolved_fb_cwd,
-                    timeout_sec=timeout_sec,
-                )
-            except FileNotFoundError:
-                return WakeResult(
-                    outcome=WakeOutcome.REJECTED,
-                    retryable=True,
-                    diagnostic_code="binary_not_found",
-                    harness_version=self._version_str,
-                    message="Antigravity CLI executable disappeared during fallback",
-                )
-
-            if fb_result.timed_out:
-                return WakeResult(
-                    outcome=WakeOutcome.UNKNOWN,
-                    retryable=False,
-                    diagnostic_code="timeout",
-                    harness_version=self._version_str,
-                    message=f"Antigravity project fallback timed out after {timeout_sec}s",
-                )
-
-            fb_envelope = _parse_agy_json_envelope(fb_result.stdout)
-            fb_status = str(fb_envelope.get("status") or "").strip().upper() if fb_envelope else ""
-            fb_err = str(fb_envelope.get("error") or "").strip() if fb_envelope else ""
-            if fb_result.returncode == 0 and (fb_envelope is None or not fb_status or fb_status == "SUCCESS"):
-                new_cid = self._validate_resolved_session_id(
-                    _extract_envelope_conversation_id(fb_envelope)
-                    or _extract_structured_conversation_id(fb_result.stderr)
-                )
-                return WakeResult(
-                    outcome=WakeOutcome.ACCEPTED,
-                    accepted=True,
-                    resolved_session_id=new_cid,
-                    diagnostic_code="project_fallback_ok",
-                    harness_version=self._version_str,
-                )
-
-            return WakeResult(
-                outcome=WakeOutcome.REJECTED,
-                retryable=False,
-                diagnostic_code="fallback_failed",
-                harness_version=self._version_str,
-                message=(fb_err or fb_result.stderr or fb_result.stdout or "")[:300],
+            return await self._run_project_fallback(
+                binary,
+                prompt_text,
+                fallback,
+                policy,
+                timeout_sec,
             )
 
-        if on_closed == "notify_only" and (trajectory_missing or not_found_warning):
+        if on_closed == "notify_only" and is_missing:
             return WakeResult(
                 outcome=WakeOutcome.QUEUED,
                 accepted=True,
@@ -300,9 +402,6 @@ class AntigravityWakeAdapter(BaseWakeAdapter):
                 message="Queued in local session inbox after conversation was not found in agy CLI",
             )
 
-        diag_msg = envelope_err or result.stderr or result.stdout or ""
-        if not diag_msg and envelope_status and envelope_status != "SUCCESS":
-            diag_msg = f"agy status={envelope_status}"
         return WakeResult(
             outcome=WakeOutcome.REJECTED,
             retryable=False,

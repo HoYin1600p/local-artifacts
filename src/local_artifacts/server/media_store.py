@@ -880,7 +880,8 @@ class MediaStore:
 
             async def _write_slice(data: bytes) -> None:
                 nonlocal inflight
-                assert fh is not None
+                if fh is None:
+                    raise RuntimeError("Staging file handle is not open")
                 task = asyncio.create_task(asyncio.to_thread(fh.write, data))
                 inflight = task
                 _res, exc, cancelled = await _wait_task_settled(task)
@@ -985,7 +986,8 @@ class MediaStore:
                         )
                     await _open_and_flush_prefix()
 
-                assert fh is not None and tmp_file_path is not None and final_file_path is not None
+                if fh is None or tmp_file_path is None or final_file_path is None:
+                    raise RuntimeError("Staging upload state was not initialized")
                 handle_to_finalize = fh
                 fh = None
                 fin_task = asyncio.create_task(

@@ -8,71 +8,55 @@
   var MEDIA_ALLOWED_EXT_RE = /\.(?:png|jpg|jpeg|webp|gif|mp4|webm|mov|mp3|wav|ogg)$/i;
   var MEDIA_ID_ONLY_RE = /^med_[0-9a-f]{16,64}$/i;
   var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+  var BLOCKED_SCHEME_RE = /^(?:javascript:|vbscript:|blob:|\/\/)/i;
+  var UNSAFE_RAW_PATH_RE = /\.\.|%2e|%2f|%5c/i;
 
-  function validateLightboxMediaUrl(rawUrl, kind, artifactId, origin) {
-    if (typeof rawUrl !== "string") {
+  function validateDataImageUrl(trimmed, normalizedKind) {
+    if (normalizedKind !== "image") {
       return "";
     }
-    var trimmed = rawUrl.trim();
-    if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || trimmed.indexOf("\\") !== -1) {
-      return "";
+    if (RASTER_DATA_URL_BASE64_RE.test(trimmed) || RASTER_DATA_URL_PLAIN_RE.test(trimmed)) {
+      return trimmed;
     }
-    var normalizedKind = kind === "video" ? "video" : "image";
-    var lower = trimmed.toLowerCase();
+    return "";
+  }
 
-    if (lower.indexOf("data:") === 0) {
-      if (normalizedKind !== "image") {
-        return "";
-      }
-      if (RASTER_DATA_URL_BASE64_RE.test(trimmed) || RASTER_DATA_URL_PLAIN_RE.test(trimmed)) {
-        return trimmed;
-      }
-      return "";
-    }
-
-    if (
-      lower.indexOf("javascript:") === 0 ||
-      lower.indexOf("vbscript:") === 0 ||
-      lower.indexOf("blob:") === 0 ||
-      trimmed.indexOf("//") === 0
-    ) {
-      return "";
-    }
-
-    if (!artifactId || typeof artifactId !== "string") {
-      return "";
-    }
+  function parseSameOriginMediaUrl(trimmed, origin) {
     var baseOrigin = "";
     try {
       baseOrigin = new URL(String(origin || "")).origin;
     } catch (_originErr) {
-      return "";
+      return null;
     }
     if (!baseOrigin || baseOrigin === "null") {
-      return "";
+      return null;
     }
 
     var parsed;
     try {
       parsed = new URL(trimmed, baseOrigin);
     } catch (_parseErr) {
-      return "";
+      return null;
     }
     if (parsed.origin !== baseOrigin) {
-      return "";
+      return null;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "";
+      return null;
     }
+    return parsed;
+  }
 
+  function isSafeMediaFilename(safeName) {
+    if (!SAFE_MEDIA_FILENAME_RE.test(safeName)) {
+      return false;
+    }
+    return MEDIA_ID_ONLY_RE.test(safeName) || MEDIA_ALLOWED_EXT_RE.test(safeName);
+  }
+
+  function validateMediaPathname(parsed, artifactId) {
     var rawPath = parsed.pathname || "";
-    var lowerPath = rawPath.toLowerCase();
-    if (
-      lowerPath.indexOf("..") !== -1 ||
-      lowerPath.indexOf("%2e") !== -1 ||
-      lowerPath.indexOf("%2f") !== -1 ||
-      lowerPath.indexOf("%5c") !== -1
-    ) {
+    if (UNSAFE_RAW_PATH_RE.test(rawPath)) {
       return "";
     }
 
@@ -98,10 +82,33 @@
       return "";
     }
     var safeName = parts[3];
-    if (!SAFE_MEDIA_FILENAME_RE.test(safeName)) {
+    return isSafeMediaFilename(safeName) ? safeName : "";
+  }
+
+  function validateLightboxMediaUrl(rawUrl, kind, artifactId, origin) {
+    if (typeof rawUrl !== "string") {
       return "";
     }
-    if (!MEDIA_ID_ONLY_RE.test(safeName) && !MEDIA_ALLOWED_EXT_RE.test(safeName)) {
+    var trimmed = rawUrl.trim();
+    if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || trimmed.indexOf("\\") !== -1) {
+      return "";
+    }
+    var normalizedKind = kind === "video" ? "video" : "image";
+    if (/^data:/i.test(trimmed)) {
+      return validateDataImageUrl(trimmed, normalizedKind);
+    }
+    if (BLOCKED_SCHEME_RE.test(trimmed)) {
+      return "";
+    }
+    if (!artifactId || typeof artifactId !== "string") {
+      return "";
+    }
+    var parsed = parseSameOriginMediaUrl(trimmed, origin);
+    if (!parsed) {
+      return "";
+    }
+    var safeName = validateMediaPathname(parsed, artifactId);
+    if (!safeName) {
       return "";
     }
 

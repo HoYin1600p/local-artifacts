@@ -716,7 +716,8 @@ def build_srcdoc_template(
     """Assemble a sandboxed ``srcdoc`` template structurally without regexes."""
     origin = origin_of(public_origin)
     safe_aid = _validated_artifact_id(artifact_id)
-    assert safe_aid is not None
+    if safe_aid is None:
+        raise ValueError("Invalid artifact_id")
     manifest = load_vendor_manifest(vendor_dir)
 
     parser = _StructuralArtifactParser(

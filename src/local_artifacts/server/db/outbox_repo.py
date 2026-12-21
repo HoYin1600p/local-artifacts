@@ -235,8 +235,8 @@ class OutboxRepoMixin:
         client_harnesses: dict[str, set[str]] | None = None,
     ) -> list[tuple[str, DeliveryDispatchFrame]]:
         """Atomically claim due FIFO-eligible deliveries up to each client's credit budget."""
-        credits = {cid: int(cnt) for cid, cnt in available_credits.items() if int(cnt) > 0}
-        if not credits:
+        client_credits = {cid: int(cnt) for cid, cnt in available_credits.items() if int(cnt) > 0}
+        if not client_credits:
             return []
 
         base_url = public_base_url or self.public_base_url
@@ -245,8 +245,8 @@ class OutboxRepoMixin:
 
         async with self._transaction() as conn:
             now_ms = self.clock.now_ms()
-            placeholders = ",".join("?" for _ in credits)
-            params: list[Any] = [now_ms, *credits.keys()]
+            placeholders = ",".join("?" for _ in client_credits)
+            params: list[Any] = [now_ms, *client_credits.keys()]
 
             # Strict per-binding FIFO and active-artifact guard (M11).
             cur = await conn.execute(
@@ -281,7 +281,7 @@ class OutboxRepoMixin:
             for row in candidates:
                 cid = row["target_client_id"]
                 bid = row["binding_id"]
-                if credits.get(cid, 0) <= 0 or bid in claimed_bindings:
+                if client_credits.get(cid, 0) <= 0 or bid in claimed_bindings:
                     continue
                 if client_harnesses is not None and cid in client_harnesses:
                     allowed_h = client_harnesses[cid]
@@ -390,7 +390,7 @@ class OutboxRepoMixin:
                         ),
                     )
                 )
-                credits[cid] -= 1
+                client_credits[cid] -= 1
                 claimed_bindings.add(bid)
 
         self._emit_entries(changes)
