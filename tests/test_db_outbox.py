@@ -868,4 +868,82 @@ async def test_archived_artifact_does_not_fifo_block_active_sibling(db: Artifact
     assert claimed[0].delivery_id == ev2.delivery_id
 
 
+async def test_5a_archived_in_flight_still_fifo_blocks_active_sibling(
+    db: ArtifactDatabase, fake_clock: FakeClock
+) -> None:
+    """5a: An in_flight delivery on an archived artifact continues to FIFO-block its binding."""
+    art1 = await _publish_interactive(db, session_id="shared-inflight", client_id="workstation-1")
+    art2 = await _publish_interactive(db, session_id="shared-inflight", client_id="workstation-1")
+    assert art1.binding_id == art2.binding_id
+
+    ev1 = await db.submit_browser_event(
+        art1.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="arch-inf-0001",
+        ),
+    )
+    claimed1 = await db.claim_next_deliveries({"workstation-1": 4})
+    assert len(claimed1) == 1
+    assert claimed1[0].delivery_id == ev1.delivery_id
+    dlv1 = await db.get_delivery(ev1.delivery_id)
+
+    # Archive art1 while ev1 is in_flight (archive must NOT supersede in_flight).
+    await db.archive_artifact(
+        art1.artifact_id,
+        archived=True,
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    assert (await db.get_delivery(ev1.delivery_id)).status == DeliveryStatus.IN_FLIGHT
+
+    # Active sibling art2 queues a new delivery on the same binding.
+    ev2 = await db.submit_browser_event(
+        art2.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 2},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="arch-inf-0002",
+        ),
+    )
+    # Claiming MUST remain blocked by archived art1's in_flight delivery.
+    assert await db.claim_next_deliveries({"workstation-1": 4}) == []
+    # Scheduler wakeup MUST be the in_flight lease expiry, NOT ev2's next_attempt_at_ms.
+    wakeup = await db.next_scheduler_wakeup_ms({"workstation-1": {Harness.HERMES.value}})
+    assert wakeup == dlv1.lease_expires_at_ms
+
+    # Once lease expires and is reclaimed to retry_scheduled, archived art1 no longer blocks art2.
+    fake_clock.advance_ms(db.lease_ttl_ms + 1)
+    reclaimed = await db.reclaim_expired_leases()
+    assert reclaimed == [ev1.delivery_id]
+    assert (await db.get_delivery(ev1.delivery_id)).status == DeliveryStatus.RETRY_SCHEDULED
+
+    claimed2 = await db.claim_next_deliveries({"workstation-1": 4})
+    assert len(claimed2) == 1
+    assert claimed2[0].delivery_id == ev2.delivery_id
+
+
+async def test_5b_revoke_unknown_bridge_client_inserts_tombstone(db: ArtifactDatabase) -> None:
+    """5b: Revoking an unknown client_id inserts a tombstone that blocks env bootstrap."""
+    assert await db.revoke_bridge_client("ghost-node") is True
+    assert await db.is_bridge_client_revoked("ghost-node") is True
+    # Repeated revoke returns False
+    assert await db.revoke_bridge_client("ghost-node") is False
+
+    # Env bootstrap must NOT resurrect tombstoned client
+    await db.bootstrap_bridge_clients({"ghost-node": "env-secret-token"})
+    assert await db.authenticate_bridge_token("env-secret-token") is None
+    assert await db.is_bridge_client_revoked("ghost-node") is True
+
+    # Explicit re-registration clears revoked_at_ms
+    cid, raw_tok = await db.register_bridge_client("ghost-node", token="fresh-token")
+    assert cid == "ghost-node"
+    assert raw_tok == "fresh-token"
+    assert await db.is_bridge_client_revoked("ghost-node") is False
+    assert await db.authenticate_bridge_token("fresh-token") == "ghost-node"
+
+
+
 

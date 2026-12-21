@@ -45,6 +45,45 @@ function Resolve-BridgePython {
     return "pythonw.exe"
 }
 
+function Wait-BridgeProcessExit {
+    param(
+        [string]$ConfigPath = "",
+        [int]$MaxAttempts = 25,
+        [int]$SleepMs = 200
+    )
+    $configNeedle = if ($ConfigPath) { [regex]::Escape($ConfigPath) } else { "" }
+    for ($attempt = 0; $attempt -lt $MaxAttempts; $attempt++) {
+        $alive = @()
+        try {
+            $procs = Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction Stop
+            if ($procs) {
+                $alive = @(
+                    $procs | Where-Object {
+                        $cmd = $_.CommandLine
+                        if (-not $cmd -or ($cmd -notmatch 'local_artifacts\.bridge\.main')) {
+                            return $false
+                        }
+                        if ($configNeedle) {
+                            return ($cmd -match $configNeedle)
+                        }
+                        return $true
+                    }
+                )
+            }
+        } catch {
+            # Restricted CIM environments may block Win32_Process queries.
+            return $true
+        }
+        if ($alive.Count -eq 0) {
+            return $true
+        }
+        if ($attempt -lt ($MaxAttempts - 1)) {
+            Start-Sleep -Milliseconds $SleepMs
+        }
+    }
+    return $false
+}
+
 $actions = New-Object System.Collections.Generic.List[string]
 $started = $false
 
@@ -52,6 +91,7 @@ if ($Uninstall) {
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existing) {
         $actions.Add("Stop-ScheduledTask -TaskName $TaskName (if running)")
+        $actions.Add("Wait for local_artifacts.bridge.main process exit (up to 5s)")
         $actions.Add("Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false")
         if (-not $DryRun) {
             try {
@@ -59,6 +99,7 @@ if ($Uninstall) {
             } catch {
                 # Task may not currently be running.
             }
+            [void](Wait-BridgeProcessExit -ConfigPath $ConfigPath -MaxAttempts 25 -SleepMs 200)
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         }
     } else {
@@ -132,7 +173,7 @@ if (-not $DryRun) {
 }
 
 if ($Start) {
-    $actions.Add("Restart Scheduled Task '$TaskName' (stop if running, then start)")
+    $actions.Add("Restart Scheduled Task '$TaskName' (stop if running, wait for bridge process exit, then start)")
     if (-not $DryRun) {
         $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($existingTask -and $existingTask.State -eq "Running") {
@@ -144,6 +185,10 @@ if ($Start) {
                 }
                 Start-Sleep -Milliseconds 200
             }
+        }
+        $exited = Wait-BridgeProcessExit -ConfigPath $ConfigPath -MaxAttempts 25 -SleepMs 200
+        if (-not $exited) {
+            throw "Timed out waiting for existing local_artifacts.bridge.main process to exit after stopping '$TaskName'; refusing to start a duplicate instance that would race on bridge.lock."
         }
         Start-ScheduledTask -TaskName $TaskName
         $started = $true

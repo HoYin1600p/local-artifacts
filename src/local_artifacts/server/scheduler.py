@@ -84,10 +84,16 @@ class DeliveryScheduler:
                     )
 
         pruned = 0
+        media_pruned = 0
         now_ms = self.clock.now_ms()
         if now_ms - self._last_prune_ms >= self.prune_interval_ms:
             counts = await self.db.prune_retention()
             pruned = sum(counts.values())
+            try:
+                media_stats = await self.db.prune_media_orphans()
+                media_pruned = media_stats.total()
+            except Exception:
+                logger.exception("Media orphan pruning failed")
             await self.db.checkpoint_if_large(self.wal_checkpoint_threshold_bytes)
             self._last_prune_ms = now_ms
 
@@ -96,6 +102,7 @@ class DeliveryScheduler:
             "dispatched": dispatched_count,
             "send_failed": send_failed_count,
             "pruned": pruned,
+            "media_pruned": media_pruned,
         }
 
     async def _compute_wait_sec(self) -> float:

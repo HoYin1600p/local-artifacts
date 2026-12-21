@@ -10,6 +10,7 @@ import secrets
 import time
 import unicodedata
 from typing import Any
+from urllib.parse import unquote
 
 # C0/C1 control chars (except \t, \n, \r), DEL, bidi/invisible marks, line separators, and Unicode Tag block
 _CONTROL_AND_BIDI_RE = re.compile(
@@ -19,6 +20,8 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CLOSING_ARTIFACT_TAG_RE = re.compile(r"<\s*/\s*artifact_", re.IGNORECASE)
 _OPENING_ARTIFACT_TAG_RE = re.compile(r"<\s*artifact_", re.IGNORECASE)
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SAFE_MEDIA_FILENAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+MEDIA_ID_RE = re.compile(r"^med_[0-9a-f]{16,64}$")
 
 
 def validate_safe_identifier(value: str, *, field_name: str = "identifier", allow_empty: bool = True) -> str:
@@ -138,6 +141,76 @@ def verify_session_cookie(
         return False
     expected = sign_session_cookie(secret, subject, issued_at_sec=ts, extra_secret=extra_secret)
     return constant_time_equals(cookie_val, expected)
+
+
+def _derive_media_key(secret: str, extra_secret: str = "") -> bytes:
+    return hashlib.sha256(f"{secret}:media:{extra_secret}".encode("utf-8")).digest()
+
+
+def media_token_bucket_expiry(
+    now_sec: int | None = None,
+    ttl_sec: int = 3_600,
+    bucket_sec: int = 300,
+) -> int:
+    """Snap capability expiry to a coarse bucket so repeated renders share browser caches."""
+    now = int(time.time()) if now_sec is None else int(now_sec)
+    bucket = max(1, int(bucket_sec))
+    raw_exp = now + max(60, int(ttl_sec))
+    return ((raw_exp + bucket - 1) // bucket) * bucket
+
+
+def sign_media_token(
+    secret: str,
+    artifact_id: str,
+    *,
+    expires_at_sec: int,
+    extra_secret: str = "",
+) -> str:
+    """Sign a domain-separated, per-artifact media capability token (``<exp>.<sig>``)."""
+    exp = int(expires_at_sec)
+    msg = f"media:{artifact_id}:{exp}"
+    key = _derive_media_key(secret, extra_secret)
+    sig = hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def verify_media_token(
+    secret: str,
+    artifact_id: str,
+    token: str,
+    *,
+    now_sec: int | None = None,
+    extra_secret: str = "",
+) -> bool:
+    """Verify a per-artifact media capability token without accepting expired or cross-artifact tokens."""
+    if not secret or not artifact_id or not token or "." not in token:
+        return False
+    exp_str, _, sig = token.partition(".")
+    if not exp_str.isdigit() or not sig:
+        return False
+    exp = int(exp_str)
+    current = int(time.time()) if now_sec is None else int(now_sec)
+    if current > exp:
+        return False
+    expected = sign_media_token(secret, artifact_id, expires_at_sec=exp, extra_secret=extra_secret)
+    return constant_time_equals(token, expected)
+
+
+def sanitize_media_filename(raw: str, canonical_ext: str) -> str:
+    """Sanitize a user-provided filename to a safe basename ending with ``.<canonical_ext>``."""
+    ext = canonical_ext.strip().lstrip(".").lower()
+    if not ext or not ext.isalnum():
+        raise ValueError(f"Invalid canonical media extension: {canonical_ext!r}")
+    decoded = unquote(raw or "")
+    cleaned = strip_control_chars(decoded)
+    # Strip any directory segments (POSIX or Windows separators)
+    basename = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    basename = _SAFE_MEDIA_FILENAME_CHARS_RE.sub("_", basename).strip(" .")
+    stem = basename.rsplit(".", 1)[0].strip(" .") if "." in basename else basename
+    stem = stem[:120].strip(" .")
+    if not stem:
+        stem = "media"
+    return f"{stem}.{ext}"
 
 
 def escape_script_json(value: Any) -> str:

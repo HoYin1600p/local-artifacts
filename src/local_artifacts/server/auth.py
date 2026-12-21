@@ -18,6 +18,7 @@ from local_artifacts.core.security import (
     sign_csrf_token,
     sign_session_cookie,
     verify_csrf_token,
+    verify_media_token,
     verify_session_cookie,
 )
 
@@ -191,6 +192,54 @@ def authenticate_browser_request(
 
     # AuthMode.NONE (validated localhost-only at startup)
     return "local:anon"
+
+
+def media_token_remaining_ttl_sec(token: str, *, now_sec: int | None = None) -> int | None:
+    """Return remaining lifetime in seconds for a ``<exp>.<sig>`` media token, or ``None`` if malformed."""
+    if not token or "." not in token:
+        return None
+    exp_str, _, sig = token.partition(".")
+    if not exp_str.isascii() or not exp_str.isdigit() or not sig:
+        return None
+    current = (SystemClock().now_ms() // 1000) if now_sec is None else int(now_sec)
+    return max(0, int(exp_str) - current)
+
+
+def authenticate_media_request(
+    request: Request,
+    config: ServerConfig,
+    artifact_id: str,
+    *,
+    clock: Clock | None = None,
+) -> str:
+    """Authenticate a ``/media/`` request, allowing scoped ``?mt=`` tokens only in ``bearer_only`` mode.
+
+    Agent and bridge bearer tokens are NEVER accepted on media routes.
+    """
+    clk = clock or SystemClock()
+    now_sec = clk.now_ms() // 1000
+
+    if config.auth_mode == AuthMode.BEARER_ONLY:
+        try:
+            return authenticate_browser_request(request, config, clock=clk)
+        except LocalArtifactsError as exc:
+            if exc.code != ErrorCode.UNAUTHORIZED:
+                raise
+        mt = (request.query_params.get("mt") or "").strip()
+        if mt and verify_media_token(
+            config.csrf_secret,
+            artifact_id,
+            mt,
+            now_sec=now_sec,
+            extra_secret=config.browser_token,
+        ):
+            return "media_token"
+        raise LocalArtifactsError(
+            ErrorCode.UNAUTHORIZED,
+            "Valid browser session cookie, browser bearer token, or media capability token required.",
+        )
+
+    return authenticate_browser_request(request, config, clock=clk)
 
 
 def issue_browser_session_cookie(config: ServerConfig, clock: Clock | None = None) -> str:

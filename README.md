@@ -184,7 +184,18 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 - `notify(message, level?)` — Displays a toast inside the host chrome.
 - `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input.
 - `onHostMessage(fn)` / `onStateChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
+- `openLightbox({ items, index })` / `mediaUrl(...)` — Opens the built-in host fullscreen lightbox and resolves artifact media capability URLs.
 - `ready()` / `getMeta()` — Signals readiness and exposes metadata (`artifactId`, `version`, `pushMode`, `debounceMs`, `stateSchemaVersion`, `sdkVersion`, `theme`, `title`).
+
+### Media Attachments & Host Lightbox (Zero-Base64)
+
+Local-artifacts stores images, video, and audio on disk under `<data_dir>/media/` and streams them via O(1) RAM HTTP `Range` responses protected by scoped capability URLs (`<public_origin>/media/<artifact_id>/...`). Do not inline media as base64 data URIs in artifact HTML.
+
+- **Clean v1 publish via reservation:** attach local files with `publish_artifact(..., media_paths=[...])` (MCP) or `local-artifacts publish ... --media <[alias=]path>` (CLI), and reference them in HTML as `media:<alias_or_basename>`. The server reserves a draft slot, uploads attachments, substitutes signed URLs, and commits v1 cleanly.
+- **Manage attachments:** MCP `upload_media`, `list_media`, `delete_media`; CLI `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`.
+- **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG. **SVG, HTML, and JS attachments are rejected.** Note that server-side header validation does not guarantee browser codec support across all devices.
+- **Mobile video & fullscreen lightbox:** use `<video controls playsinline>` for iOS Safari inline playback. `<img>` elements get automatic click-to-open host fullscreen lightbox (`<img>` auto-lightbox); opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or open programmatically with `ArtifactBridge.openLightbox({ items, index })`.
+- **Historical version caveat:** deleting an attachment removes its file from disk, so older artifact versions that still reference that `media_id` will return `404` for that asset.
 
 ### Push Modes
 
@@ -202,7 +213,11 @@ External CDNs and `fetch()` are blocked inside artifacts. Declare built-in libra
 
 ## Operations
 
-### Online Backup
+### Single-Process Coordinator
+
+Run **one server process per SQLite DB + media directory** (`artifacts.db` + `<data_dir>/media/`). Multi-worker uvicorn/gunicorn deployments sharing the same DB/media directory are unsupported because live SSE fanout, WebSocket bridge routing, quota reservation coordination, and retention pruning run in-process.
+
+### Online Backup & Restore
 
 Create a consistent SQLite backup while the server is running:
 
@@ -212,13 +227,20 @@ sudo -u local-artifacts /opt/local-artifacts/.venv/bin/local-artifacts-server \
   --backup /var/lib/local-artifacts/backups/artifacts-$(date +%Y%m%d).db
 ```
 
-### Retention & Maintenance
+Always **back up and restore `<data_dir>/media/` alongside `artifacts.db`** (e.g., `/var/lib/local-artifacts/media/` together with `artifacts.db`, or `/data/media/` inside the Docker `artifacts_data` volume) so attachment bytes stay consistent with database rows. Deleting an attachment via `delete_media` / `media-delete` removes its file on disk, so historical artifact versions referencing that asset will return `404`.
 
-The server runs hourly retention pruning controlled by environment variables (see [`.env.example`](.env.example)):
+### Retention, Media Quotas & Maintenance
+
+The server runs hourly retention pruning and orphan media cleanup controlled by environment variables (see [`.env.example`](.env.example)):
 
 - `LOCAL_ARTIFACTS_RETENTION_DELIVERIES_DAYS` (default: `14`)
 - `LOCAL_ARTIFACTS_RETENTION_CHANGELOG_DAYS` (default: `7`)
 - `LOCAL_ARTIFACTS_RETENTION_LIVE_EVENTS_DAYS` (default: `3`)
+- `LOCAL_ARTIFACTS_MAX_MEDIA_BYTES` (default: `104857600`, 100 MiB per file)
+- `LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_BYTES` (default: `262144000`, 250 MiB per artifact)
+- `LOCAL_ARTIFACTS_MAX_TOTAL_MEDIA_BYTES` (default: `10737418240`, 10 GiB global)
+- `LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_COUNT` (default: `50`)
+- `LOCAL_ARTIFACTS_MEDIA_TOKEN_TTL_SEC` (default: `3600`, 1 hour)
 
 ### Troubleshooting
 

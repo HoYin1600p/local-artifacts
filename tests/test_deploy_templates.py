@@ -8,12 +8,20 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
 from local_artifacts import deploy_manager
+from local_artifacts.core.constants import (
+    DEFAULT_MAX_ARTIFACT_MEDIA_BYTES,
+    DEFAULT_MAX_ARTIFACT_MEDIA_COUNT,
+    DEFAULT_MAX_MEDIA_BYTES,
+    DEFAULT_MAX_TOTAL_MEDIA_BYTES,
+    DEFAULT_MEDIA_TOKEN_TTL_SEC,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -166,10 +174,15 @@ def test_windows_register_bridge_task_ps1_contract() -> None:
         "[switch]$DryRun",
         "--config",
         "Stop-ScheduledTask",
+        "Wait-BridgeProcessExit",
+        "Win32_Process",
+        "bridge.lock",
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
     ):
         assert expected in text, f"Missing {expected!r} in register-bridge-task.ps1"
     assert "SetEnvironmentVariable" not in text
+    assert text.count("Wait-BridgeProcessExit -ConfigPath $ConfigPath -MaxAttempts 25 -SleepMs 200") == 2
+    assert "throw " in text and "duplicate instance" in text
 
     ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
     if ps_exe:
@@ -448,6 +461,15 @@ def test_install_server_sh_safety_and_syntax() -> None:
     assert "tailscale serve status --json" in text
     assert "tailscale serve --bg" in text
     assert "Preserved user data" in text
+    assert "su -s /bin/sh \"${SERVICE_USER}\" -c 'test -x \"$1\"' -- _ \"${VENV_DIR}/bin/local-artifacts-server\"" in text
+    assert "env_path.write_text(" not in text
+    assert "Path(out_path).write_text(" not in text
+    assert text.count("def atomic_write_text(") == 3
+    assert "tempfile.mkstemp(" in text
+    assert "os.fsync(" in text
+    assert "os.fchown(" in text
+    assert "os.fchmod(" in text
+    assert "os.replace(" in text
     # Must never execute `tailscale funnel` command.
     for line in text.splitlines():
         stripped = line.strip()
@@ -534,6 +556,50 @@ def test_install_server_sh_tailscale_tcp_and_fail_closed_checks(tmp_path: Path) 
     assert "alice@example.com" in ok_res.stdout
 
 
+def test_install_server_sh_atomic_write_helper_behavior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sh_text = (REPO_ROOT / "scripts" / "install-server.sh").read_text(encoding="utf-8")
+    match = re.search(r"(def atomic_write_text\(.*?raise\n)", sh_text, re.DOTALL)
+    assert match is not None, "atomic_write_text helper not found in scripts/install-server.sh"
+
+    namespace: dict[str, object] = {
+        "os": os,
+        "tempfile": tempfile,
+        "Path": Path,
+    }
+    exec(match.group(1), namespace)
+    atomic_write_text = namespace["atomic_write_text"]
+    assert callable(atomic_write_text)
+
+    target = tmp_path / "server.env"
+    atomic_write_text(target, "KEY=1\n", mode=0o640)
+    assert target.read_text(encoding="utf-8") == "KEY=1\n"
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+    chown_calls: list[tuple[int, int, int]] = []
+    chmod_calls: list[tuple[int, int]] = []
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (fsync_calls.append(fd), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chown_calls.append((fd, uid, gid)), raising=False)
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: chmod_calls.append((fd, mode)), raising=False)
+
+    atomic_write_text(target, "KEY=2\n", mode=0o640)
+    assert target.read_text(encoding="utf-8") == "KEY=2\n"
+    assert len(fsync_calls) == 1
+    assert len(chown_calls) == 1
+    assert chmod_calls[-1][1] == 0o640
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+    def _boom(_src: object, _dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        atomic_write_text(target, "KEY=BROKEN\n", mode=0o640)
+    assert target.read_text(encoding="utf-8") == "KEY=2\n"
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
 def test_env_example_documents_fail_closed_and_optional_keys() -> None:
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     assert "empty = any tailnet user" not in env_example
@@ -541,6 +607,100 @@ def test_env_example_documents_fail_closed_and_optional_keys() -> None:
     assert "explicit '*'" in env_example
     assert "LOCAL_ARTIFACTS_CLIENT_AGENT_TOKENS=" in env_example
     assert "LOCAL_ARTIFACTS_FORWARDED_ALLOW_IPS=" in env_example
+    for key, val in (
+        ("LOCAL_ARTIFACTS_MAX_MEDIA_BYTES", DEFAULT_MAX_MEDIA_BYTES),
+        ("LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_BYTES", DEFAULT_MAX_ARTIFACT_MEDIA_BYTES),
+        ("LOCAL_ARTIFACTS_MAX_TOTAL_MEDIA_BYTES", DEFAULT_MAX_TOTAL_MEDIA_BYTES),
+        ("LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_COUNT", DEFAULT_MAX_ARTIFACT_MEDIA_COUNT),
+        ("LOCAL_ARTIFACTS_MEDIA_TOKEN_TTL_SEC", DEFAULT_MEDIA_TOKEN_TTL_SEC),
+    ):
+        assert f"# {key}={val}" in env_example
+
+
+def test_skills_and_docs_media_workflow_contract() -> None:
+    skills_root = REPO_ROOT / "src" / "local_artifacts" / "resources" / "skills"
+    skill_files = [
+        skills_root / "antigravity" / "local-artifacts" / "SKILL.md",
+        skills_root / "codex" / "local-artifacts" / "SKILL.md",
+        skills_root / "hermes" / "local-artifacts" / "SKILL.md",
+        skills_root / "common" / "authoring-reference.md",
+        REPO_ROOT / "README.md",
+    ]
+    shared_markers = (
+        "media_paths",
+        "upload_media",
+        "list_media",
+        "delete_media",
+        "local-artifacts upload",
+        "media-list",
+        "media-delete",
+        "--media <[alias=]path>",
+        "media:<alias_or_basename>",
+        "PNG",
+        "WebP",
+        "OGG",
+        "SVG",
+        "codec",
+        "<video controls playsinline>",
+        "data-no-lightbox",
+        "data-lightbox-group",
+        "openLightbox",
+        "mediaUrl",
+        "404",
+    )
+    for path in skill_files:
+        text = path.read_text(encoding="utf-8")
+        for marker in shared_markers:
+            assert marker in text, f"Missing {marker!r} in {path.relative_to(REPO_ROOT)}"
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "<data_dir>/media/" in readme
+    assert "artifacts.db" in readme
+    assert "one server process per SQLite DB + media directory" in readme
+    for key in (
+        "LOCAL_ARTIFACTS_MAX_MEDIA_BYTES",
+        "LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_BYTES",
+        "LOCAL_ARTIFACTS_MAX_TOTAL_MEDIA_BYTES",
+        "LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_COUNT",
+        "LOCAL_ARTIFACTS_MEDIA_TOKEN_TTL_SEC",
+    ):
+        assert key in readme
+
+
+def test_windows_wait_bridge_process_exit_helper_behavior() -> None:
+    ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if not ps_exe:
+        pytest.skip("PowerShell not available")
+    ps1 = REPO_ROOT / "src" / "local_artifacts" / "resources" / "deploy" / "windows" / "register-bridge-task.ps1"
+    text = ps1.read_text(encoding="utf-8")
+    match = re.search(r"(function Wait-BridgeProcessExit \{.*?\n\})", text, re.DOTALL)
+    assert match is not None, "Wait-BridgeProcessExit helper not found"
+    fn_code = match.group(1)
+
+    ps_script = (
+        "Set-StrictMode -Version Latest\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        f"{fn_code}\n"
+        "function Start-Sleep { param([int]$Milliseconds) }\n"
+        "# 1. Matching config still alive -> returns $false\n"
+        "function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) "
+        "[PSCustomObject]@{ CommandLine = 'pythonw.exe -m local_artifacts.bridge.main --config C:\\cfg\\a.toml' } }\n"
+        "if (Wait-BridgeProcessExit -ConfigPath 'C:\\cfg\\a.toml' -MaxAttempts 2 -SleepMs 1) { throw 'Expected false for alive matching process' }\n"
+        "# 2. Different config -> returns $true\n"
+        "if (-not (Wait-BridgeProcessExit -ConfigPath 'C:\\cfg\\b.toml' -MaxAttempts 2 -SleepMs 1)) { throw 'Expected true for different config' }\n"
+        "# 3. Restricted CIM error -> returns $true gracefully\n"
+        "function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) throw 'Access denied' }\n"
+        "if (-not (Wait-BridgeProcessExit -ConfigPath '' -MaxAttempts 2 -SleepMs 1)) { throw 'Expected true on CIM error' }\n"
+        "Write-Output 'OK'\n"
+    )
+    proc = subprocess.run(
+        [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"Wait-BridgeProcessExit behavior failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "OK" in proc.stdout
 
 
 def test_portability_lint_no_personal_leaks() -> None:

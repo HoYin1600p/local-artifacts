@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import (
+    DEFAULT_LIVE_STATE_WRITE_LIMIT_PER_MIN,
     AuthMode,
     DeliveryStatus,
     ErrorCode,
@@ -36,7 +37,11 @@ from local_artifacts.core.models import (
     DeliveryRecord,
     FallbackTarget,
 )
-from local_artifacts.core.security import rfc7396_merge_patch, sign_csrf_token
+from local_artifacts.core.security import (
+    rfc7396_merge_patch,
+    sign_csrf_token,
+    verify_media_token,
+)
 from local_artifacts.server.auth import SlidingWindowRateLimiter
 from local_artifacts.server.pubsub import InMemoryEventBus
 from local_artifacts.server.routes_browser import create_browser_router
@@ -440,9 +445,15 @@ async def test_strict_csp_on_hub_and_viewer_csp_plus_mutations(
         assert page.status_code == 200
         assert "Demo {{HOST_CONFIG_JSON}}" in page.text
         assert 'sandbox="allow-scripts allow-forms"' in page.text
+        assert 'allow="fullscreen"' in page.text
+        assert "allowfullscreen" in page.text
+        assert 'id="la-lightbox"' in page.text
         assert "allow-same-origin" not in page.text
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+        assert f"img-src 'self' data: blob: {server_config.public_origin}/vendor/ {server_config.public_origin}/media/art_demo/;" in page.headers["content-security-policy"]
+        assert f"media-src 'self' data: blob: {server_config.public_origin}/media/art_demo/;" in page.headers["content-security-policy"]
         assert "/static/host-common.js" in page.text
+        assert "/static/host-lightbox.js" in page.text
         assert "/static/host-viewer.js" in page.text
 
         # GET /meta skips recent_events query and strips fallback_target.
@@ -490,6 +501,7 @@ async def test_strict_csp_on_hub_and_viewer_csp_plus_mutations(
         assert "private-workstation" not in ren.text
         assert len(data["frame_nonce"]) == 64
         assert len(data["host_nonce"]) == 64
+        assert "media_token" not in data
         assert "Hello __LA_FRAME_NONCE__" in data["srcdoc"]
         assert data["frame_nonce"] in data["srcdoc"]
 
@@ -563,6 +575,14 @@ async def test_strict_csp_on_hub_and_viewer_csp_plus_mutations(
         r_del = await client.delete("/api/v1/browser/artifacts/art_demo", headers=del_headers)
         assert r_del.status_code == 200
         assert repo.deleted_ids == ["art_demo"]
+
+        r_tok = await client.post(
+            "/api/v1/browser/artifacts/art_demo/media-token",
+            headers=headers,
+        )
+        assert r_tok.status_code == 200
+        assert r_tok.json()["media_token"] == ""
+        assert r_tok.json()["media_token_expires_at"] is None
 
         r_ref = await client.post(
             "/api/v1/browser/csrf/refresh",
@@ -727,6 +747,86 @@ async def test_bearer_only_login_sets_secure_httponly_cookie_with_config_ttl(
 
         r_ok = await client.get("/api/v1/browser/artifacts")
         assert r_ok.status_code == 200
+
+
+async def test_media_token_endpoint_render_and_live_state_limit(
+    fake_clock: FakeClock, tmp_path: Any
+) -> None:
+    cfg = ServerConfig(
+        public_base_url="https://artifacts.example.ts.net",
+        db_path=tmp_path / "artifacts.db",
+        auth_mode=AuthMode.BEARER_ONLY,
+        browser_token="super-secret-browser-tok",
+        csrf_secret="csrf-secret-value-0123456789abcdef",
+    )
+    app, repo, *_ = _make_app(cfg, fake_clock)
+    mid = "med_0123456789abcdef"
+    repo.html = f'<img src="/media/art_demo/{mid}.png" alt="Demo">'
+    repo.summary = repo.summary.model_copy(update={"push_mode": PushMode.DEBOUNCED_LIVE})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cfg.public_base_url) as client:
+        # Unauthenticated POST /media-token returns 401 BEFORE reading malformed body.
+        r_unauth = await client.post(
+            "/api/v1/browser/artifacts/art_demo/media-token",
+            headers={"Content-Type": "application/json"},
+            content=b"{bad-json",
+        )
+        assert r_unauth.status_code == 401
+
+        r_login = await client.post(
+            "/api/v1/browser/auth/session",
+            headers={"Origin": cfg.public_origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"},
+            json={"token": cfg.browser_token},
+        )
+        assert r_login.status_code == 200
+        csrf_tok = r_login.json()["csrf_token"]
+        csrf_headers = {
+            "Origin": cfg.public_origin,
+            "Sec-Fetch-Site": "same-origin",
+            "X-Artifact-CSRF": csrf_tok,
+        }
+
+        # Missing CSRF rejected on /media-token
+        r_nocsrf = await client.post("/api/v1/browser/artifacts/art_demo/media-token")
+        assert r_nocsrf.status_code == 403
+
+        # /render mints bucketed media capability token and rewrites img src + embeds in bootstrap.
+        ren = await client.get("/api/v1/browser/artifacts/art_demo/render")
+        assert ren.status_code == 200
+        ren_data = ren.json()
+        tok = ren_data["media_token"]
+        exp = ren_data["media_token_expires_at"]
+        assert isinstance(exp, int)
+        assert verify_media_token(
+            cfg.csrf_secret,
+            "art_demo",
+            tok,
+            now_sec=fake_clock.now_ms() // 1000,
+            extra_secret=cfg.browser_token,
+        )
+        assert f"{cfg.public_origin}/media/art_demo/{mid}.png?mt={tok}" in ren_data["srcdoc"]
+        assert f'"mediaToken":"{tok}"' in ren_data["srcdoc"]
+
+        # POST /media-token returns matching bucketed token & 404 on unknown artifact.
+        r_tok = await client.post("/api/v1/browser/artifacts/art_demo/media-token", headers=csrf_headers)
+        assert r_tok.status_code == 200
+        tok_data = r_tok.json()
+        assert tok_data["media_token"] == tok
+        assert tok_data["media_token_expires_at"] == exp
+
+        r_missing = await client.post("/api/v1/browser/artifacts/art_missing/media-token", headers=csrf_headers)
+        assert r_missing.status_code == 404
+
+        # Follow-up 5c: default live state-write limiter raised to 1200/min (>> 300/min).
+        assert DEFAULT_LIVE_STATE_WRITE_LIMIT_PER_MIN == 1200
+        patch_headers = dict(csrf_headers, **{"Content-Type": "application/json"})
+        for idx in range(320):
+            rp = await client.patch(
+                "/api/v1/browser/artifacts/art_demo/state",
+                headers=patch_headers,
+                json={"expected_revision": idx, "artifact_version": 1, "mutation_id": f"live_{idx}", "patch": {"n": idx}},
+            )
+            assert rp.status_code == 200, f"Expected live PATCH #{idx} to pass under 1200/min limiter"
 
 
 def _parse_sse_block(block: str) -> tuple[str, dict[str, Any]]:

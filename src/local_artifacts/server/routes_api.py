@@ -23,20 +23,25 @@ from local_artifacts.core.models import (
     AckEventRequest,
     ArtifactFullResponse,
     ArtifactListResponse,
+    ArtifactMediaListResponse,
+    ArtifactMediaRecord,
     ArtifactSummary,
     CloseArtifactRequest,
     EventRecord,
     PublishArtifactRequest,
     RegisterBridgeClientRequest,
     ReplyArtifactRequest,
+    ReserveArtifactResponse,
     UpdateArtifactRequest,
 )
+from local_artifacts.core.security import validate_safe_identifier
 from local_artifacts.server.auth import (
     is_any_valid_bearer,
     require_admin_auth,
     resolve_agent_identity,
 )
 from local_artifacts.server.db import ArtifactDatabase
+from local_artifacts.server.media_store import MediaStore
 from local_artifacts.server.routes_bridge import LiveBridgeRegistry
 
 
@@ -112,6 +117,7 @@ def create_api_router(
     clock: Clock,
     db: ArtifactDatabase,
     registry: LiveBridgeRegistry,
+    media_store: MediaStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["api"])
     agent_router = APIRouter(route_class=_make_agent_auth_route_class(config, db))
@@ -133,6 +139,29 @@ def create_api_router(
                 }
             )
         return base
+
+    @agent_router.post("/artifacts/reserve", response_model=ReserveArtifactResponse, status_code=201)
+    async def reserve_artifact(
+        identity: AgentIdentity,
+    ) -> ReserveArtifactResponse:
+        actor, scoped_cid = identity
+        owner_client_id = scoped_cid or "global"
+        return await db.reserve_artifact_id(
+            owner_client_id=owner_client_id,
+            actor=actor,
+        )
+
+    @agent_router.delete("/artifacts/reserve/{artifact_id}")
+    async def delete_artifact_reservation(
+        artifact_id: str,
+        identity: AgentIdentity,
+    ) -> dict[str, Any]:
+        _actor, scoped_cid = identity
+        deleted = await db.delete_reservation(
+            artifact_id,
+            scoped_client_id=scoped_cid,
+        )
+        return {"ok": True, "artifact_id": artifact_id, "deleted": deleted}
 
     @agent_router.post("/artifacts", response_model=ArtifactSummary, status_code=201)
     async def publish_artifact(
@@ -300,6 +329,139 @@ def create_api_router(
             response.headers["X-Idempotency-Replayed"] = "true"
         return summary
 
+    @agent_router.post(
+        "/artifacts/{artifact_id}/media",
+        response_model=ArtifactMediaRecord,
+        status_code=201,
+    )
+    async def upload_artifact_media(
+        artifact_id: str,
+        request: Request,
+        response: Response,
+        identity: AgentIdentity,
+        filename: Annotated[str | None, Query()] = None,
+    ) -> ArtifactMediaRecord:
+        actor, scoped_cid = identity
+        owner = await db.check_media_target_owner(artifact_id)
+        _assert_client_scope(scoped_cid, owner)
+
+        idem_key = _idempotency_key(request)
+        raw_cl = (request.headers.get("Content-Length") or "").strip()
+        content_length: int | None = None
+        if raw_cl:
+            try:
+                content_length = int(raw_cl)
+            except ValueError as exc:
+                raise LocalArtifactsError(
+                    ErrorCode.INVALID_REQUEST,
+                    "Invalid Content-Length header.",
+                ) from exc
+            if content_length < 0:
+                raise LocalArtifactsError(
+                    ErrorCode.INVALID_REQUEST,
+                    "Content-Length must be non-negative.",
+                )
+            if content_length > config.max_media_bytes:
+                raise LocalArtifactsError(
+                    ErrorCode.PAYLOAD_TOO_LARGE,
+                    f"Media upload exceeds maximum allowed size of {config.max_media_bytes} bytes.",
+                )
+
+        art_bytes, art_count, total_bytes = await db.get_media_quota_usage(artifact_id)
+        if idem_key is None:
+            if art_count >= config.max_artifact_media_count:
+                raise LocalArtifactsError(
+                    ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                    f"Artifact media count limit ({config.max_artifact_media_count}) reached.",
+                )
+            if content_length is not None:
+                if art_bytes + content_length > config.max_artifact_media_bytes:
+                    raise LocalArtifactsError(
+                        ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                        f"Upload would exceed per-artifact media limit ({config.max_artifact_media_bytes} bytes).",
+                    )
+                if total_bytes + content_length > config.max_total_media_bytes:
+                    raise LocalArtifactsError(
+                        ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                        f"Upload would exceed global media limit ({config.max_total_media_bytes} bytes).",
+                    )
+            elif art_bytes >= config.max_artifact_media_bytes or total_bytes >= config.max_total_media_bytes:
+                raise LocalArtifactsError(
+                    ErrorCode.MEDIA_QUOTA_EXCEEDED,
+                    "Media storage quota exceeded.",
+                )
+
+        store = media_store if media_store is not None else request.app.state.media_store
+        raw_filename = (
+            (request.headers.get("X-Media-Filename") or "").strip()
+            or (filename or "").strip()
+            or "media"
+        )
+        content_type = (request.headers.get("Content-Type") or "").strip()
+
+        staged = await store.stage_upload_stream(
+            artifact_id,
+            request.stream(),
+            filename=raw_filename,
+            content_type=content_type,
+            max_bytes=config.max_media_bytes,
+            clock=clock,
+        )
+        try:
+            record, replayed = await db.insert_artifact_media(
+                staged,
+                public_base_url=config.public_base_url,
+                actor=actor,
+                scoped_client_id=scoped_cid,
+                max_artifact_bytes=config.max_artifact_media_bytes,
+                max_artifact_count=config.max_artifact_media_count,
+                max_total_bytes=config.max_total_media_bytes,
+                idempotency_key=idem_key,
+            )
+        except BaseException:
+            await store.coordinator.remove_file_safe(staged.tmp_path)
+            raise
+
+        if replayed:
+            await store.coordinator.remove_file_safe(staged.tmp_path)
+            response.status_code = 200
+            response.headers["X-Idempotency-Replayed"] = "true"
+        return record
+
+    @agent_router.get("/artifacts/{artifact_id}/media", response_model=ArtifactMediaListResponse)
+    async def list_artifact_media(
+        artifact_id: str,
+        identity: AgentIdentity,
+    ) -> ArtifactMediaListResponse:
+        _actor, scoped_cid = identity
+        if scoped_cid is not None:
+            owner = await db.check_media_target_owner(artifact_id)
+            _assert_client_scope(scoped_cid, owner)
+        return await db.list_artifact_media(
+            artifact_id,
+            public_base_url=config.public_base_url,
+        )
+
+    @agent_router.delete("/artifacts/{artifact_id}/media/{media_id}")
+    async def delete_artifact_media(
+        artifact_id: str,
+        media_id: str,
+        request: Request,
+        response: Response,
+        identity: AgentIdentity,
+    ) -> dict[str, Any]:
+        actor, scoped_cid = identity
+        replayed = await db.delete_artifact_media_with_replay(
+            artifact_id,
+            media_id,
+            actor=actor,
+            scoped_client_id=scoped_cid,
+            idempotency_key=_idempotency_key(request),
+        )
+        if replayed:
+            response.headers["X-Idempotency-Replayed"] = "true"
+        return {"ok": True, "artifact_id": artifact_id, "media_id": media_id, "deleted": True}
+
     @agent_router.delete("/artifacts/{artifact_id}")
     async def delete_artifact(
         artifact_id: str,
@@ -347,6 +509,14 @@ def create_api_router(
         client_id: str,
         _admin: AdminActor,
     ) -> dict[str, Any]:
+        try:
+            client_id = validate_safe_identifier(
+                client_id,
+                field_name="client_id",
+                allow_empty=False,
+            )
+        except ValueError as exc:
+            raise LocalArtifactsError(ErrorCode.INVALID_REQUEST, str(exc)) from exc
         revoked = await db.revoke_bridge_client(client_id)
         disconnected = await registry.disconnect(
             client_id, code=4401, reason="credential_rotated"

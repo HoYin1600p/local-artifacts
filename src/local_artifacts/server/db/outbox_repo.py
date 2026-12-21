@@ -32,6 +32,25 @@ from local_artifacts.server.db.schema import (
     _artifact_url,
 )
 
+# 5a: Shared FIFO eligibility predicate across scheduler wakeup and claiming.
+# An in_flight delivery blocks FIFO even if its artifact was archived;
+# only queued/retry_scheduled blockers require an active artifact.
+_FIFO_NOT_BLOCKED_SQL = """
+    NOT EXISTS (
+        SELECT 1 FROM deliveries d2
+        JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
+        WHERE d2.binding_id = d.binding_id
+          AND (
+              d2.status = 'in_flight'
+              OR (
+                  a2.lifecycle_status = 'active'
+                  AND d2.status IN ('queued', 'retry_scheduled')
+                  AND d2.seq < d.seq
+              )
+          )
+    )
+"""
+
 
 class OutboxRepoMixin:
     """Implements ChangeLogRepository, fenced delivery leases, and bridge client auth."""
@@ -138,21 +157,7 @@ class OutboxRepoMixin:
         harness (and are FIFO head on an active artifact) contribute to the wakeup time, while
         in-flight lease expirations are always included so stale leases are reclaimed promptly.
         """
-        fifo_not_exists = """
-            NOT EXISTS (
-                SELECT 1 FROM deliveries d2
-                JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
-                WHERE d2.binding_id = d.binding_id
-                  AND a2.lifecycle_status = 'active'
-                  AND (
-                      d2.status = 'in_flight'
-                      OR (
-                          d2.status IN ('queued', 'retry_scheduled')
-                          AND d2.seq < d.seq
-                      )
-                  )
-            )
-        """
+        fifo_not_exists = _FIFO_NOT_BLOCKED_SQL
         in_flight_sql = """
             SELECT MIN(d.lease_expires_at_ms) AS ts
             FROM deliveries d
@@ -265,19 +270,7 @@ class OutboxRepoMixin:
                   AND a.lifecycle_status = 'active'
                   AND d.next_attempt_at_ms <= ?
                   AND d.target_client_id IN ({placeholders})
-                  AND NOT EXISTS (
-                      SELECT 1 FROM deliveries d2
-                      JOIN artifacts a2 ON a2.artifact_id = d2.artifact_id
-                      WHERE d2.binding_id = d.binding_id
-                        AND a2.lifecycle_status = 'active'
-                        AND (
-                            d2.status = 'in_flight'
-                            OR (
-                                d2.status IN ('queued', 'retry_scheduled')
-                                AND d2.seq < d.seq
-                            )
-                        )
-                  )
+                  AND {_FIFO_NOT_BLOCKED_SQL}
                 ORDER BY d.seq ASC
                 """,
                 params,
@@ -1154,7 +1147,24 @@ class OutboxRepoMixin:
                 "UPDATE bridge_clients SET revoked_at_ms = ? WHERE client_id = ? AND revoked_at_ms IS NULL",
                 (now_ms, client_id),
             )
-            return cur.rowcount == 1
+            if cur.rowcount == 1:
+                return True
+            cur_exists = await conn.execute(
+                "SELECT 1 FROM bridge_clients WHERE client_id = ?",
+                (client_id,),
+            )
+            if await cur_exists.fetchone() is not None:
+                return False
+            # 5b: Insert revoked tombstone row so env bootstrap cannot resurrect unknown client_id.
+            tombstone_hash = sha256_hex(f"revoked:{client_id}:{generate_token(32)}")
+            await conn.execute(
+                """
+                INSERT INTO bridge_clients (client_id, token_hash, agent_token_hash, created_at_ms, revoked_at_ms)
+                VALUES (?, ?, NULL, ?, ?)
+                """,
+                (client_id, tombstone_hash, now_ms, now_ms),
+            )
+            return True
 
     async def is_bridge_client_revoked(self, client_id: str) -> bool:
         """Return True only if a bridge_clients row exists for client_id and is revoked."""

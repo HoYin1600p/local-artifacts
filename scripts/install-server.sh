@@ -597,9 +597,45 @@ if [[ ! -f "${ENV_FILE}" ]]; then
     (
         umask 077
         "${PYTHON_BIN}" - "${ENV_FILE}" "${PORT}" "${PUBLIC_URL}" "${DATA_DIR}/artifacts.db" "${AUTH_MODE}" "${ALLOWED_TAILSCALE_USERS}" "${CLIENT_ID}" <<'PY'
+import os
 import secrets
 import sys
+import tempfile
 from pathlib import Path
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int = 0o640) -> None:
+    target = Path(path)
+    prev_stat = target.stat() if target.exists() else None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if prev_stat is not None and hasattr(os, "fchown"):
+                os.fchown(handle.fileno(), prev_stat.st_uid, prev_stat.st_gid)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+        os.replace(tmp_path, target)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 env_path = Path(sys.argv[1])
 port, public_url, db_path, auth_mode, allowed_users, client_id = sys.argv[2:8]
@@ -630,7 +666,7 @@ lines = [
     f"LOCAL_ARTIFACTS_BRIDGE_TOKENS={client_id}:{bridge_tok}",
     "",
 ]
-env_path.write_text("\n".join(lines), encoding="utf-8")
+atomic_write_text(env_path, "\n".join(lines), mode=0o640)
 PY
     )
     chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
@@ -639,9 +675,45 @@ PY
 else
     if (( CLIENT_ID_EXPLICIT == 1 )); then
         "${PYTHON_BIN}" - "${ENV_FILE}" "${CLIENT_ID}" <<'PY'
+import os
 import secrets
 import sys
+import tempfile
 from pathlib import Path
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int = 0o640) -> None:
+    target = Path(path)
+    prev_stat = target.stat() if target.exists() else None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if prev_stat is not None and hasattr(os, "fchown"):
+                os.fchown(handle.fileno(), prev_stat.st_uid, prev_stat.st_gid)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+        os.replace(tmp_path, target)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 env_path = Path(sys.argv[1])
 client_id = sys.argv[2]
@@ -662,11 +734,11 @@ if found_idx is not None:
     else:
         entries.append(f"{client_id}:{secrets.token_urlsafe(32)}")
         lines[found_idx] = f"{key_prefix}{','.join(entries)}"
-        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write_text(env_path, "\n".join(lines) + "\n", mode=0o640)
         print("APPENDED")
 else:
     lines.append(f"{key_prefix}{client_id}:{secrets.token_urlsafe(32)}")
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(env_path, "\n".join(lines) + "\n", mode=0o640)
     print("ADDED")
 PY
         chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
@@ -680,15 +752,53 @@ fi
 # 5. Render, enable, and restart systemd unit
 log "Installing systemd unit ${UNIT_PATH}..."
 "${PYTHON_BIN}" - "${UNIT_TEMPLATE}" "${UNIT_PATH}" "${SERVICE_USER}" "${SERVICE_GROUP}" "${VENV_DIR}" "${ENV_FILE}" "${DATA_DIR}" <<'PY'
+import os
 import posixpath
 import sys
+import tempfile
 from pathlib import Path
+
+
+def atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
+    target = Path(path)
+    prev_stat = target.stat() if target.exists() else None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if prev_stat is not None and hasattr(os, "fchown"):
+                os.fchown(handle.fileno(), prev_stat.st_uid, prev_stat.st_gid)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+        os.replace(tmp_path, target)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 def esc_quoted(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
 
+
 def esc_spec(val: str) -> str:
     return val.replace("%", "%%")
+
 
 tmpl_path, out_path, user, group, venv_dir, env_file, work_dir = sys.argv[1:8]
 venv_clean = venv_dir.rstrip("/")
@@ -707,7 +817,7 @@ rendered = (
     .replace("@WORK_DIR@", esc_spec(work_dir))
     .replace("@PROTECT_HOME_DIRECTIVES@", protect_home)
 )
-Path(out_path).write_text(rendered, encoding="utf-8", newline="\n")
+atomic_write_text(Path(out_path), rendered, mode=0o644)
 PY
 chmod 0644 "${UNIT_PATH}"
 systemctl daemon-reload

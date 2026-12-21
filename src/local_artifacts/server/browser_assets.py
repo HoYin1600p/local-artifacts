@@ -83,9 +83,9 @@ def _security_headers_for_strict_html(public_origin: str) -> dict[str, str]:
     }
 
 
-def _security_headers_for_viewer_html(public_origin: str) -> dict[str, str]:
+def _security_headers_for_viewer_html(public_origin: str, artifact_id: str | None = None) -> dict[str, str]:
     return {
-        "Content-Security-Policy": parent_csp_header(public_origin),
+        "Content-Security-Policy": parent_csp_header(public_origin, artifact_id=artifact_id),
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
@@ -233,6 +233,9 @@ def create_browser_assets_router(deps: BrowserDeps) -> APIRouter:
                 "THEME": _resolve_theme_cookie(request),
             },
         )
-        return HTMLResponse(rendered, headers=_security_headers_for_viewer_html(public_origin))
+        return HTMLResponse(
+            rendered,
+            headers=_security_headers_for_viewer_html(public_origin, artifact_id=full.artifact.artifact_id),
+        )
 
     return router

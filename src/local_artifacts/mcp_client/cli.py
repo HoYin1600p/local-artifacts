@@ -66,6 +66,20 @@ def _print_result(data: Any, *, as_json: bool) -> None:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return
     if isinstance(data, dict):
+        if "media_id" in data and "src" in data:
+            print(f"media_id: {data['media_id']}")
+            if "artifact_id" in data:
+                print(f"artifact_id: {data['artifact_id']}")
+            print(f"src: {data['src']}")
+            if "url" in data:
+                print(f"url: {data['url']}")
+            if "filename" in data:
+                print(f"filename: {data['filename']}")
+            if "mime_type" in data:
+                print(f"mime_type: {data['mime_type']}")
+            if "size_bytes" in data:
+                print(f"size_bytes: {data['size_bytes']}")
+            return
         if "url" in data and "artifact_id" in data:
             print(f"artifact_id: {data['artifact_id']}")
             print(f"url: {data['url']}")
@@ -124,7 +138,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         ),
     )
     with client:
-        res = client.publish(req, idempotency_key=args.idempotency_key)
+        res = client.publish_with_media(req, args.media, idempotency_key=args.idempotency_key)
     _print_result(res, as_json=args.json)
     return 0
 
@@ -149,7 +163,12 @@ def _cmd_update(args: argparse.Namespace) -> int:
     )
     _, client = _load_client(args.config)
     with client:
-        res = client.update(args.artifact_id, req, idempotency_key=args.idempotency_key)
+        res = client.update_with_media(
+            args.artifact_id,
+            req,
+            args.media,
+            idempotency_key=args.idempotency_key,
+        )
     _print_result(res, as_json=args.json)
     return 0
 
@@ -236,6 +255,39 @@ def _cmd_close(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_upload(args: argparse.Namespace) -> int:
+    _, client = _load_client(args.config)
+    with client:
+        res = client.upload_media(
+            args.artifact_id,
+            args.file,
+            filename=args.filename,
+            idempotency_key=args.idempotency_key,
+        )
+    _print_result(res, as_json=args.json)
+    return 0
+
+
+def _cmd_media_list(args: argparse.Namespace) -> int:
+    _, client = _load_client(args.config)
+    with client:
+        res = client.list_media(args.artifact_id)
+    _print_result(res, as_json=args.json)
+    return 0
+
+
+def _cmd_media_delete(args: argparse.Namespace) -> int:
+    _, client = _load_client(args.config)
+    with client:
+        res = client.delete_media(
+            args.artifact_id,
+            args.media_id,
+            idempotency_key=args.idempotency_key,
+        )
+    _print_result(res, as_json=args.json)
+    return 0
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
     return cmd_setup(args, _print_result)
 
@@ -287,6 +339,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="notify_only",
     )
     p_pub.add_argument("--origin-client-id")
+    p_pub.add_argument(
+        "--media",
+        action="append",
+        help="Attach a local media file as <[alias=]file_path> (repeatable; replaces media:<alias_or_basename>).",
+    )
     p_pub.add_argument("--idempotency-key")
     _add_common_flags(p_pub)
     p_pub.set_defaults(func=_cmd_publish)
@@ -310,6 +367,11 @@ def build_parser() -> argparse.ArgumentParser:
     await_group.add_argument("--await-input", dest="await_input", action="store_true", default=None)
     await_group.add_argument("--no-await-input", dest="await_input", action="store_false")
     p_upd.add_argument("--ack-event-id")
+    p_upd.add_argument(
+        "--media",
+        action="append",
+        help="Attach a local media file as <[alias=]file_path> (repeatable; uploads before updating HTML).",
+    )
     p_upd.add_argument("--idempotency-key")
     _add_common_flags(p_upd)
     p_upd.set_defaults(func=_cmd_update)
@@ -374,6 +436,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_cls.add_argument("--idempotency-key")
     _add_common_flags(p_cls)
     p_cls.set_defaults(func=_cmd_close)
+
+    # upload
+    p_upl = sub.add_parser("upload", help="Stream a local media file to an artifact.")
+    p_upl.add_argument("artifact_id")
+    p_upl.add_argument("file")
+    p_upl.add_argument("--filename", help="Optional display filename override.")
+    p_upl.add_argument("--idempotency-key")
+    _add_common_flags(p_upl)
+    p_upl.set_defaults(func=_cmd_upload)
+
+    # media-list
+    p_ml = sub.add_parser("media-list", help="List media attachments for an artifact.")
+    p_ml.add_argument("artifact_id")
+    _add_common_flags(p_ml)
+    p_ml.set_defaults(func=_cmd_media_list)
+
+    # media-delete
+    p_md = sub.add_parser("media-delete", help="Delete a media attachment from an artifact.")
+    p_md.add_argument("artifact_id")
+    p_md.add_argument("media_id")
+    p_md.add_argument("--idempotency-key")
+    _add_common_flags(p_md)
+    p_md.set_defaults(func=_cmd_media_delete)
 
     # setup
     p_setup = sub.add_parser("setup", help="Configure local client credentials and verify server health.")

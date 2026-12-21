@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-artifacts"
-version = "0.1.0"
+version = "0.2.0"
 description = "Self-hosted interactive HTML artifact server with a zero-LLM push bridge for Antigravity, Hermes, and Codex."
 readme = "README.md"
 license = { text = "MIT" }

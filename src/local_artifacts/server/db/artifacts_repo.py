@@ -201,6 +201,7 @@ class ArtifactsRepoMixin:
         public_base_url: str,
         actor: str = "agent",
         idempotency_key: str | None = None,
+        scoped_client_id: str | None = None,
     ) -> tuple[ArtifactSummary, bool]:
         _check_html_size(req.html)
         state_json = _encode_json_bounded(req.initial_state, MAX_STATE_BYTES, "initial_state")
@@ -213,9 +214,42 @@ class ArtifactsRepoMixin:
             if cached is not None:
                 return ArtifactSummary(**cached), True
 
-            artifact_id = generate_id("art")
-            binding_id: str | None = None
             origin_client = req.origin_client_id.strip()
+            if req.reserved_artifact_id:
+                cur_res = await conn.execute(
+                    """
+                    SELECT owner_client_id, expires_at_ms
+                    FROM artifact_reservations
+                    WHERE artifact_id = ?
+                    """,
+                    (req.reserved_artifact_id,),
+                )
+                res_row = await cur_res.fetchone()
+                if res_row is None or int(res_row["expires_at_ms"]) <= now_ms:
+                    raise LocalArtifactsError(
+                        ErrorCode.ARTIFACT_NOT_FOUND,
+                        f"Reservation {req.reserved_artifact_id!r} not found or expired.",
+                    )
+                res_owner = str(res_row["owner_client_id"] or "")
+                if scoped_client_id is not None and res_owner != scoped_client_id:
+                    raise LocalArtifactsError(
+                        ErrorCode.FORBIDDEN_USER,
+                        "Client-scoped agent token cannot publish another client's reservation.",
+                    )
+                if res_owner and origin_client and origin_client != res_owner:
+                    raise LocalArtifactsError(
+                        ErrorCode.FORBIDDEN_USER,
+                        "Reservation owner_client_id does not match origin_client_id.",
+                    )
+                await conn.execute(
+                    "DELETE FROM artifact_reservations WHERE artifact_id = ?",
+                    (req.reserved_artifact_id,),
+                )
+                artifact_id = req.reserved_artifact_id
+            else:
+                artifact_id = generate_id("art")
+
+            binding_id: str | None = None
             session_id = req.session_id.strip()
             profile = req.fallback_target.profile or "default"
 
@@ -814,6 +848,18 @@ class ArtifactsRepoMixin:
             if drow is not None:
                 latest_delivery = self._row_to_delivery(drow)
 
+            cur_m = await conn.execute(
+                """
+                SELECT media_id, artifact_id, filename, mime_type, ext,
+                       size_bytes, sha256, width, height, duration_ms, created_at_ms
+                FROM artifact_media
+                WHERE artifact_id = ?
+                ORDER BY created_at_ms ASC, media_id ASC
+                """,
+                (artifact_id,),
+            )
+            media_items = [self._row_to_media_row(r).to_record(public_base_url) for r in await cur_m.fetchall()]
+
         return ArtifactFullResponse(
             artifact=summary,
             html=vrow["html"] if include_html else None,
@@ -825,6 +871,7 @@ class ArtifactsRepoMixin:
             recent_events=recent_events,
             latest_delivery=latest_delivery,
             versions=versions,
+            media=media_items,
             stream_cursor=cursor,
         )
 
@@ -1140,59 +1187,63 @@ class ArtifactsRepoMixin:
         req_hash = request_hash({"artifact_id": artifact_id})
         op = f"delete:{scoped_client_id}" if scoped_client_id is not None else "delete"
         changes: list[ChangeLogEntry] = []
-        async with self._transaction() as conn:
-            now_ms = self.clock.now_ms()
-            cached = await self._check_idempotency(conn, op, idempotency_key, req_hash, now_ms)
-            if cached is not None:
-                return True
+        async with self.coordinator.lock():
+            async with self._transaction() as conn:
+                now_ms = self.clock.now_ms()
+                cached = await self._check_idempotency(conn, op, idempotency_key, req_hash, now_ms)
+                if cached is not None:
+                    return True
 
-            cur = await conn.execute(
-                "SELECT binding_id, origin_client_id FROM artifacts WHERE artifact_id = ?",
-                (artifact_id,),
-            )
-            row = await cur.fetchone()
-            if row is None:
-                raise LocalArtifactsError(
-                    ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
+                cur = await conn.execute(
+                    "SELECT binding_id, origin_client_id FROM artifacts WHERE artifact_id = ?",
+                    (artifact_id,),
                 )
-            if scoped_client_id is not None and str(row["origin_client_id"] or "") != scoped_client_id:
-                raise LocalArtifactsError(
-                    ErrorCode.FORBIDDEN_USER,
-                    "Client-scoped agent token is not permitted to access another client's artifact.",
-                )
-            binding_id = row["binding_id"]
-            await conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
-            if binding_id:
-                cur_ref = await conn.execute(
-                    "SELECT 1 FROM artifacts WHERE binding_id = ? LIMIT 1",
-                    (binding_id,),
-                )
-                if await cur_ref.fetchone() is None:
-                    cur_dlv = await conn.execute(
-                        "SELECT 1 FROM deliveries WHERE binding_id = ? LIMIT 1",
+                row = await cur.fetchone()
+                if row is None:
+                    raise LocalArtifactsError(
+                        ErrorCode.ARTIFACT_NOT_FOUND, f"Artifact {artifact_id!r} not found."
+                    )
+                if scoped_client_id is not None and str(row["origin_client_id"] or "") != scoped_client_id:
+                    raise LocalArtifactsError(
+                        ErrorCode.FORBIDDEN_USER,
+                        "Client-scoped agent token is not permitted to access another client's artifact.",
+                    )
+                binding_id = row["binding_id"]
+                await conn.execute("DELETE FROM artifact_media WHERE artifact_id = ?", (artifact_id,))
+                await conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
+                if binding_id:
+                    cur_ref = await conn.execute(
+                        "SELECT 1 FROM artifacts WHERE binding_id = ? LIMIT 1",
                         (binding_id,),
                     )
-                    if await cur_dlv.fetchone() is None:
-                        await conn.execute(
-                            "DELETE FROM session_bindings WHERE binding_id = ?",
+                    if await cur_ref.fetchone() is None:
+                        cur_dlv = await conn.execute(
+                            "SELECT 1 FROM deliveries WHERE binding_id = ? LIMIT 1",
                             (binding_id,),
                         )
-            changes.append(
-                await self._insert_change(
+                        if await cur_dlv.fetchone() is None:
+                            await conn.execute(
+                                "DELETE FROM session_bindings WHERE binding_id = ?",
+                                (binding_id,),
+                            )
+                changes.append(
+                    await self._insert_change(
+                        conn,
+                        artifact_id,
+                        SSE_ARTIFACT_DELETED,
+                        {"artifact_id": artifact_id, "actor": actor},
+                        now_ms,
+                    )
+                )
+                await self._store_idempotency(
                     conn,
-                    artifact_id,
-                    SSE_ARTIFACT_DELETED,
-                    {"artifact_id": artifact_id, "actor": actor},
+                    op,
+                    idempotency_key,
+                    req_hash,
+                    {"ok": True, "artifact_id": artifact_id, "deleted": True},
                     now_ms,
                 )
-            )
-            await self._store_idempotency(
-                conn,
-                op,
-                idempotency_key,
-                req_hash,
-                {"ok": True, "artifact_id": artifact_id, "deleted": True},
-                now_ms,
-            )
+            # Clean up media directory after SQLite delete commits; Windows sharing violations are deferred.
+            await self.coordinator.remove_artifact_dir_safe(artifact_id)
         self._emit_entries(changes)
         return False

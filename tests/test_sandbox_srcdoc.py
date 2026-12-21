@@ -9,6 +9,8 @@ import sys
 from html.parser import HTMLParser
 from pathlib import Path
 
+import pytest
+
 from local_artifacts.server.sandbox import (
     FRAME_NONCE_PLACEHOLDER,
     HOST_NONCE_PLACEHOLDER,
@@ -16,6 +18,8 @@ from local_artifacts.server.sandbox import (
     build_srcdoc_template,
     load_vendor_manifest,
     parent_csp_header,
+    rewrite_media_url,
+    rewrite_srcset,
     sandbox_csp_meta_content,
     strict_host_csp_header,
 )
@@ -100,14 +104,14 @@ def test_csp_meta_is_very_first_head_child_and_exact() -> None:
     first_tag, first_attrs = inspector.head_tags[0]
     assert first_tag == "meta"
     assert first_attrs["http-equiv"] == "Content-Security-Policy"
-    assert first_attrs["content"] == sandbox_csp_meta_content(origin)
+    assert first_attrs["content"] == sandbox_csp_meta_content(origin, artifact_id="art_1")
     expected = (
         "default-src 'none'; "
         f"script-src 'unsafe-inline' {origin}/vendor/; "
         f"style-src 'unsafe-inline' {origin}/vendor/; "
-        f"img-src data: blob: {origin}/vendor/; "
+        f"img-src data: blob: {origin}/vendor/ {origin}/media/art_1/; "
         f"font-src data: {origin}/vendor/; "
-        "media-src data: blob:; "
+        f"media-src data: blob: {origin}/media/art_1/; "
         "connect-src 'none'; "
         "frame-src 'none'; "
         "object-src 'none'; "
@@ -150,7 +154,7 @@ def test_strips_base_and_author_csp_and_handles_duplicate_head() -> None:
         if tag == "meta" and (attrs.get("http-equiv") or "").lower() == "content-security-policy"
     ]
     assert len(csp_metas) == 1
-    assert csp_metas[0]["content"] == sandbox_csp_meta_content(origin)
+    assert csp_metas[0]["content"] == sandbox_csp_meta_content(origin, artifact_id="art_dup")
     assert any(tag == "title" for tag, _ in inspector.head_tags)
 
 
@@ -263,6 +267,24 @@ def test_parent_and_strict_host_csp_headers() -> None:
     assert "form-action 'self'" in csp
     assert "object-src 'none'" in csp
     assert f"{origin}/vendor/" in csp
+    assert "/media/" not in csp
+
+    scoped_parent = parent_csp_header(origin, artifact_id="art_media1")
+    assert f"img-src 'self' data: blob: {origin}/vendor/ {origin}/media/art_media1/;" in scoped_parent
+    assert f"media-src 'self' data: blob: {origin}/media/art_media1/;" in scoped_parent
+
+    scoped_meta = sandbox_csp_meta_content(origin, artifact_id="art_media1")
+    assert f"img-src data: blob: {origin}/vendor/ {origin}/media/art_media1/;" in scoped_meta
+    assert f"media-src data: blob: {origin}/media/art_media1/;" in scoped_meta
+    assert "connect-src 'none';" in scoped_meta
+
+    unscoped_meta = sandbox_csp_meta_content(origin)
+    assert "/media/" not in unscoped_meta
+
+    with pytest.raises(ValueError):
+        sandbox_csp_meta_content(origin, artifact_id="art_bad;script-src *")
+    with pytest.raises(ValueError):
+        parent_csp_header(origin, artifact_id="../escape")
 
     strict = strict_host_csp_header(origin)
     assert "'unsafe-inline'" not in strict
@@ -481,6 +503,7 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
     js_files = [
         static_dir / "host-common.js",
         static_dir / "host-hub.js",
+        static_dir / "host-lightbox.js",
         static_dir / "host-viewer.js",
         static_dir / "login.js",
         static_dir / "sdk" / "artifact-bridge.js",
@@ -502,3 +525,486 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
     assert "Object.create(null)" in sdk_text
     assert "event.persisted" in sdk_text
     assert "title: String(rawMeta.title" in sdk_text
+    assert '"1.1.0"' in sdk_text
+    assert '"1.0.0"' not in sdk_text
+
+
+def test_media_url_and_whatwg_srcset_rewriting_no_crossorigin() -> None:
+    origin = "https://artifacts.example.ts.net"
+    aid = "art_media42"
+    other_aid = "art_other99"
+    mid1 = "med_0123456789abcdef"
+    mid2 = "med_fedcba9876543210"
+    tok = "1700003600.deadbeef"
+
+    # Direct URL rewriting preserves other query params, replaces mt, and preserves #t=0.5.
+    assert (
+        rewrite_media_url(f"/media/{aid}/{mid1}.mp4?v=2&mt=old#t=0.5", origin, aid, tok)
+        == f"{origin}/media/{aid}/{mid1}.mp4?v=2&mt={tok}#t=0.5"
+    )
+    assert (
+        rewrite_media_url(f"{origin}/media/{aid}/{mid1}.png?foo=bar", origin, aid, tok)
+        == f"{origin}/media/{aid}/{mid1}.png?foo=bar&mt={tok}"
+    )
+    # Cross-artifact, external, and invalid paths are left untouched.
+    assert rewrite_media_url(f"/media/{other_aid}/{mid1}.png", origin, aid, tok) == f"/media/{other_aid}/{mid1}.png"
+    assert (
+        rewrite_media_url(f"https://evil.example/media/{aid}/{mid1}.png", origin, aid, tok)
+        == f"https://evil.example/media/{aid}/{mid1}.png"
+    )
+    assert rewrite_media_url(f"/media/{aid}/not-a-media-id.svg", origin, aid, tok) == f"/media/{aid}/not-a-media-id.svg"
+
+    # WHATWG srcset: commas inside data: URLs must NOT split candidates, and descriptors stay intact.
+    data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    srcset_in = (
+        f"{data_uri} 1x, "
+        f"/media/{aid}/{mid1}.png?w=800&mt=stale 800w, "
+        f"{origin}/media/{aid}/{mid2}.webp#frag 2x, "
+        f"/media/{other_aid}/{mid1}.png 3x"
+    )
+    srcset_out = rewrite_srcset(srcset_in, origin, aid, tok)
+    assert f"{data_uri} 1x," in srcset_out
+    assert f"{origin}/media/{aid}/{mid1}.png?w=800&mt={tok} 800w," in srcset_out
+    assert f"{origin}/media/{aid}/{mid2}.webp?mt={tok}#frag 2x," in srcset_out
+    assert f"/media/{other_aid}/{mid1}.png 3x" in srcset_out
+
+    # Trailing comma without descriptor is preserved cleanly.
+    assert (
+        rewrite_srcset(f"/media/{aid}/{mid1}.png, /media/{aid}/{mid2}.png 2x", origin, aid, tok)
+        == f"{origin}/media/{aid}/{mid1}.png?mt={tok}, {origin}/media/{aid}/{mid2}.png?mt={tok} 2x"
+    )
+
+    author_html = (
+        f'<picture><source srcset="/media/{aid}/{mid1}.webp 1x, /media/{aid}/{mid2}.webp 2x">'
+        f'<img src="/media/{aid}/{mid1}.png?sz=lg" srcset="{data_uri} 1x, /media/{aid}/{mid2}.png 2x" alt="Pic"></picture>'
+        f'<video src="/media/{aid}/{mid1}.mp4#t=0.5" poster="/media/{aid}/{mid2}.jpg" controls></video>'
+        f'<audio src="/media/{aid}/{mid1}.mp3"></audio>'
+        f'<img src="/media/{other_aid}/{mid1}.png" alt="Cross">'
+        f'<script src="/vendor/chartjs.js"></script>'
+    )
+    srcdoc = assemble_srcdoc(
+        author_html,
+        public_origin=origin,
+        artifact_id=aid,
+        version=1,
+        frame_nonce="fn",
+        host_nonce="hn",
+        media_token=tok,
+    )
+    inspector = _HeadInspector()
+    inspector.feed(srcdoc)
+    assert inspector.bootstrap_json is not None
+    boot = json.loads(inspector.bootstrap_json)
+    assert boot["mediaToken"] == tok
+
+    by_tag: dict[str, list[dict[str, str | None]]] = {}
+    for tag, attrs in inspector.all_tags:
+        by_tag.setdefault(tag, []).append(attrs)
+
+    img_same, img_cross = by_tag["img"]
+    assert img_same["src"] == f"{origin}/media/{aid}/{mid1}.png?sz=lg&mt={tok}"
+    assert f"{data_uri} 1x," in (img_same["srcset"] or "")
+    assert f"{origin}/media/{aid}/{mid2}.png?mt={tok} 2x" in (img_same["srcset"] or "")
+    assert "crossorigin" not in img_same
+    assert img_cross["src"] == f"/media/{other_aid}/{mid1}.png"
+    assert "crossorigin" not in img_cross
+
+    source = by_tag["source"][0]
+    assert f"{origin}/media/{aid}/{mid1}.webp?mt={tok} 1x" in (source["srcset"] or "")
+    assert f"{origin}/media/{aid}/{mid2}.webp?mt={tok} 2x" in (source["srcset"] or "")
+    assert "crossorigin" not in source
+
+    video = by_tag["video"][0]
+    assert video["src"] == f"{origin}/media/{aid}/{mid1}.mp4?mt={tok}#t=0.5"
+    assert video["poster"] == f"{origin}/media/{aid}/{mid2}.jpg?mt={tok}"
+    assert "crossorigin" not in video
+
+    audio = by_tag["audio"][0]
+    assert audio["src"] == f"{origin}/media/{aid}/{mid1}.mp3?mt={tok}"
+    assert "crossorigin" not in audio
+
+    vendor_script = next(
+        a for a in by_tag["script"] if (a.get("src") or "").startswith(f"{origin}/vendor/")
+    )
+    assert vendor_script["crossorigin"] == "anonymous"
+
+
+def test_node_vm_lightbox_and_bridge_unit_tests() -> None:
+    node = shutil.which("node")
+    assert node, "node is required for lightbox and SDK VM tests"
+    static_dir = Path(__file__).resolve().parent.parent / "src" / "local_artifacts" / "server" / "static"
+    lightbox_path = (static_dir / "host-lightbox.js").as_posix()
+    sdk_path = (static_dir / "sdk" / "artifact-bridge.js").as_posix()
+
+    js_harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const lightboxCode = fs.readFileSync(process.env.LA_LIGHTBOX_JS, "utf8");
+const sdkCode = fs.readFileSync(process.env.LA_SDK_JS, "utf8");
+
+// --- Test 1: LALightbox.validateLightboxMediaUrl + teardown ---
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const listeners = new Map();
+  const classes = new Set();
+  const calls = [];
+  return {
+    id,
+    tagName: tag || "DIV",
+    hidden: true,
+    textContent: "",
+    className: "",
+    alt: "",
+    calls,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); calls.push(["setAttribute", k, String(v)]); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); calls.push(["removeAttribute", k]); },
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    removeEventListener(ev, fn) {
+      const arr = listeners.get(ev) || [];
+      listeners.set(ev, arr.filter((x) => x !== fn));
+    },
+    dispatch(ev, obj) {
+      for (const fn of listeners.get(ev) || []) fn(obj || { target: this, preventDefault() {} });
+    },
+    focus() { calls.push(["focus"]); },
+    pause() { calls.push(["pause"]); },
+    load() { calls.push(["load"]); },
+    requestFullscreen() { calls.push(["requestFullscreen"]); return Promise.resolve(); },
+    contains() { return false; },
+  };
+}
+
+const origin = "https://artifacts.example.ts.net";
+const aid = "art_vm1";
+const mid = "med_0123456789abcdef";
+
+const lbElements = {
+  "la-lightbox": makeEl("la-lightbox"),
+  "la-lightbox-counter": makeEl("la-lightbox-counter"),
+  "la-lightbox-zoom": makeEl("la-lightbox-zoom", "BUTTON"),
+  "la-lightbox-fullscreen": makeEl("la-lightbox-fullscreen", "BUTTON"),
+  "la-lightbox-close": makeEl("la-lightbox-close", "BUTTON"),
+  "la-lightbox-prev": makeEl("la-lightbox-prev", "BUTTON"),
+  "la-lightbox-next": makeEl("la-lightbox-next", "BUTTON"),
+  "la-lightbox-img": makeEl("la-lightbox-img", "IMG"),
+  "la-lightbox-video": makeEl("la-lightbox-video", "VIDEO"),
+  "la-lightbox-caption": makeEl("la-lightbox-caption"),
+};
+const docListeners = new Map();
+const prevFocusEl = makeEl("trigger-btn", "BUTTON");
+const fakeDoc = {
+  body: makeEl("body", "BODY"),
+  activeElement: prevFocusEl,
+  fullscreenElement: null,
+  getElementById(id) { return lbElements[id] || null; },
+  addEventListener(ev, fn) {
+    if (!docListeners.has(ev)) docListeners.set(ev, []);
+    docListeners.get(ev).push(fn);
+  },
+  removeEventListener(ev, fn) {
+    const arr = docListeners.get(ev) || [];
+    docListeners.set(ev, arr.filter((x) => x !== fn));
+  },
+  dispatchKey(key) {
+    const ev = { key, prevented: false, preventDefault() { this.prevented = true; } };
+    for (const fn of docListeners.get("keydown") || []) fn(ev);
+    return ev;
+  },
+};
+const scrollCalls = [];
+const fakeWin = {
+  document: fakeDoc,
+  location: { origin },
+  scrollX: 0,
+  scrollY: 120,
+  scrollTo(x, y) { scrollCalls.push([x, y]); },
+};
+fakeWin.window = fakeWin;
+vm.runInNewContext(lightboxCode, { window: fakeWin, URL, console, globalThis: fakeWin });
+
+const validate = fakeWin.LALightbox.validateLightboxMediaUrl;
+// Allowed
+assert.equal(validate("data:image/png;base64,iVBORw0KGgo=", "image", aid, origin), "data:image/png;base64,iVBORw0KGgo=");
+assert.equal(
+  validate(`${origin}/media/${aid}/${mid}.png?mt=123.abc&v=1#frag`, "image", aid, origin),
+  `/media/${aid}/${mid}.png?v=1#frag`
+);
+assert.equal(
+  validate(`/media/${aid}/${mid}.mp4?mt=999.def#t=0.5`, "video", aid, origin),
+  `/media/${aid}/${mid}.mp4#t=0.5`
+);
+// Rejected
+assert.equal(validate("javascript:alert(1)", "image", aid, origin), "");
+assert.equal(validate("data:text/html,<script>alert(1)</script>", "image", aid, origin), "");
+assert.equal(validate("data:image/svg+xml,<svg/>", "image", aid, origin), "");
+assert.equal(validate("data:image/png;base64,AAAA", "video", aid, origin), "");
+assert.equal(validate(`https://evil.example/media/${aid}/${mid}.png`, "image", aid, origin), "");
+assert.equal(validate(`/media/art_other/${mid}.png`, "image", aid, origin), "");
+assert.equal(validate(`/media/${aid}/../secret.png`, "image", aid, origin), "");
+assert.equal(validate(`/media/${aid}/%2e%2e/secret.png`, "image", aid, origin), "");
+assert.equal(validate(`/media/${aid}/bad.svg`, "image", aid, origin), "");
+
+const lb = fakeWin.LALightbox.create({ artifactId: aid, origin, document: fakeDoc, window: fakeWin });
+assert.equal(
+  lb.open({
+    items: [
+      { type: "video", src: `/media/${aid}/${mid}.mp4?mt=tok#t=1.2`, poster: `/media/${aid}/${mid}.jpg?mt=tok`, caption: "Clip" },
+      { type: "image", src: `/media/${aid}/${mid}.png?mt=tok`, alt: "Frame" },
+      { type: "image", src: "javascript:alert(1)" },
+    ],
+    index: 0,
+  }),
+  true
+);
+assert.equal(lb.getCount(), 2);
+assert.equal(lbElements["la-lightbox"].hidden, false);
+assert.equal(lbElements["la-lightbox-video"].getAttribute("src"), `/media/${aid}/${mid}.mp4#t=1.2`);
+assert.equal(lbElements["la-lightbox-video"].getAttribute("poster"), `/media/${aid}/${mid}.jpg`);
+assert.equal(lbElements["la-lightbox-counter"].textContent, "1 / 2");
+
+// Direct fullscreen button works
+lbElements["la-lightbox-fullscreen"].dispatch("click");
+assert.ok(lbElements["la-lightbox"].calls.some((c) => c[0] === "requestFullscreen"));
+
+// Switching from video -> image tears down video src/poster and pauses/loads
+lbElements["la-lightbox-video"].calls.length = 0;
+fakeDoc.dispatchKey("ArrowRight");
+assert.equal(lb.getIndex(), 1);
+assert.equal(lbElements["la-lightbox-img"].getAttribute("src"), `/media/${aid}/${mid}.png`);
+assert.ok(lbElements["la-lightbox-video"].calls.some((c) => c[0] === "pause"));
+assert.ok(lbElements["la-lightbox-video"].calls.some((c) => c[0] === "removeAttribute" && c[1] === "src"));
+assert.ok(lbElements["la-lightbox-video"].calls.some((c) => c[0] === "removeAttribute" && c[1] === "poster"));
+assert.ok(lbElements["la-lightbox-video"].calls.some((c) => c[0] === "load"));
+
+// Zoom toggle via 'z'
+fakeDoc.dispatchKey("z");
+assert.equal(lbElements["la-lightbox-zoom"].getAttribute("aria-pressed"), "true");
+
+// Escape closes lightbox, removes img src, restores focus and scroll
+lbElements["la-lightbox-img"].calls.length = 0;
+fakeDoc.dispatchKey("Escape");
+assert.equal(lb.isOpen(), false);
+assert.equal(lbElements["la-lightbox"].hidden, true);
+assert.ok(lbElements["la-lightbox-img"].calls.some((c) => c[0] === "removeAttribute" && c[1] === "src"));
+assert.ok(prevFocusEl.calls.some((c) => c[0] === "focus"));
+assert.deepEqual(scrollCalls[0], [0, 120]);
+lb.destroy();
+
+// --- Test 2: ArtifactBridge SDK v1.1.0 (mediaUrl, mediaToken secrecy, openLightbox, click delegation) ---
+const posted = [];
+const bootData = {
+  frameNonce: "fn_1",
+  hostNonce: "hn_1",
+  parentOrigin: origin,
+  mediaToken: "1700003600.secretcap",
+  meta: {
+    artifactId: aid,
+    version: 2,
+    title: "Test",
+    pushMode: "explicit_submit",
+    debounceMs: 2000,
+    stateSchemaVersion: 1,
+    stateRevision: 0,
+    theme: "dark",
+  },
+  state: {},
+};
+let bootRemoved = false;
+const bootEl = {
+  textContent: JSON.stringify(bootData),
+  parentNode: { removeChild() { bootRemoved = true; } },
+};
+const sdkDocListeners = new Map();
+const sdkWinListeners = new Map();
+let groupImgs = [];
+const sdkDoc = {
+  readyState: "complete",
+  documentElement: { setAttribute() {} },
+  querySelector(sel) {
+    if (sel.includes("la-bootstrap")) return bootEl;
+    return null;
+  },
+  querySelectorAll(sel) {
+    if (sel === "img[data-lightbox-group]") return groupImgs;
+    return [];
+  },
+  addEventListener(ev, fn) {
+    if (!sdkDocListeners.has(ev)) sdkDocListeners.set(ev, []);
+    sdkDocListeners.get(ev).push(fn);
+  },
+};
+const sdkWin = {
+  parent: {
+    postMessage(msg, targetOrigin) {
+      posted.push({ msg, targetOrigin });
+    },
+  },
+  addEventListener(ev, fn) {
+    if (!sdkWinListeners.has(ev)) sdkWinListeners.set(ev, []);
+    sdkWinListeners.get(ev).push(fn);
+  },
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
+};
+sdkWin.window = sdkWin;
+vm.runInNewContext(sdkCode, {
+  window: sdkWin,
+  document: sdkDoc,
+  TextEncoder,
+  console,
+  setTimeout,
+  clearTimeout,
+  Promise,
+  Map,
+  Set,
+  Object,
+  JSON,
+  Date,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Error,
+  TypeError,
+});
+
+const bridge = sdkWin.ArtifactBridge;
+assert.equal(bootRemoved, true);
+assert.equal(bridge.getMeta().sdkVersion, "1.1.0");
+assert.equal("mediaToken" in bridge.getMeta(), false);
+
+// mediaUrl handles bare ID, relative path, absolute path, query, and #t=0.5
+assert.equal(
+  bridge.mediaUrl(`${mid}.png`),
+  `${origin}/media/${aid}/${mid}.png?mt=1700003600.secretcap`
+);
+assert.equal(
+  bridge.mediaUrl(`/media/${aid}/${mid}.mp4?mt=old&a=1#t=0.5`),
+  `${origin}/media/${aid}/${mid}.mp4?a=1&mt=1700003600.secretcap#t=0.5`
+);
+assert.equal(
+  bridge.mediaUrl(`${origin}/media/${aid}/${mid}.webp`),
+  `${origin}/media/${aid}/${mid}.webp?mt=1700003600.secretcap`
+);
+assert.equal(bridge.mediaUrl(`/media/art_other/${mid}.png`), `/media/art_other/${mid}.png`);
+assert.equal(bridge.mediaUrl("https://evil.example/x.png"), "https://evil.example/x.png");
+
+// openLightbox caps payload below 200 KiB
+posted.length = 0;
+const bigData = "data:image/png;base64," + "A".repeat(120 * 1024);
+assert.equal(
+  bridge.openLightbox({
+    items: [
+      { type: "image", src: bigData, alt: "one" },
+      { type: "image", src: bigData, alt: "two" },
+    ],
+    index: 1,
+  }),
+  true
+);
+const lbPost = posted.find((p) => p.msg.type === "bridge.open_lightbox");
+assert.ok(lbPost);
+assert.equal(lbPost.msg.items.length, 1);
+assert.equal(lbPost.msg.index, 0);
+assert.equal(lbPost.msg.items[0].alt, "two");
+assert.ok(new TextEncoder().encode(JSON.stringify(lbPost.msg)).length < 200 * 1024);
+
+// Single item > 200 KiB is refused
+posted.length = 0;
+const hugeData = "data:image/png;base64," + "B".repeat(210 * 1024);
+assert.equal(bridge.openLightbox({ items: [{ type: "image", src: hugeData }], index: 0 }), false);
+assert.equal(posted.length, 0);
+
+// Automatic bubble-phase click handler
+function makeImg(attrs, opts) {
+  return {
+    tagName: "IMG",
+    currentSrc: (opts && opts.currentSrc) || "",
+    src: (opts && opts.src) || attrs.src || "",
+    parentNode: (opts && opts.parent) || null,
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    closest(sel) {
+      if (opts && opts.closestMatch && sel.split(",").some((s) => s.trim() === opts.closestMatch)) return {};
+      return null;
+    },
+  };
+}
+const clickHandlers = sdkDocListeners.get("click");
+const fireClick = (target, defaultPrevented) => {
+  for (const fn of clickHandlers) fn({ target, defaultPrevented: Boolean(defaultPrevented) });
+};
+
+// Skipped cases
+posted.length = 0;
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png`, "data-no-lightbox": "" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }, { closestMatch: "a" }), false);
+fireClick(makeImg({ src: `/media/${aid}/${mid}.png` }), true);
+assert.equal(posted.length, 0);
+
+// Opt-in inside link with data-lightbox works and uses currentSrc
+fireClick(
+  makeImg({ src: "/fallback.png", "data-lightbox": "", alt: "Hero" }, { currentSrc: `/media/${aid}/${mid}.webp`, closestMatch: "a" }),
+  false
+);
+assert.equal(posted.length, 1);
+assert.equal(posted[0].msg.items[0].src, `${origin}/media/${aid}/${mid}.webp?mt=1700003600.secretcap`);
+
+// Grouping with data-lightbox-group
+const g1 = makeImg({ src: `/media/${aid}/${mid}.png`, "data-lightbox-group": "gallery" });
+const g2 = makeImg({ src: `/media/${aid}/${mid}.jpg`, "data-lightbox-group": "gallery" });
+groupImgs = [g1, g2];
+posted.length = 0;
+fireClick(g2, false);
+assert.equal(posted.length, 1);
+assert.equal(posted[0].msg.items.length, 2);
+assert.equal(posted[0].msg.index, 1);
+
+// Host token refresh updates private closure without exposing on getMeta()
+const msgListeners = sdkWinListeners.get("message");
+for (const fn of msgListeners) {
+  fn({
+    source: sdkWin.parent,
+    origin,
+    data: {
+      channel: "local-artifacts:v1",
+      hostNonce: "hn_1",
+      type: "host.media_token",
+      ok: true,
+      mediaToken: "1700007200.rotated",
+    },
+  });
+}
+assert.equal("mediaToken" in bridge.getMeta(), false);
+assert.equal(
+  bridge.mediaUrl(`${mid}.png`),
+  `${origin}/media/${aid}/${mid}.png?mt=1700007200.rotated`
+);
+
+console.log("ALL_NODE_VM_TESTS_OK");
+"""
+    proc = subprocess.run(
+        [node, "-e", js_harness],
+        env={
+            **dict(__import__("os").environ),
+            "LA_LIGHTBOX_JS": lightbox_path,
+            "LA_SDK_JS": sdk_path,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ALL_NODE_VM_TESTS_OK" in proc.stdout

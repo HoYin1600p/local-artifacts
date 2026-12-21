@@ -72,6 +72,15 @@ class PublishArtifactRequest(BaseModel):
     origin_client_id: str = ""
     fallback_target: FallbackTarget = Field(default_factory=FallbackTarget)
     created_by: str = ""
+    reserved_artifact_id: str | None = None
+
+    @field_validator("reserved_artifact_id")
+    @classmethod
+    def check_reserved_artifact_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = validate_safe_identifier(value, field_name="reserved_artifact_id", allow_empty=True)
+        return cleaned or None
 
     @field_validator("session_id")
     @classmethod
@@ -283,6 +292,32 @@ class DeliveryRecord(BaseModel):
     delivered_at_ms: int | None = None
 
 
+class ArtifactMediaRecord(BaseModel):
+    media_id: str
+    artifact_id: str
+    filename: str
+    mime_type: str
+    size_bytes: int = Field(ge=1)
+    sha256: str
+    src: str
+    url: str
+    width: int | None = None
+    height: int | None = None
+    duration_ms: int | None = None
+    created_at_ms: int
+
+
+class ArtifactMediaListResponse(BaseModel):
+    artifact_id: str
+    total_bytes: int = 0
+    items: list[ArtifactMediaRecord] = Field(default_factory=list)
+
+
+class ReserveArtifactResponse(BaseModel):
+    artifact_id: str
+    expires_at_ms: int
+
+
 class ArtifactFullResponse(BaseModel):
     artifact: ArtifactSummary
     html: str | None = None
@@ -294,6 +329,7 @@ class ArtifactFullResponse(BaseModel):
     recent_events: list[EventRecord] = Field(default_factory=list)
     latest_delivery: DeliveryRecord | None = None
     versions: list[int] = Field(default_factory=list)
+    media: list[ArtifactMediaRecord] = Field(default_factory=list)
     stream_cursor: int = 0
 
 

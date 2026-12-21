@@ -19,10 +19,16 @@ import local_artifacts
 from local_artifacts import __version__
 from local_artifacts.bridge import discovery as disc_mod
 from local_artifacts.core.config import ClientConfig
-from local_artifacts.core.constants import ErrorCode, Harness
+from local_artifacts.core.constants import MEDIA_STREAM_CHUNK_BYTES, ErrorCode, Harness
 from local_artifacts.core.errors import LocalArtifactsError, error_envelope
 from local_artifacts.mcp_client import cli, cli_ops
-from local_artifacts.mcp_client.client import ArtifactClient, SyncArtifactClient
+from local_artifacts.mcp_client.client import (
+    ArtifactClient,
+    SyncArtifactClient,
+    guess_media_mime_and_name,
+    parse_media_spec,
+    substitute_media_placeholders,
+)
 from local_artifacts.mcp_client.mcp_server import _import_mcp_server, create_mcp_server
 from local_artifacts.mcp_client.session_detect import resolve_session_context
 
@@ -145,6 +151,30 @@ def test_session_detect_never_reads_csrf_token() -> None:
 # ---------------------------------------------------------------------------
 # ArtifactClient & SyncArtifactClient tests
 # ---------------------------------------------------------------------------
+
+
+def _sample_media(
+    artifact_id: str = "art_1",
+    media_id: str = "med_0123456789abcdef",
+    filename: str = "shot.png",
+    mime_type: str = "image/png",
+    size_bytes: int = 1234,
+) -> dict[str, Any]:
+    src = f"/media/{artifact_id}/{media_id}"
+    return {
+        "media_id": media_id,
+        "artifact_id": artifact_id,
+        "filename": filename,
+        "mime_type": mime_type,
+        "size_bytes": size_bytes,
+        "sha256": "a" * 64,
+        "src": src,
+        "url": f"https://artifacts.example.ts.net{src}",
+        "width": 100,
+        "height": 80,
+        "duration_ms": None,
+        "created_at_ms": 1,
+    }
 
 
 def _sample_summary(artifact_id: str = "art_1", version: int = 1) -> dict[str, Any]:
@@ -376,14 +406,39 @@ def test_mcp_cli_help_and_version_exit_cleanly() -> None:
     assert __version__ in ver_proc.stdout
 
 
-async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for var in ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_PROJECT_ID", "HERMES_SESSION_ID", "CODEX_THREAD_ID"):
         monkeypatch.delenv(var, raising=False)
 
     published_bodies: list[dict[str, Any]] = []
+    reserved_ids: list[str] = []
+    uploaded_headers: list[dict[str, str]] = []
+    media_file = tmp_path / "hero.png"
+    media_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 128)
+    svg_file = tmp_path / "bad.svg"
+    svg_file.write_text("<svg></svg>", encoding="utf-8")
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.method == "POST" and path == "/api/v1/artifacts/reserve":
+            rid = f"art_res_{len(reserved_ids) + 1}"
+            reserved_ids.append(rid)
+            return httpx.Response(201, json={"artifact_id": rid, "expires_at_ms": 9999999999})
+        if request.method == "POST" and path.endswith("/media"):
+            aid = path.split("/")[4]
+            uploaded_headers.append(dict(request.headers))
+            return httpx.Response(201, json=_sample_media(artifact_id=aid, media_id="med_0000111122223333", filename="hero.png"))
+        if request.method == "GET" and path == "/api/v1/artifacts/art_mcp/media":
+            return httpx.Response(
+                200,
+                json={
+                    "artifact_id": "art_mcp",
+                    "total_bytes": 136,
+                    "items": [_sample_media(artifact_id="art_mcp", media_id="med_0000111122223333")],
+                },
+            )
+        if request.method == "DELETE" and path == "/api/v1/artifacts/art_mcp/media/med_0000111122223333":
+            return httpx.Response(200, json={"ok": True, "deleted": True})
         if request.method == "POST" and path == "/api/v1/artifacts":
             published_bodies.append(json.loads(request.content.decode("utf-8")))
             return httpx.Response(201, json=_sample_summary("art_mcp", version=1))
@@ -426,18 +481,30 @@ async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch)
             "list_artifacts",
             "ack_event",
             "close_artifact",
+            "upload_media",
+            "list_media",
+            "delete_media",
         }
         assert set(by_name.keys()) == expected
+        assert len(by_name) == 11
 
-        for ro_name in ("get_artifact", "get_event", "list_artifacts"):
+        for ro_name in ("get_artifact", "get_event", "list_artifacts", "list_media"):
             ann = by_name[ro_name].annotations
             assert ann is not None
             dumped = ann.model_dump(by_alias=True)
             assert dumped["readOnlyHint"] is True
             assert dumped["destructiveHint"] is False
 
-        close_ann = by_name["close_artifact"].annotations.model_dump(by_alias=True)
-        assert close_ann["destructiveHint"] is True
+        for safe_name in ("upload_media",):
+            ann = by_name[safe_name].annotations
+            assert ann is not None
+            dumped = ann.model_dump(by_alias=True)
+            assert dumped["readOnlyHint"] is False
+            assert dumped["destructiveHint"] is False
+
+        for dest_name in ("close_artifact", "delete_media"):
+            ann = by_name[dest_name].annotations.model_dump(by_alias=True)
+            assert ann["destructiveHint"] is True
 
         # Invoke publish_artifact through MCP dispatch; notify_only omits cwd.
         pub_res = await server.call_tool(
@@ -456,6 +523,27 @@ async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch)
         assert pub_payload["version"] == 1
         assert pub_payload["current_version"] == 1
         assert published_bodies[0]["fallback_target"]["cwd"] == ""
+
+        # Invoke publish_artifact with media_paths -> reserve -> upload -> substitute -> publish v1
+        pub_media_res = await server.call_tool(
+            "publish_artifact",
+            {
+                "title": "MCP Media",
+                "html": '<img src="media:cover"><img src="media:hero.png">',
+                "harness": "hermes",
+                "session_id": "h-sess-1",
+                "media_paths": [f"cover={media_file}"],
+            },
+        )
+        is_err, pub_media_payload = _extract_tool_result(pub_media_res)
+        assert not is_err
+        assert pub_media_payload["version"] == 1
+        assert reserved_ids == ["art_res_1"]
+        assert published_bodies[1]["reserved_artifact_id"] == "art_res_1"
+        assert (
+            published_bodies[1]["html"]
+            == '<img src="/media/art_res_1/med_0000111122223333"><img src="/media/art_res_1/med_0000111122223333">'
+        )
 
         # Calling publish without session_id when await_input=True raises ToolError
         _, _, tool_error_cls = _import_mcp_server()
@@ -491,7 +579,16 @@ async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch)
             )
         assert "INVALID_REQUEST" in str(upd_exc.value)
 
-        # Exercise remaining 7 tools
+        # upload_media rejects SVG with ToolError(INVALID_REQUEST)
+        with pytest.raises(tool_error_cls) as svg_exc:
+            await server.call_tool(
+                "upload_media",
+                {"artifact_id": "art_mcp", "file_path": str(svg_file)},
+            )
+        assert "INVALID_REQUEST" in str(svg_exc.value)
+        assert "svg" in str(svg_exc.value).lower()
+
+        # Exercise remaining 10 tools (including upload_media, list_media, delete_media)
         is_err, _ = _extract_tool_result(
             await server.call_tool("update_artifact", {"artifact_id": "art_mcp", "expected_version": 1})
         )
@@ -514,6 +611,40 @@ async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch)
         assert not is_err
         is_err, _ = _extract_tool_result(await server.call_tool("ack_event", {"event_id": "evt_9", "status": "idle"}))
         assert not is_err
+        is_err, up_payload = _extract_tool_result(
+            await server.call_tool(
+                "upload_media",
+                {
+                    "artifact_id": "art_mcp",
+                    "file_path": str(media_file),
+                    "filename": "my hero.png",
+                    "idempotency_key": "idem_mcp_up",
+                },
+            )
+        )
+        assert not is_err
+        assert up_payload["media_id"] == "med_0000111122223333"
+        assert uploaded_headers[-1]["x-media-filename"] == "my%20hero.png"
+        assert uploaded_headers[-1]["idempotency-key"] == "idem_mcp_up"
+
+        is_err, lm_payload = _extract_tool_result(await server.call_tool("list_media", {"artifact_id": "art_mcp"}))
+        assert not is_err
+        assert lm_payload["artifact_id"] == "art_mcp"
+        assert len(lm_payload["items"]) == 1
+
+        is_err, dm_payload = _extract_tool_result(
+            await server.call_tool(
+                "delete_media",
+                {
+                    "artifact_id": "art_mcp",
+                    "media_id": "med_0000111122223333",
+                    "idempotency_key": "idem_mcp_del",
+                },
+            )
+        )
+        assert not is_err
+        assert dm_payload == {"ok": True, "deleted": True}
+
         is_err, arch_payload = _extract_tool_result(
             await server.call_tool("close_artifact", {"artifact_id": "art_mcp", "delete": False})
         )
@@ -952,3 +1083,530 @@ def test_cli_main_error_classification(
     monkeypatch.setattr(cli, "_cmd_list", lambda args: (_ for _ in ()).throw(TypeError("bad type")))
     assert cli.main(["list", "--json"]) == 1
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "INVALID_REQUEST"
+
+
+# ---------------------------------------------------------------------------
+# v0.2.0 Media helpers, streaming upload, reserve->publish, and CLI tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_media_spec_handles_aliases_windows_drives_and_equals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Explicit alias with relative and Windows absolute paths
+    assert parse_media_spec("hero=images/chart.png") == ("hero", Path("images/chart.png"))
+    assert parse_media_spec("fig_1.a=C:\\dir\\pic.png") == ("fig_1.a", Path("C:\\dir\\pic.png"))
+    assert parse_media_spec("clip=a=b.mp4") == ("clip", Path("a=b.mp4"))
+
+    # Windows drive letter path containing '=' must NOT be mis-split
+    win_eq = r"D:\demo\foo=bar.png"
+    alias_win, path_win = parse_media_spec(win_eq)
+    assert path_win == Path(win_eq)
+    assert alias_win == Path(win_eq).name
+    assert alias_win != "D:\\demo\\foo"
+
+    # POSIX path containing '=' must NOT be mis-split
+    posix_eq = "/tmp/charts/a=b.png"
+    alias_posix, path_posix = parse_media_spec(posix_eq)
+    assert path_posix == Path(posix_eq)
+    assert alias_posix == Path(posix_eq).name
+
+    # Existing relative file containing '=' must NOT be mis-split
+    local_eq = tmp_path / "a=b.png"
+    local_eq.write_bytes(b"png")
+    monkeypatch.chdir(tmp_path)
+    assert parse_media_spec("a=b.png") == ("a=b.png", Path("a=b.png"))
+
+    # Plain path
+    assert parse_media_spec(str(tmp_path / "shot.webp")) == ("shot.webp", tmp_path / "shot.webp")
+
+    # Invalid specs
+    with pytest.raises(ValueError, match="empty"):
+        parse_media_spec("")
+    with pytest.raises(ValueError, match="empty"):
+        parse_media_spec("   ")
+    with pytest.raises(ValueError, match="empty"):
+        parse_media_spec("hero=")
+
+
+def test_guess_media_mime_and_name_allowlist_and_rejection() -> None:
+    assert guess_media_mime_and_name(Path("a.png")) == ("image/png", "a.png")
+    assert guess_media_mime_and_name(Path("PHOTO.JPG")) == ("image/jpeg", "PHOTO.JPG")
+    assert guess_media_mime_and_name(Path("p.jpeg")) == ("image/jpeg", "p.jpeg")
+    assert guess_media_mime_and_name(Path("anim.webp")) == ("image/webp", "anim.webp")
+    assert guess_media_mime_and_name(Path("loop.gif")) == ("image/gif", "loop.gif")
+    assert guess_media_mime_and_name(Path("clip.mp4")) == ("video/mp4", "clip.mp4")
+    assert guess_media_mime_and_name(Path("clip.webm")) == ("video/webm", "clip.webm")
+    assert guess_media_mime_and_name(Path("clip.mov")) == ("video/quicktime", "clip.mov")
+    assert guess_media_mime_and_name(Path("song.mp3")) == ("audio/mpeg", "song.mp3")
+    assert guess_media_mime_and_name(Path("sfx.wav")) == ("audio/wav", "sfx.wav")
+    assert guess_media_mime_and_name(Path("voice.ogg")) == ("audio/ogg", "voice.ogg")
+
+    # Safe basename extracted from override
+    assert guess_media_mime_and_name(Path("raw.png"), filename="dir/my shot.png") == ("image/png", "my shot.png")
+
+    # Disallowed extensions rejected clearly
+    for bad in ("vec.svg", "page.html", "script.js", "noext"):
+        with pytest.raises(ValueError, match="Unsupported media"):
+            guess_media_mime_and_name(Path(bad))
+
+    # Cannot spoof SVG as PNG or rename PNG to SVG
+    with pytest.raises(ValueError, match="Unsupported media"):
+        guess_media_mime_and_name(Path("evil.svg"), filename="safe.png")
+    with pytest.raises(ValueError, match="Unsupported media"):
+        guess_media_mime_and_name(Path("safe.png"), filename="evil.svg")
+
+
+def test_substitute_media_placeholders_boundaries_and_single_pass() -> None:
+    replacements = {
+        "img": "/media/art_1/med_1",
+        "img2": "/media/art_1/med_2",
+        "img.png": "/media/art_1/med_3",
+        "a=b.png": "/media/art_1/med_4",
+        "chain": "media:img2",
+    }
+    html = (
+        '<img src="media:img" alt="x">'
+        "<img src='media:img2'>"
+        '<img src="media:img_other">'
+        '<img src="media:img.png?v=1">'
+        '<div style="background:url(media:img)"></div>'
+        '<img src="https://example.test/media:img">'
+        '<span>socialmedia:img</span>'
+        '<img src="media:a=b.png">'
+        '<img src="media:chain">'
+        '<script>const u = `media:img`;</script>'
+    )
+    out = substitute_media_placeholders(html, replacements)
+    assert out == (
+        '<img src="/media/art_1/med_1" alt="x">'
+        "<img src='/media/art_1/med_2'>"
+        '<img src="media:img_other">'
+        '<img src="/media/art_1/med_3?v=1">'
+        '<div style="background:url(/media/art_1/med_1)"></div>'
+        '<img src="https://example.test/media:img">'
+        '<span>socialmedia:img</span>'
+        '<img src="/media/art_1/med_4">'
+        '<img src="media:img2">'
+        '<script>const u = `/media/art_1/med_1`;</script>'
+    )
+
+
+async def test_async_upload_media_streams_fresh_iterator_on_retry(tmp_path: Path) -> None:
+    payload = (b"0123456789abcdef" * ((MEDIA_STREAM_CHUNK_BYTES // 16) * 2)) + b"TAIL-123"
+    f = tmp_path / "big.png"
+    f.write_bytes(payload)
+
+    attempts: list[tuple[bytes, dict[str, str]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = await request.aread()
+        attempts.append((body, dict(request.headers)))
+        if len(attempts) == 1:
+            return httpx.Response(503, text="temporary failure")
+        return httpx.Response(201, json=_sample_media("art_1", filename="café shot.png", size_bytes=len(body)))
+
+    async with ArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        res = await client.upload_media("art_1", f, filename="café shot.png")
+
+    assert res["media_id"] == "med_0123456789abcdef"
+    assert len(attempts) == 2
+    assert attempts[0][0] == payload
+    assert attempts[1][0] == payload
+    key0 = attempts[0][1]["idempotency-key"]
+    key1 = attempts[1][1]["idempotency-key"]
+    assert key0 == key1 and key0.startswith("idem_")
+    assert attempts[1][1]["content-type"] == "image/png"
+    assert attempts[1][1]["content-length"] == str(len(payload))
+    assert attempts[1][1]["x-media-filename"] == "caf%C3%A9%20shot.png"
+
+
+def test_sync_upload_media_streams_fresh_iterator_on_retry_and_rejects_bad_files(tmp_path: Path) -> None:
+    payload = b"SYNC" * (MEDIA_STREAM_CHUNK_BYTES // 2) + b"END"
+    f = tmp_path / "clip.mp4"
+    f.write_bytes(payload)
+    empty = tmp_path / "empty.png"
+    empty.write_bytes(b"")
+    svg = tmp_path / "bad.svg"
+    svg.write_text("<svg/>", encoding="utf-8")
+
+    attempts: list[tuple[bytes, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read()
+        attempts.append((body, request.headers.get("Idempotency-Key"), request.headers.get("Content-Length")))
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("dropped", request=request)
+        return httpx.Response(201, json=_sample_media("art_s", filename="clip.mp4", mime_type="video/mp4", size_bytes=len(body)))
+
+    with SyncArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(ValueError, match="not found"):
+            client.upload_media("art_s", tmp_path / "missing.png")
+        with pytest.raises(ValueError, match="empty"):
+            client.upload_media("art_s", empty)
+        with pytest.raises(ValueError, match="Unsupported media"):
+            client.upload_media("art_s", svg)
+        assert attempts == []
+
+        res = client.upload_media("art_s", f)
+    assert res["mime_type"] == "video/mp4"
+    assert len(attempts) == 2
+    assert attempts[0][0] == payload
+    assert attempts[1][0] == payload
+    assert attempts[0][1] == attempts[1][1]
+    assert attempts[0][2] == str(len(payload))
+
+
+async def test_async_publish_with_media_reserve_upload_publish_and_cleanup(tmp_path: Path) -> None:
+    img1 = tmp_path / "one.png"
+    img1.write_bytes(b"one-bytes")
+    img2 = tmp_path / "two.png"
+    img2.write_bytes(b"two-bytes")
+
+    events: list[str] = []
+    published_payloads: list[dict[str, Any]] = []
+    fail_second_upload = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        events.append(f"{request.method} {path}")
+        if request.method == "POST" and path == "/api/v1/artifacts/reserve":
+            return httpx.Response(201, json={"artifact_id": "art_res_42", "expires_at_ms": 999999})
+        if request.method == "DELETE" and path == "/api/v1/artifacts/reserve/art_res_42":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and path == "/api/v1/artifacts/art_res_42/media":
+            fname = request.headers.get("X-Media-Filename", "")
+            if fail_second_upload and fname == "two.png":
+                return httpx.Response(500, json=error_envelope(ErrorCode.MEDIA_QUOTA_EXCEEDED, "quota full"))
+            mid = "med_1111111111111111" if fname == "one.png" else "med_2222222222222222"
+            return httpx.Response(201, json=_sample_media("art_res_42", media_id=mid, filename=fname))
+        if request.method == "POST" and path == "/api/v1/artifacts":
+            published_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json=_sample_summary("art_res_42", version=1))
+        return httpx.Response(404)
+
+    async with ArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        # Empty media_specs calls publish directly without reserve
+        await client.publish_with_media(
+            {"title": "Plain", "html": "<p>plain</p>", "harness": "standalone"},
+            [],
+        )
+        assert events == ["POST /api/v1/artifacts"]
+        events.clear()
+        published_payloads.clear()
+
+        # Bad local file fails before reserve
+        bad_svg = tmp_path / "x.svg"
+        bad_svg.write_text("<svg/>", encoding="utf-8")
+        with pytest.raises(ValueError, match="Unsupported media"):
+            await client.publish_with_media(
+                {"title": "Bad", "html": "<p>x</p>", "harness": "standalone"},
+                [str(bad_svg)],
+            )
+        assert events == []
+
+        # Happy path: reserve -> upload 1 -> upload 2 -> publish v1
+        res = await client.publish_with_media(
+            {
+                "title": "Gallery",
+                "html": '<img src="media:hero"><img src="media:one.png"><img src="media:two.png">',
+                "harness": "standalone",
+            },
+            [f"hero={img1}", str(img2)],
+        )
+        assert res["artifact_id"] == "art_res_42"
+        assert res["version"] == 1
+        assert events == [
+            "POST /api/v1/artifacts/reserve",
+            "POST /api/v1/artifacts/art_res_42/media",
+            "POST /api/v1/artifacts/art_res_42/media",
+            "POST /api/v1/artifacts",
+        ]
+        assert published_payloads[0]["reserved_artifact_id"] == "art_res_42"
+        assert published_payloads[0]["html"] == (
+            '<img src="/media/art_res_42/med_1111111111111111">'
+            '<img src="/media/art_res_42/med_1111111111111111">'
+            '<img src="/media/art_res_42/med_2222222222222222">'
+        )
+
+        # Failure on 2nd upload cleans up reservation and never publishes
+        events.clear()
+        fail_second_upload = True
+        with pytest.raises(LocalArtifactsError) as exc_info:
+            await client.publish_with_media(
+                {"title": "Fail", "html": '<img src="media:hero">', "harness": "standalone"},
+                [f"hero={img1}", str(img2)],
+            )
+        assert exc_info.value.code == ErrorCode.MEDIA_QUOTA_EXCEEDED
+        assert events == [
+            "POST /api/v1/artifacts/reserve",
+            "POST /api/v1/artifacts/art_res_42/media",
+            "POST /api/v1/artifacts/art_res_42/media",
+            "DELETE /api/v1/artifacts/reserve/art_res_42",
+        ]
+
+
+async def test_update_with_media_preserves_old_version_on_failure(tmp_path: Path) -> None:
+    img = tmp_path / "chart.png"
+    img.write_bytes(b"chart-bytes")
+    events: list[str] = []
+    patch_bodies: list[dict[str, Any]] = []
+    fail_upload = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        events.append(f"{request.method} {path}")
+        if request.method == "POST" and path == "/api/v1/artifacts/art_u/media":
+            if fail_upload:
+                return httpx.Response(413, json=error_envelope(ErrorCode.MEDIA_QUOTA_EXCEEDED, "too big"))
+            return httpx.Response(201, json=_sample_media("art_u", media_id="med_aaaaaaaaaaaaaaaa", filename="chart.png"))
+        if request.method == "PATCH" and path == "/api/v1/artifacts/art_u":
+            patch_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json=_sample_summary("art_u", version=2))
+        return httpx.Response(404)
+
+    async with ArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(LocalArtifactsError):
+            await client.update_with_media(
+                "art_u",
+                {"html": '<img src="media:chart">', "expected_version": 1},
+                [f"chart={img}"],
+            )
+        assert events == ["POST /api/v1/artifacts/art_u/media"]
+        assert patch_bodies == []
+
+        events.clear()
+        fail_upload = False
+        res = await client.update_with_media(
+            "art_u",
+            {"html": '<img src="media:chart">', "expected_version": 1},
+            [f"chart={img}"],
+        )
+        assert res["version"] == 2
+        assert events == [
+            "POST /api/v1/artifacts/art_u/media",
+            "PATCH /api/v1/artifacts/art_u",
+        ]
+        assert patch_bodies[0]["html"] == '<img src="/media/art_u/med_aaaaaaaaaaaaaaaa">'
+
+
+def test_sync_client_media_endpoints_and_publish_cleanup(tmp_path: Path) -> None:
+    img = tmp_path / "sync.png"
+    img.write_bytes(b"sync-bytes")
+    events: list[str] = []
+    fail_upload = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        events.append(f"{request.method} {path}")
+        if request.method == "POST" and path == "/api/v1/artifacts/reserve":
+            return httpx.Response(201, json={"artifact_id": "art_sync_res", "expires_at_ms": 999999})
+        if request.method == "DELETE" and path == "/api/v1/artifacts/reserve/art_sync_res":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and path == "/api/v1/artifacts/art_sync_res/media":
+            if fail_upload:
+                return httpx.Response(415, json=error_envelope(ErrorCode.UNSUPPORTED_MEDIA_TYPE, "bad mime"))
+            return httpx.Response(201, json=_sample_media("art_sync_res", media_id="med_bbbbbbbbbbbbbbbb", filename="sync.png"))
+        if request.method == "GET" and path == "/api/v1/artifacts/art_sync_res/media":
+            return httpx.Response(200, json={"artifact_id": "art_sync_res", "total_bytes": 10, "items": []})
+        if request.method == "DELETE" and path == "/api/v1/artifacts/art_sync_res/media/med_bbbbbbbbbbbbbbbb":
+            return httpx.Response(200, json={"ok": True, "deleted": True})
+        if request.method == "POST" and path == "/api/v1/artifacts":
+            return httpx.Response(201, json=_sample_summary("art_sync_res", version=1))
+        if request.method == "PATCH" and path == "/api/v1/artifacts/art_sync_res":
+            return httpx.Response(200, json=_sample_summary("art_sync_res", version=2))
+        return httpx.Response(404)
+
+    with SyncArtifactClient(
+        "https://artifacts.example.ts.net",
+        "tok",
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(LocalArtifactsError):
+            client.publish_with_media(
+                {"title": "S", "html": '<img src="media:sync.png">', "harness": "standalone"},
+                [str(img)],
+            )
+        assert "DELETE /api/v1/artifacts/reserve/art_sync_res" in events
+
+        fail_upload = False
+        assert client.publish_with_media(
+            {"title": "S", "html": '<img src="media:sync.png">', "harness": "standalone"},
+            [str(img)],
+        )["version"] == 1
+        assert client.list_media("art_sync_res")["artifact_id"] == "art_sync_res"
+        assert client.delete_media("art_sync_res", "med_bbbbbbbbbbbbbbbb")["deleted"] is True
+        assert client.update_with_media(
+            "art_sync_res",
+            {"html": '<img src="media:s">', "expected_version": 1},
+            [f"s={img}"],
+        )["version"] == 2
+
+
+def test_cli_media_commands_and_publish_update_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('server_url = "https://artifacts.example.ts.net"\nagent_token = "tok"\n', encoding="utf-8")
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"photo-bytes")
+    svg = tmp_path / "bad.svg"
+    svg.write_text("<svg/>", encoding="utf-8")
+
+    published_bodies: list[dict[str, Any]] = []
+    updated_bodies: list[dict[str, Any]] = []
+    upload_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path == "/api/v1/artifacts/reserve":
+            return httpx.Response(201, json={"artifact_id": "art_res_cli", "expires_at_ms": 999999})
+        if request.method == "POST" and path.endswith("/media"):
+            aid = path.split("/")[4]
+            upload_headers.append(dict(request.headers))
+            return httpx.Response(
+                201,
+                json=_sample_media(aid, media_id="med_cccccccccccccccc", filename="photo.png", size_bytes=11),
+            )
+        if request.method == "GET" and path == "/api/v1/artifacts/art_cli/media":
+            return httpx.Response(
+                200,
+                json={
+                    "artifact_id": "art_cli",
+                    "total_bytes": 11,
+                    "items": [_sample_media("art_cli", media_id="med_cccccccccccccccc")],
+                },
+            )
+        if request.method == "DELETE" and path == "/api/v1/artifacts/art_cli/media/med_cccccccccccccccc":
+            return httpx.Response(200, json={"ok": True, "deleted": True})
+        if request.method == "POST" and path == "/api/v1/artifacts":
+            published_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json=_sample_summary("art_res_cli", version=1))
+        if request.method == "PATCH" and path == "/api/v1/artifacts/art_cli":
+            updated_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json=_sample_summary("art_cli", version=2))
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    orig_from_config = SyncArtifactClient.from_config
+    monkeypatch.setattr(
+        SyncArtifactClient,
+        "from_config",
+        classmethod(lambda cls, cfg=None, **kw: orig_from_config(cfg, transport=transport, max_retries=0)),
+    )
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-cli-media")
+
+    # upload (JSON and human-readable)
+    assert cli.main(
+        [
+            "upload",
+            "art_cli",
+            str(img),
+            "--filename",
+            "renamed shot.png",
+            "--idempotency-key",
+            "idem_cli_up",
+            "--config",
+            str(cfg_path),
+            "--json",
+        ]
+    ) == 0
+    up_out = json.loads(capsys.readouterr().out)
+    assert up_out["media_id"] == "med_cccccccccccccccc"
+    assert upload_headers[-1]["x-media-filename"] == "renamed%20shot.png"
+    assert upload_headers[-1]["idempotency-key"] == "idem_cli_up"
+
+    assert cli.main(["upload", "art_cli", str(img), "--config", str(cfg_path)]) == 0
+    human_out = capsys.readouterr().out
+    assert "media_id: med_cccccccccccccccc" in human_out
+    assert "src: /media/art_cli/med_cccccccccccccccc" in human_out
+
+    # upload rejects SVG cleanly
+    assert cli.main(["upload", "art_cli", str(svg), "--config", str(cfg_path), "--json"]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == "INVALID_REQUEST"
+
+    # media-list
+    assert cli.main(["media-list", "art_cli", "--config", str(cfg_path), "--json"]) == 0
+    ml_out = json.loads(capsys.readouterr().out)
+    assert ml_out["artifact_id"] == "art_cli"
+    assert len(ml_out["items"]) == 1
+
+    # media-delete
+    assert cli.main(
+        [
+            "media-delete",
+            "art_cli",
+            "med_cccccccccccccccc",
+            "--idempotency-key",
+            "idem_cli_del",
+            "--config",
+            str(cfg_path),
+            "--json",
+        ]
+    ) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "deleted": True}
+
+    # publish --media (repeatable alias=path)
+    assert cli.main(
+        [
+            "publish",
+            "--title",
+            "With Media",
+            "--html",
+            '<img src="media:hero">',
+            "--media",
+            f"hero={img}",
+            "--config",
+            str(cfg_path),
+            "--json",
+        ]
+    ) == 0
+    pub_out = json.loads(capsys.readouterr().out)
+    assert pub_out["artifact_id"] == "art_res_cli"
+    assert published_bodies[0]["reserved_artifact_id"] == "art_res_cli"
+    assert published_bodies[0]["html"] == '<img src="/media/art_res_cli/med_cccccccccccccccc">'
+
+    # update --media
+    assert cli.main(
+        [
+            "update",
+            "art_cli",
+            "--html",
+            '<img src="media:photo.png">',
+            "--media",
+            str(img),
+            "--expected-version",
+            "1",
+            "--config",
+            str(cfg_path),
+            "--json",
+        ]
+    ) == 0
+    capsys.readouterr()
+    assert updated_bodies[0]["html"] == '<img src="/media/art_cli/med_cccccccccccccccc">'

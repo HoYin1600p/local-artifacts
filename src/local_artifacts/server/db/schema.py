@@ -200,6 +200,44 @@ CREATE INDEX IF NOT EXISTS idx_idempotency_expires
     ON idempotency_keys(expires_at_ms);
 """
 
+# Executed statement-by-statement inside a transaction for atomic v1 -> v2 upgrade.
+SCHEMA_V2_MEDIA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS artifact_media (
+        media_id TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        duration_ms INTEGER,
+        created_at_ms INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_artifact_media_artifact_created
+        ON artifact_media(artifact_id, created_at_ms, media_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS artifact_reservations (
+        artifact_id TEXT PRIMARY KEY,
+        owner_client_id TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_artifact_reservations_expires
+        ON artifact_reservations(expires_at_ms)
+    """,
+)
+
+SCHEMA_V2_MEDIA_SQL = ";\n".join(stmt.strip() for stmt in SCHEMA_V2_MEDIA_STATEMENTS) + ";\n"
+
 
 @dataclass
 class HeartbeatResult:

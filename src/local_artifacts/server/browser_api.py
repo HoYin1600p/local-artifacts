@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +14,8 @@ from fastapi.routing import APIRoute
 
 from local_artifacts.core.config import is_loopback_host, origin_of
 from local_artifacts.core.constants import (
+    DEFAULT_LIVE_STATE_WRITE_LIMIT_PER_MIN,
+    DEFAULT_MEDIA_TOKEN_BUCKET_SEC,
     MAX_PAYLOAD_BYTES,
     AuthMode,
     ErrorCode,
@@ -28,7 +31,12 @@ from local_artifacts.core.models import (
     BrowserStatePatchRequest,
     BrowserStatePutRequest,
 )
-from local_artifacts.core.security import constant_time_equals, generate_nonce
+from local_artifacts.core.security import (
+    constant_time_equals,
+    generate_nonce,
+    media_token_bucket_expiry,
+    sign_media_token,
+)
 from local_artifacts.server.auth import (
     BROWSER_SESSION_COOKIE_NAME,
     BROWSER_SESSION_SUBJECT,
@@ -46,7 +54,26 @@ _API_SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
 }
-_DEFAULT_STATE_WRITE_LIMIT_PER_MIN = 300
+_DEFAULT_STATE_WRITE_LIMIT_PER_MIN = DEFAULT_LIVE_STATE_WRITE_LIMIT_PER_MIN
+
+
+def _mint_media_token(config: Any, artifact_id: str, clock: Any) -> tuple[str, int | None]:
+    """Mint a bucketed per-artifact media capability token in ``bearer_only`` mode only."""
+    if config.auth_mode != AuthMode.BEARER_ONLY:
+        return "", None
+    now_sec = int(clock.now_ms() // 1000) if clock is not None else int(time.time())
+    exp = media_token_bucket_expiry(
+        now_sec,
+        config.media_token_ttl_sec,
+        DEFAULT_MEDIA_TOKEN_BUCKET_SEC,
+    )
+    token = sign_media_token(
+        config.csrf_secret,
+        artifact_id,
+        expires_at_sec=exp,
+        extra_secret=config.browser_token,
+    )
+    return token, exp
 
 
 def _make_browser_auth_route_class(config: Any, clock: Any) -> type[APIRoute]:
@@ -319,6 +346,7 @@ def create_browser_api_router(
         frame_nonce = generate_nonce(32)
         host_nonce = generate_nonce(32)
         rendered_version = parsed_version if parsed_version is not None else full.artifact.version
+        media_token, media_token_exp = _mint_media_token(config, full.artifact.artifact_id, deps.clock)
         srcdoc = assemble_srcdoc(
             full.html or "",
             public_origin=public_origin,
@@ -334,26 +362,43 @@ def create_browser_api_router(
             debounce_ms=full.artifact.debounce_ms,
             state_schema_version=full.state_schema_version,
             theme=theme if theme in {"light", "dark"} else "dark",
+            media_token=media_token,
         )
-        return _json_response(
-            {
-                "artifact": _enrich_summary(full.artifact, deps.bridges),
-                "rendered_version": rendered_version,
-                "srcdoc": srcdoc,
-                "frame_nonce": frame_nonce,
-                "host_nonce": host_nonce,
-                "state_revision": full.state_revision,
-                "draft_state": full.draft_state,
-                "last_submitted_state": full.last_submitted_state,
-                "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
-                "versions": full.versions,
-                "stream_cursor": full.stream_cursor,
-            }
-        )
+        body: dict[str, Any] = {
+            "artifact": _enrich_summary(full.artifact, deps.bridges),
+            "rendered_version": rendered_version,
+            "srcdoc": srcdoc,
+            "frame_nonce": frame_nonce,
+            "host_nonce": host_nonce,
+            "state_revision": full.state_revision,
+            "draft_state": full.draft_state,
+            "last_submitted_state": full.last_submitted_state,
+            "latest_delivery": _dump_delivery_for_browser(full.latest_delivery),
+            "versions": full.versions,
+            "stream_cursor": full.stream_cursor,
+        }
+        if media_token:
+            body["media_token"] = media_token
+            body["media_token_expires_at"] = media_token_exp
+        return _json_response(body)
 
     # ------------------------------------------------------------------
     # Browser JSON API (pre-body authenticated, CSRF-protected mutations)
     # ------------------------------------------------------------------
+    @mutation_router.post("/api/v1/browser/artifacts/{artifact_id}/media-token")
+    async def refresh_media_token(request: Request, artifact_id: str) -> JSONResponse:
+        subject = _resolve_browser_user(request)
+        _verify_csrf(request, subject, require_json=False)
+        existing = await _require_artifact(artifact_id)
+        token, exp = _mint_media_token(config, existing.artifact.artifact_id, deps.clock)
+        return _json_response(
+            {
+                "artifact_id": existing.artifact.artifact_id,
+                "media_token": token,
+                "media_token_expires_at": exp,
+            }
+        )
+
     @mutation_router.post("/api/v1/browser/csrf/refresh")
     async def refresh_csrf(request: Request) -> JSONResponse:
         subject = _resolve_browser_user(request)

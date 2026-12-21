@@ -5,8 +5,8 @@ from __future__ import annotations
 from enum import StrEnum
 
 PROTOCOL_VERSION = 1
-SDK_VERSION = "1.0.0"
-SCHEMA_VERSION = 1
+SDK_VERSION = "1.1.0"
+SCHEMA_VERSION = 2
 
 # Network defaults
 DEFAULT_SERVER_BIND_HOST = "127.0.0.1"
@@ -36,6 +36,19 @@ DEFAULT_RETRY_MAX_MS = 300_000
 DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC = 15.0
 DEFAULT_CSRF_TTL_SEC = 86_400
 DEFAULT_WAKE_RATE_LIMIT_PER_MIN = 30
+DEFAULT_LIVE_STATE_WRITE_LIMIT_PER_MIN = 1_200
+
+# Media storage, streaming, quota, and capability token defaults
+DEFAULT_MAX_MEDIA_BYTES = 100 * 1024 * 1024               # 100 MiB per file
+DEFAULT_MAX_ARTIFACT_MEDIA_BYTES = 250 * 1024 * 1024      # 250 MiB per artifact
+DEFAULT_MAX_TOTAL_MEDIA_BYTES = 10 * 1024 * 1024 * 1024   # 10 GiB global
+DEFAULT_MAX_ARTIFACT_MEDIA_COUNT = 50
+DEFAULT_MEDIA_TOKEN_TTL_SEC = 3_600                       # 1 hour
+DEFAULT_MEDIA_TOKEN_BUCKET_SEC = 300                      # 5 min cache-sharing bucket
+DEFAULT_RESERVATION_TTL_SEC = 3_600                       # 1 hour unpublished draft TTL
+MEDIA_STREAM_CHUNK_BYTES = 64 * 1024                      # 64 KiB O(1) RAM streaming
+MEDIA_TMP_GRACE_SEC = 900                                 # 15 min stale .tmp grace
+MAX_CONCURRENT_MEDIA_UPLOADS = 4
 
 # Retention defaults
 DEFAULT_RETENTION_DELIVERIES_DAYS = 14
@@ -135,6 +148,9 @@ class ErrorCode(StrEnum):
     DELIVERY_UNCERTAIN = "DELIVERY_UNCERTAIN"
     STREAM_CURSOR_EXPIRED = "STREAM_CURSOR_EXPIRED"
     PAYLOAD_TOO_LARGE = "PAYLOAD_TOO_LARGE"
+    MEDIA_NOT_FOUND = "MEDIA_NOT_FOUND"
+    UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE"
+    MEDIA_QUOTA_EXCEEDED = "MEDIA_QUOTA_EXCEEDED"
     UNSUPPORTED_LIBRARY = "UNSUPPORTED_LIBRARY"
     RATE_LIMITED = "RATE_LIMITED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
@@ -142,6 +158,34 @@ class ErrorCode(StrEnum):
 
 # Canonical supported vendored library aliases
 SUPPORTED_LIBRARIES = frozenset({"chartjs", "marked", "mermaid", "lucide"})
+
+# Canonical media allowlist (strictly raster images, video, audio; never SVG/HTML/JS)
+MEDIA_MIME_TO_EXT: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/quicktime": "mov",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "audio/ogg": "ogg",
+}
+
+EXT_TO_MEDIA_MIME: dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "mp4": "video/mp4",
+    "webm": "video/webm",
+    "mov": "video/quicktime",
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "ogg": "audio/ogg",
+}
 
 # Reply status values allowed on reply / ack endpoints (unified enum across REST & MCP)
 REPLY_STATUS_VALUES = frozenset(

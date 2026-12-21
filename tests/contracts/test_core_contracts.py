@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
+import local_artifacts
 from local_artifacts.core.clock import FakeClock
 from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import (
@@ -16,6 +18,7 @@ from local_artifacts.core.constants import (
     WakeOutcome,
     WorkflowStatus,
 )
+from local_artifacts.core.contracts import MediaRow
 from local_artifacts.core.models import (
     PublishArtifactRequest,
     WakeResult,
@@ -25,12 +28,16 @@ from local_artifacts.core.security import (
     escape_prompt_json,
     escape_prompt_xml,
     escape_script_json,
+    media_token_bucket_expiry,
     parse_bridge_token_map,
     rfc7396_merge_patch,
+    sanitize_media_filename,
     sign_csrf_token,
+    sign_media_token,
     sign_session_cookie,
     strip_control_chars,
     verify_csrf_token,
+    verify_media_token,
     verify_session_cookie,
 )
 
@@ -164,6 +171,75 @@ def test_strip_control_chars_blocks_invisible_and_tag_block() -> None:
     json_safe = escape_prompt_json({"x": "</artifact_event>"})
     assert "</artifact_event>" not in json_safe
     assert "\\u003c/artifact_event\\u003e" in json_safe
+
+
+def test_v02_version_sync_and_media_config_validation(tmp_path: Path) -> None:
+    pyproject_text = (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{local_artifacts.__version__}"' in pyproject_text
+    assert local_artifacts.__version__ == "0.2.0"
+
+    cfg = ServerConfig(
+        db_path=tmp_path / "artifacts.db",
+        auth_mode=AuthMode.NONE,
+        max_media_bytes=1024,
+        max_artifact_media_bytes=2048,
+        max_total_media_bytes=4096,
+        max_artifact_media_count=5,
+        media_token_ttl_sec=60,
+    )
+    cfg.validate_startup()
+    assert cfg.media_dir == tmp_path / "media"
+
+    with pytest.raises(ValueError, match="max_artifact_media_bytes"):
+        cfg.model_copy(update={"max_artifact_media_bytes": 512}).validate_startup()
+    with pytest.raises(ValueError, match="max_total_media_bytes"):
+        cfg.model_copy(update={"max_total_media_bytes": 1024}).validate_startup()
+    with pytest.raises(ValueError, match="media_token_ttl_sec"):
+        cfg.model_copy(update={"media_token_ttl_sec": 30}).validate_startup()
+
+
+def test_media_token_isolation_expiry_and_rotation() -> None:
+    exp = media_token_bucket_expiry(now_sec=1001, ttl_sec=3600, bucket_sec=300)
+    assert exp == 4800
+    assert media_token_bucket_expiry(now_sec=1199, ttl_sec=3600, bucket_sec=300) == exp
+
+    tok = sign_media_token("csrf-s", "art_aaa1111111111111", expires_at_sec=exp, extra_secret="bt-1")
+    assert verify_media_token("csrf-s", "art_aaa1111111111111", tok, now_sec=1200, extra_secret="bt-1")
+    assert not verify_media_token("csrf-s", "art_bbb2222222222222", tok, now_sec=1200, extra_secret="bt-1")
+    assert not verify_media_token("csrf-s", "art_aaa1111111111111", tok, now_sec=exp + 1, extra_secret="bt-1")
+    assert not verify_media_token("csrf-s", "art_aaa1111111111111", tok, now_sec=1200, extra_secret="bt-2")
+
+
+def test_sanitize_media_filename_and_media_row_contract() -> None:
+    assert sanitize_media_filename("D:\\demo\\my shot (1).JPG", "jpg") == "my shot _1_.jpg"
+    assert sanitize_media_filename("../../etc/passwd%2Fclip.webm", "webm") == "clip.webm"
+    assert sanitize_media_filename("...", "png") == "media.png"
+
+    row = MediaRow(
+        media_id="med_0123456789abcdef01234567",
+        artifact_id="art_0123456789abcdef01234567",
+        filename="demo.mp4",
+        mime_type="video/mp4",
+        ext="mp4",
+        size_bytes=1234,
+        sha256="a" * 64,
+        width=None,
+        height=None,
+        duration_ms=None,
+        created_at_ms=1000,
+    )
+    rec = row.to_record("https://artifacts.example.ts.net/")
+    assert rec.src == "/media/art_0123456789abcdef01234567/med_0123456789abcdef01234567"
+    assert rec.url == "https://artifacts.example.ts.net/media/art_0123456789abcdef01234567/med_0123456789abcdef01234567"
+
+    req = PublishArtifactRequest(
+        title="Reserved Draft",
+        html="<p>hi</p>",
+        reserved_artifact_id="art_0123456789abcdef01234567",
+    )
+    assert req.reserved_artifact_id == "art_0123456789abcdef01234567"
+    with pytest.raises(ValueError):
+        PublishArtifactRequest(title="Bad", html="<p>x</p>", reserved_artifact_id="../bad")
 
 
 def test_escape_prompt_json_nfkc_round_trips_valid_json() -> None:

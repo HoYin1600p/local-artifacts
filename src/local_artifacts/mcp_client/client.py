@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
 import time
+from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
 
 from local_artifacts.core.config import ClientConfig
-from local_artifacts.core.constants import ErrorCode
+from local_artifacts.core.constants import (
+    EXT_TO_MEDIA_MIME,
+    MEDIA_MIME_TO_EXT,
+    MEDIA_STREAM_CHUNK_BYTES,
+    ErrorCode,
+)
 from local_artifacts.core.errors import LocalArtifactsError
 from local_artifacts.core.models import (
     AckEventRequest,
@@ -24,6 +33,151 @@ from local_artifacts.core.security import generate_id
 
 RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
+_MEDIA_ALIAS_SPEC_RE = re.compile(r"^([A-Za-z0-9._-]+)=(.*)$")
+
+
+def parse_media_spec(raw: str) -> tuple[str, Path]:
+    """Parse ``[alias=]path`` into ``(alias_or_basename, Path)``.
+
+    Treats ``prefix=rest`` as an explicit alias ONLY when ``prefix`` matches
+    ``^[A-Za-z0-9._-]+$`` (and ``raw`` is not an existing file on disk), so
+    Windows drive letters like ``C:\\foo=bar.png`` and filenames containing
+    ``=`` are never mis-split.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValueError("Media spec must not be empty.")
+    match = _MEDIA_ALIAS_SPEC_RE.match(cleaned)
+    if match and not Path(cleaned).is_file():
+        alias = match.group(1)
+        path_str = match.group(2).strip()
+        if not path_str:
+            raise ValueError(f"Media file path must not be empty in spec {raw!r}.")
+        return alias, Path(path_str)
+    path = Path(cleaned)
+    if not path.name:
+        raise ValueError(f"Media spec {raw!r} does not point to a file.")
+    return path.name, path
+
+
+def guess_media_mime_and_name(file_path: Path, filename: str | None = None) -> tuple[str, str]:
+    """Validate file extension against ``EXT_TO_MEDIA_MIME`` and return ``(mime_type, display_name)``."""
+    ext = file_path.suffix.lstrip(".").lower()
+    if not ext or ext not in EXT_TO_MEDIA_MIME:
+        supported = ", ".join(sorted(EXT_TO_MEDIA_MIME))
+        raise ValueError(
+            f"Unsupported media file extension {file_path.suffix or '<none>'!r} for {file_path.name!r}. "
+            f"Supported extensions: {supported} (SVG/HTML/JS attachments are not allowed)."
+        )
+    mime_type = EXT_TO_MEDIA_MIME[ext]
+    if filename is not None and filename.strip():
+        display_name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not display_name:
+            raise ValueError("Media filename must not be empty.")
+        override_suffix = Path(display_name).suffix
+        if override_suffix:
+            override_ext = override_suffix.lstrip(".").lower()
+            if override_ext not in EXT_TO_MEDIA_MIME:
+                supported = ", ".join(sorted(EXT_TO_MEDIA_MIME))
+                raise ValueError(
+                    f"Unsupported media filename extension {override_suffix!r} for {display_name!r}. "
+                    f"Supported extensions: {supported} (SVG/HTML/JS attachments are not allowed)."
+                )
+    else:
+        display_name = file_path.name
+    if not display_name:
+        raise ValueError("Media filename must not be empty.")
+    return mime_type, display_name
+
+
+def substitute_media_placeholders(html: str, replacements: dict[str, str]) -> str:
+    """Replace exact ``media:<alias_or_basename>`` placeholder tokens in HTML in one pass.
+
+    Enforces leading and trailing token boundaries so shorter names never
+    clobber longer prefix matches (e.g. ``media:img`` will not modify
+    ``media:img2``, ``media:img.png``, or ``socialmedia:img``).
+    """
+    if not html or not replacements or "media:" not in html:
+        return html
+    ordered_keys = sorted((k for k in replacements if k), key=len, reverse=True)
+    if not ordered_keys:
+        return html
+    alternation = "|".join(re.escape(key) for key in ordered_keys)
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_./:-])media:(?:{alternation})(?=$|[\s\"'`),;>?#&<\]}}])"
+    )
+    prefix_len = len("media:")
+    return pattern.sub(lambda match: replacements[match.group(0)[prefix_len:]], html)
+
+
+def _validate_media_specs(media_specs: Sequence[str] | None) -> list[tuple[str, Path, str, str]]:
+    """Parse and validate all local media files before making any remote calls."""
+    validated: list[tuple[str, Path, str, str]] = []
+    seen_aliases: set[str] = set()
+    for raw in media_specs or ():
+        alias, path = parse_media_spec(raw)
+        if alias in seen_aliases:
+            raise ValueError(f"Duplicate media alias/name {alias!r} in media specs.")
+        seen_aliases.add(alias)
+        if not path.is_file():
+            raise ValueError(f"Media file not found: {path}")
+        if path.stat().st_size <= 0:
+            raise ValueError(f"Media file is empty: {path}")
+        mime_type, display_name = guess_media_mime_and_name(path)
+        validated.append((alias, path, mime_type, display_name))
+    return validated
+
+
+def _prepare_media_upload(
+    file_path: str | Path,
+    *,
+    filename: str | None = None,
+    content_type: str | None = None,
+) -> tuple[Path, str, str, int]:
+    """Validate a single media file and return ``(path, mime_type, display_name, size_bytes)``."""
+    resolved = Path(file_path)
+    if not resolved.is_file():
+        raise ValueError(f"Media file not found: {resolved}")
+    size_bytes = resolved.stat().st_size
+    if size_bytes <= 0:
+        raise ValueError(f"Media file is empty: {resolved}")
+    guessed_mime, display_name = guess_media_mime_and_name(resolved, filename=filename)
+    if content_type is not None and content_type.strip():
+        effective_mime = content_type.split(";", 1)[0].strip().lower()
+        if effective_mime not in MEDIA_MIME_TO_EXT:
+            supported = ", ".join(sorted(MEDIA_MIME_TO_EXT))
+            raise ValueError(
+                f"Unsupported media content type {effective_mime!r}. "
+                f"Supported types: {supported} (SVG/HTML/JS attachments are not allowed)."
+            )
+    else:
+        effective_mime = guessed_mime
+    return resolved, effective_mime, display_name, size_bytes
+
+
+def _iter_file_chunks(path: Path, chunk_size: int = MEDIA_STREAM_CHUNK_BYTES) -> Iterator[bytes]:
+    """Yield raw file bytes in bounded chunks (O(1) memory)."""
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+
+async def _aiter_file_chunks(
+    path: Path, chunk_size: int = MEDIA_STREAM_CHUNK_BYTES
+) -> AsyncIterator[bytes]:
+    """Yield raw file bytes asynchronously without blocking the event loop."""
+    fh = await asyncio.to_thread(path.open, "rb")
+    try:
+        while True:
+            chunk = await asyncio.to_thread(fh.read, chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        await asyncio.to_thread(fh.close)
 
 
 def _status_to_error_code(status_code: int) -> ErrorCode:
@@ -41,6 +195,8 @@ def _status_to_error_code(status_code: int) -> ErrorCode:
         return ErrorCode.STREAM_CURSOR_EXPIRED
     if status_code == 413:
         return ErrorCode.PAYLOAD_TOO_LARGE
+    if status_code == 415:
+        return ErrorCode.UNSUPPORTED_MEDIA_TYPE
     if status_code == 422:
         return ErrorCode.INVALID_REQUEST
     if status_code == 429:
@@ -319,6 +475,58 @@ class _BaseArtifactClient:
             idempotency_key=idempotency_key,
         )
 
+    @staticmethod
+    def _spec_reserve_artifact(*, idempotency_key: str | None = None) -> _RequestSpec:
+        return _RequestSpec(
+            "POST",
+            "/api/v1/artifacts/reserve",
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_delete_reservation(
+        artifact_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        return _RequestSpec(
+            "DELETE",
+            f"/api/v1/artifacts/reserve/{quote(artifact_id, safe='')}",
+            idempotency_key=idempotency_key,
+        )
+
+    @staticmethod
+    def _spec_list_media(artifact_id: str) -> _RequestSpec:
+        return _RequestSpec("GET", _artifact_path(artifact_id, "/media"))
+
+    @staticmethod
+    def _spec_delete_media(
+        artifact_id: str,
+        media_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> _RequestSpec:
+        return _RequestSpec(
+            "DELETE",
+            _artifact_path(artifact_id, f"/media/{quote(media_id, safe='')}"),
+            idempotency_key=idempotency_key,
+        )
+
+    def _prepare_media_headers(
+        self,
+        *,
+        mime_type: str,
+        display_name: str,
+        size_bytes: int,
+        idempotency_key: str | None = None,
+    ) -> dict[str, str]:
+        idem_key = idempotency_key or generate_id("idem", 12)
+        headers = _build_headers(self.agent_token, idem_key, include_auth=True)
+        headers["Content-Type"] = mime_type
+        headers["Content-Length"] = str(size_bytes)
+        headers["X-Media-Filename"] = quote(display_name, safe="")
+        return headers
+
 
 class ArtifactClient(_BaseArtifactClient):
     """Async REST client for ``local-artifacts`` server agent endpoints."""
@@ -527,6 +735,158 @@ class ArtifactClient(_BaseArtifactClient):
             self._spec_delete_artifact(artifact_id, idempotency_key=idempotency_key)
         )
 
+    async def reserve_artifact(
+        self,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._send(self._spec_reserve_artifact(idempotency_key=idempotency_key))
+
+    async def delete_reservation(
+        self,
+        artifact_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._send(
+            self._spec_delete_reservation(artifact_id, idempotency_key=idempotency_key)
+        )
+
+    async def upload_media(
+        self,
+        artifact_id: str,
+        file_path: str | Path,
+        *,
+        filename: str | None = None,
+        content_type: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        resolved, effective_mime, display_name, size_bytes = _prepare_media_upload(
+            file_path,
+            filename=filename,
+            content_type=content_type,
+        )
+        path = _artifact_path(artifact_id, "/media")
+        headers = self._prepare_media_headers(
+            mime_type=effective_mime,
+            display_name=display_name,
+            size_bytes=size_bytes,
+            idempotency_key=idempotency_key,
+        )
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            stream = _aiter_file_chunks(resolved)
+            try:
+                response = await self._client.request(
+                    "POST",
+                    path,
+                    headers=headers,
+                    content=stream,
+                )
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(_backoff_seconds(self.retry_backoff_sec, attempt))
+                    continue
+                raise LocalArtifactsError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"Network error contacting {self.base_url}{path}: {exc}",
+                    status_code=503,
+                ) from exc
+            finally:
+                await stream.aclose()
+
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                await asyncio.sleep(_backoff_seconds(self.retry_backoff_sec, attempt))
+                continue
+
+            return self._handle_response(response, path)
+
+        raise LocalArtifactsError(
+            ErrorCode.INTERNAL_ERROR,
+            f"Media upload failed after {self.max_retries + 1} attempts: {last_exc}",
+            status_code=503,
+        )
+
+    async def list_media(self, artifact_id: str) -> dict[str, Any]:
+        return await self._send(self._spec_list_media(artifact_id))
+
+    async def delete_media(
+        self,
+        artifact_id: str,
+        media_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._send(
+            self._spec_delete_media(artifact_id, media_id, idempotency_key=idempotency_key)
+        )
+
+    async def publish_with_media(
+        self,
+        req: PublishArtifactRequest | dict[str, Any],
+        media_specs: Sequence[str] | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        model = req if isinstance(req, PublishArtifactRequest) else PublishArtifactRequest(**req)
+        if not media_specs:
+            return await self.publish(model, idempotency_key=idempotency_key)
+        validated = _validate_media_specs(media_specs)
+        reservation = await self.reserve_artifact()
+        reserved_id = str(reservation["artifact_id"])
+        try:
+            replacements: dict[str, str] = {}
+            for alias, path, mime_type, display_name in validated:
+                uploaded = await self.upload_media(
+                    reserved_id,
+                    path,
+                    filename=display_name,
+                    content_type=mime_type,
+                )
+                src = str(uploaded["src"])
+                replacements[alias] = src
+                replacements.setdefault(display_name, src)
+            updated_html = substitute_media_placeholders(model.html, replacements)
+            final_req = model.model_copy(
+                update={"html": updated_html, "reserved_artifact_id": reserved_id}
+            )
+            return await self.publish(final_req, idempotency_key=idempotency_key)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.delete_reservation(reserved_id)
+            raise
+
+    async def update_with_media(
+        self,
+        artifact_id: str,
+        req: UpdateArtifactRequest | dict[str, Any],
+        media_specs: Sequence[str] | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        model = req if isinstance(req, UpdateArtifactRequest) else UpdateArtifactRequest(**req)
+        if not media_specs:
+            return await self.update(artifact_id, model, idempotency_key=idempotency_key)
+        validated = _validate_media_specs(media_specs)
+        replacements: dict[str, str] = {}
+        for alias, path, mime_type, display_name in validated:
+            uploaded = await self.upload_media(
+                artifact_id,
+                path,
+                filename=display_name,
+                content_type=mime_type,
+            )
+            src = str(uploaded["src"])
+            replacements[alias] = src
+            replacements.setdefault(display_name, src)
+        final_req = (
+            model.model_copy(update={"html": substitute_media_placeholders(model.html, replacements)})
+            if model.html is not None
+            else model
+        )
+        return await self.update(artifact_id, final_req, idempotency_key=idempotency_key)
+
 
 class SyncArtifactClient(_BaseArtifactClient):
     """Synchronous REST client mirroring :class:`ArtifactClient`."""
@@ -734,3 +1094,157 @@ class SyncArtifactClient(_BaseArtifactClient):
         return self._send(
             self._spec_delete_artifact(artifact_id, idempotency_key=idempotency_key)
         )
+
+    def reserve_artifact(
+        self,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self._send(self._spec_reserve_artifact(idempotency_key=idempotency_key))
+
+    def delete_reservation(
+        self,
+        artifact_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self._send(
+            self._spec_delete_reservation(artifact_id, idempotency_key=idempotency_key)
+        )
+
+    def upload_media(
+        self,
+        artifact_id: str,
+        file_path: str | Path,
+        *,
+        filename: str | None = None,
+        content_type: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        resolved, effective_mime, display_name, size_bytes = _prepare_media_upload(
+            file_path,
+            filename=filename,
+            content_type=content_type,
+        )
+        path = _artifact_path(artifact_id, "/media")
+        headers = self._prepare_media_headers(
+            mime_type=effective_mime,
+            display_name=display_name,
+            size_bytes=size_bytes,
+            idempotency_key=idempotency_key,
+        )
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            stream = _iter_file_chunks(resolved)
+            try:
+                response = self._client.request(
+                    "POST",
+                    path,
+                    headers=headers,
+                    content=stream,
+                )
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    time.sleep(_backoff_seconds(self.retry_backoff_sec, attempt))
+                    continue
+                raise LocalArtifactsError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"Network error contacting {self.base_url}{path}: {exc}",
+                    status_code=503,
+                ) from exc
+            finally:
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                time.sleep(_backoff_seconds(self.retry_backoff_sec, attempt))
+                continue
+
+            return self._handle_response(response, path)
+
+        raise LocalArtifactsError(
+            ErrorCode.INTERNAL_ERROR,
+            f"Media upload failed after {self.max_retries + 1} attempts: {last_exc}",
+            status_code=503,
+        )
+
+    def list_media(self, artifact_id: str) -> dict[str, Any]:
+        return self._send(self._spec_list_media(artifact_id))
+
+    def delete_media(
+        self,
+        artifact_id: str,
+        media_id: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self._send(
+            self._spec_delete_media(artifact_id, media_id, idempotency_key=idempotency_key)
+        )
+
+    def publish_with_media(
+        self,
+        req: PublishArtifactRequest | dict[str, Any],
+        media_specs: Sequence[str] | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        model = req if isinstance(req, PublishArtifactRequest) else PublishArtifactRequest(**req)
+        if not media_specs:
+            return self.publish(model, idempotency_key=idempotency_key)
+        validated = _validate_media_specs(media_specs)
+        reservation = self.reserve_artifact()
+        reserved_id = str(reservation["artifact_id"])
+        try:
+            replacements: dict[str, str] = {}
+            for alias, path, mime_type, display_name in validated:
+                uploaded = self.upload_media(
+                    reserved_id,
+                    path,
+                    filename=display_name,
+                    content_type=mime_type,
+                )
+                src = str(uploaded["src"])
+                replacements[alias] = src
+                replacements.setdefault(display_name, src)
+            updated_html = substitute_media_placeholders(model.html, replacements)
+            final_req = model.model_copy(
+                update={"html": updated_html, "reserved_artifact_id": reserved_id}
+            )
+            return self.publish(final_req, idempotency_key=idempotency_key)
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.delete_reservation(reserved_id)
+            raise
+
+    def update_with_media(
+        self,
+        artifact_id: str,
+        req: UpdateArtifactRequest | dict[str, Any],
+        media_specs: Sequence[str] | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        model = req if isinstance(req, UpdateArtifactRequest) else UpdateArtifactRequest(**req)
+        if not media_specs:
+            return self.update(artifact_id, model, idempotency_key=idempotency_key)
+        validated = _validate_media_specs(media_specs)
+        replacements: dict[str, str] = {}
+        for alias, path, mime_type, display_name in validated:
+            uploaded = self.upload_media(
+                artifact_id,
+                path,
+                filename=display_name,
+                content_type=mime_type,
+            )
+            src = str(uploaded["src"])
+            replacements[alias] = src
+            replacements.setdefault(display_name, src)
+        final_req = (
+            model.model_copy(update={"html": substitute_media_placeholders(model.html, replacements)})
+            if model.html is not None
+            else model
+        )
+        return self.update(artifact_id, final_req, idempotency_key=idempotency_key)

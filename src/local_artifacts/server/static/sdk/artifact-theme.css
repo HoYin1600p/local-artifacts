@@ -65,9 +65,25 @@ body {
 
 img,
 svg,
-canvas {
+canvas,
+video {
   max-width: 100%;
   height: auto;
+}
+
+audio {
+  max-width: 100%;
+}
+
+img:not([data-no-lightbox]) {
+  cursor: zoom-in;
+}
+
+a img:not([data-lightbox]),
+button img:not([data-lightbox]),
+summary img:not([data-lightbox]),
+[data-no-lightbox] img:not([data-lightbox]) {
+  cursor: inherit;
 }
 
 /* iOS Safari 16px font-size floor prevents auto-zoom on focus */

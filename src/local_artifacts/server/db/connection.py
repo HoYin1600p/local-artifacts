@@ -16,14 +16,17 @@ import aiosqlite
 
 from local_artifacts.core.clock import Clock
 from local_artifacts.core.constants import (
-    SCHEMA_VERSION,
     ErrorCode,
     EventType,
 )
 from local_artifacts.core.errors import LocalArtifactsError
 from local_artifacts.core.models import ChangeLogEntry
 from local_artifacts.core.security import canonical_json_dumps
-from local_artifacts.server.db.schema import SCHEMA_V1_SQL, WAL_CHECKPOINT_THRESHOLD_BYTES
+from local_artifacts.server.db.schema import (
+    SCHEMA_V1_SQL,
+    SCHEMA_V2_MEDIA_STATEMENTS,
+    WAL_CHECKPOINT_THRESHOLD_BYTES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,12 +115,20 @@ class DatabaseConnectionMixin:
                 """
             )
 
-            cur = await conn.execute("SELECT 1 FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,))
-            row = await cur.fetchone()
-            if row is None:
+            cur_v1 = await conn.execute("SELECT 1 FROM schema_migrations WHERE version = 1")
+            if await cur_v1.fetchone() is None:
                 await conn.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
-                    (SCHEMA_VERSION, "schema_v1", self.clock.now_ms()),
+                    (1, "schema_v1", self.clock.now_ms()),
+                )
+
+            cur_v2 = await conn.execute("SELECT 1 FROM schema_migrations WHERE version = 2")
+            if await cur_v2.fetchone() is None:
+                for stmt in SCHEMA_V2_MEDIA_STATEMENTS:
+                    await conn.execute(stmt)
+                await conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                    (2, "schema_v2_media", self.clock.now_ms()),
                 )
 
         reader = await aiosqlite.connect(str(self.db_path), isolation_level=None)

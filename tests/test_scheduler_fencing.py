@@ -919,3 +919,70 @@ async def test_scheduler_lazy_wait_prevents_20hz_spin_loops(
     assert await scheduler._compute_wait_sec() == pytest.approx(10.0, abs=0.2)
 
 
+async def test_scheduler_media_prune_error_isolated_from_dispatch(
+    db: ArtifactDatabase,
+    fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #14: media orphan pruning errors must never interrupt delivery dispatch or retention."""
+    bus = InMemoryEventBus()
+    reg = LiveBridgeRegistry(event_bus=bus, clock=fake_clock)
+    scheduler = DeliveryScheduler(
+        db=db,
+        registry=reg,
+        event_bus=bus,
+        clock=fake_clock,
+        prune_interval_ms=10_000,
+    )
+
+    sent: list[dict] = []
+
+    class _RecordingWS:
+        async def send_json(self, payload: dict) -> None:
+            sent.append(payload)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
+    conn = await reg.register(
+        "workstation-1",
+        _RecordingWS(),  # type: ignore[arg-type]
+        harnesses=[Harness.HERMES],
+        max_in_flight=4,
+    )
+    reg.mark_ready("workstation-1", conn.generation)
+
+    art, _ = await db.publish_artifact(
+        PublishArtifactRequest(
+            title="GC Isolation",
+            html="<p>gc</p>",
+            harness=Harness.HERMES,
+            session_id="sess-gc",
+            origin_client_id="workstation-1",
+        ),
+        public_base_url="https://artifacts.example.ts.net",
+    )
+    await db.submit_browser_event(
+        art.artifact_id,
+        BrowserEventCreateRequest(
+            state={"n": 1},
+            expected_revision=0,
+            artifact_version=1,
+            client_event_id="gc-evt-0000001",
+        ),
+    )
+
+    async def _boom() -> None:
+        raise OSError("simulated disk failure during media GC")
+
+    monkeypatch.setattr(db, "prune_media_orphans", _boom, raising=False)
+    fake_clock.advance_ms(11_000)
+
+    res = await scheduler.tick_once()
+    assert res["dispatched"] == 1
+    assert res["media_pruned"] == 0
+    assert len(sent) == 1
+    assert scheduler._last_prune_ms == fake_clock.now_ms()
+
+
+

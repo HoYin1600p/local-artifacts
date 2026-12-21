@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
@@ -18,17 +19,19 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from local_artifacts import __version__
 from local_artifacts.core.clock import Clock, SystemClock
 from local_artifacts.core.config import ServerConfig
-from local_artifacts.core.constants import AuthMode, ErrorCode
+from local_artifacts.core.constants import DEFAULT_MAX_MEDIA_BYTES, AuthMode, ErrorCode
 from local_artifacts.core.contracts import BrowserDeps
 from local_artifacts.core.errors import LocalArtifactsError, error_envelope
 from local_artifacts.server.auth import SlidingWindowRateLimiter
 from local_artifacts.server.db import ArtifactDatabase
+from local_artifacts.server.media_store import MediaLifecycleCoordinator, MediaStore
 from local_artifacts.server.pubsub import InMemoryEventBus
 from local_artifacts.server.routes_api import create_api_router
 from local_artifacts.server.routes_bridge import (
     LiveBridgeRegistry,
     create_bridge_router,
 )
+from local_artifacts.server.routes_media import create_media_router
 from local_artifacts.server.scheduler import DeliveryScheduler
 
 logger = logging.getLogger(__name__)
@@ -36,6 +39,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MiB (accommodates 2 MiB JSON-escaped HTML)
 AUTH_SESSION_MAX_BODY_BYTES = 4 * 1024  # 4 KiB
 _AUTH_SESSION_PATH = "/api/v1/browser/auth/session"
+_MEDIA_UPLOAD_PATH_RE = re.compile(r"^/api/v1/artifacts/[^/]+/media$")
 
 
 def _http_status_to_code(status_code: int) -> ErrorCode:
@@ -78,12 +82,16 @@ class BodySizeLimitMiddleware:
         *,
         default_max_bytes: int = DEFAULT_MAX_BODY_BYTES,
         path_limits: dict[str, int] | None = None,
+        media_upload_max_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
     ) -> None:
         self.app = app
         self.default_max_bytes = int(default_max_bytes)
         self.path_limits = dict(path_limits or {_AUTH_SESSION_PATH: AUTH_SESSION_MAX_BODY_BYTES})
+        self.media_upload_max_bytes = int(media_upload_max_bytes)
 
-    def _limit_for_path(self, path: str) -> int:
+    def _limit_for_path(self, path: str, method: str = "") -> int:
+        if method.upper() == "POST" and _MEDIA_UPLOAD_PATH_RE.fullmatch(path):
+            return self.media_upload_max_bytes
         return self.path_limits.get(path, self.default_max_bytes)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -91,7 +99,7 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        limit = self._limit_for_path(scope.get("path", ""))
+        limit = self._limit_for_path(scope.get("path", ""), scope.get("method", ""))
         headers = scope.get("headers") or []
         for k, v in headers:
             if k.lower() == b"content-length":
@@ -175,6 +183,8 @@ def create_app(
 
     pubsub = InMemoryEventBus()
     registry = LiveBridgeRegistry(event_bus=pubsub, clock=clk)
+    media_coordinator = MediaLifecycleCoordinator(cfg.media_dir)
+    media_store = MediaStore(cfg.media_dir, media_coordinator)
     db = ArtifactDatabase(
         cfg.db_path,
         clock=clk,
@@ -187,6 +197,7 @@ def create_app(
         retention_live_events_days=cfg.retention_live_events_days,
         public_base_url=cfg.public_base_url,
         event_bus=pubsub,
+        media_coordinator=media_coordinator,
     )
     db.set_bridge_online_fn(registry.is_client_online)
 
@@ -230,7 +241,10 @@ def create_app(
         for h in extra_allowed_hosts:
             allowed_hosts.update(_normalize_allowed_host(h))
 
-    app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        media_upload_max_bytes=cfg.max_media_bytes,
+    )
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=sorted(allowed_hosts),
@@ -245,6 +259,8 @@ def create_app(
     app.state.bridges = registry
     app.state.scheduler = scheduler
     app.state.rate_limiter = rate_limiter
+    app.state.media_coordinator = media_coordinator
+    app.state.media_store = media_store
 
     @app.exception_handler(LocalArtifactsError)
     async def handle_domain_error(_request: Request, exc: LocalArtifactsError) -> JSONResponse:
@@ -298,7 +314,21 @@ def create_app(
         )
 
     app.include_router(
-        create_api_router(config=cfg, clock=clk, db=db, registry=registry)
+        create_api_router(
+            config=cfg,
+            clock=clk,
+            db=db,
+            registry=registry,
+            media_store=media_store,
+        )
+    )
+    app.include_router(
+        create_media_router(
+            config=cfg,
+            clock=clk,
+            db=db,
+            media_store=media_store,
+        )
     )
     app.include_router(
         create_bridge_router(

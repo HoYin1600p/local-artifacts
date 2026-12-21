@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import struct
 import uuid
 from pathlib import Path
 from typing import Any
@@ -945,4 +946,257 @@ async def test_e2e_bridge_only_reconciliation_and_confirm_uncertain_retry(
             except Exception:
                 bridge_task.cancel()
         await store.close()
+        await live.stop()
+
+
+def _make_minimal_png_bytes(width: int = 1, height: int = 1, pad_bytes: int = 0) -> bytes:
+    header = b"\x89PNG\r\n\x1a\n"
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    ihdr = struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00"
+    payload = header + ihdr
+    if pad_bytes > 0:
+        payload += b"\x00" * pad_bytes
+    return payload
+
+
+def _make_minimal_mp4_bytes(size: int = 4096) -> bytes:
+    ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+    return ftyp + b"\x00" * max(0, size - len(ftyp))
+
+
+@pytest.mark.integration
+async def test_e2e_v02_media_tailscale_header_lifecycle(tmp_path: Path) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    user_login = "owner@example.com"
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "media_ts.db",
+        auth_mode=AuthMode.TAILSCALE_HEADER,
+        allowed_tailscale_users=[user_login],
+        agent_token="m-agent-tok",
+        admin_token="m-admin-tok",
+        csrf_secret="media-ts-csrf-secret-0123456789abcdef",
+        scheduler_tick_sec=1.0,
+    )
+    app = create_app(cfg)
+    live = _LiveServer(app, port)
+    await live.start()
+    agent_headers = {"Authorization": "Bearer m-agent-tok"}
+    browser_headers = {"Tailscale-User-Login": user_login}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as http:
+            # 1. Reserve artifact ID before uploading media (zero broken HTML, single v1 publish)
+            res = await http.post(f"{base_url}/api/v1/artifacts/reserve", headers=agent_headers)
+            assert res.status_code == 201, res.text
+            art_id = res.json()["artifact_id"]
+
+            # 2. Stream a >5 MiB PNG upload (bypassing the 5 MiB JSON limit)
+            png_bytes = _make_minimal_png_bytes(16, 9, pad_bytes=5 * 1024 * 1024 + 64)
+
+            async def _png_chunks() -> Any:
+                step = 256 * 1024
+                for off in range(0, len(png_bytes), step):
+                    yield png_bytes[off : off + step]
+
+            up = await http.post(
+                f"{base_url}/api/v1/artifacts/{art_id}/media",
+                content=_png_chunks(),
+                headers={
+                    **agent_headers,
+                    "Content-Type": "image/png",
+                    "X-Media-Filename": "hero.png",
+                    "Idempotency-Key": "up-ts-1",
+                },
+            )
+            assert up.status_code == 201, up.text
+            media = up.json()
+            media_id = media["media_id"]
+            assert media["width"] == 16 and media["height"] == 9
+            assert media["size_bytes"] == len(png_bytes)
+            assert media["src"] == f"/media/{art_id}/{media_id}"
+
+            # 3. Publish directly to version 1 referencing the uploaded media
+            html = (
+                f'<!doctype html><html><body>'
+                f'<img src="{media["src"]}" alt="Hero">'
+                f'</body></html>'
+            )
+            pub = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={
+                    "title": "Media Gallery",
+                    "html": html,
+                    "reserved_artifact_id": art_id,
+                },
+                headers={**agent_headers, "Content-Type": "application/json"},
+            )
+            assert pub.status_code == 201, pub.text
+            assert pub.json()["artifact_id"] == art_id
+            assert pub.json()["version"] == 1
+
+            # 4. Viewer page has scoped CSP and fullscreen iframe attributes
+            page = await http.get(f"{base_url}/a/{art_id}", headers=browser_headers)
+            assert page.status_code == 200
+            csp = page.headers.get("content-security-policy", "")
+            assert f"{base_url}/media/{art_id}/" in csp
+            assert 'allow="fullscreen"' in page.text
+            assert "allowfullscreen" in page.text
+
+            # 5. Range 206, ETag 304, HEAD ignoring Range, and 416 unsatisfiable
+            etag = f'"{media["sha256"]}"'
+            r_206 = await http.get(
+                f"{base_url}{media['src']}",
+                headers={**browser_headers, "Range": "bytes=0-15"},
+            )
+            assert r_206.status_code == 206
+            assert r_206.content == png_bytes[:16]
+            assert r_206.headers["content-range"] == f"bytes 0-15/{len(png_bytes)}"
+            assert r_206.headers["x-content-type-options"] == "nosniff"
+            assert r_206.headers["cross-origin-resource-policy"] == "cross-origin"
+
+            r_304 = await http.get(
+                f"{base_url}{media['src']}",
+                headers={**browser_headers, "If-None-Match": etag},
+            )
+            assert r_304.status_code == 304
+
+            r_head = await http.head(
+                f"{base_url}{media['src']}",
+                headers={**browser_headers, "Range": "bytes=0-15"},
+            )
+            assert r_head.status_code == 200
+            assert int(r_head.headers["content-length"]) == len(png_bytes)
+
+            r_416 = await http.get(
+                f"{base_url}{media['src']}",
+                headers={**browser_headers, "Range": f"bytes={len(png_bytes) + 10}-"},
+            )
+            assert r_416.status_code == 416
+
+            # 6. Delete artifact cascades disk cleanup cleanly
+            media_dir = cfg.media_dir / art_id
+            assert media_dir.is_dir()
+            d = await http.delete(f"{base_url}/api/v1/artifacts/{art_id}", headers=agent_headers)
+            assert d.status_code == 200, d.text
+            assert not media_dir.exists()
+    finally:
+        await live.stop()
+
+
+@pytest.mark.integration
+async def test_e2e_v02_media_bearer_only_capability_token(tmp_path: Path) -> None:
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    csrf_secret = "media-bearer-csrf-secret-0123456789abcdef"
+    cfg = ServerConfig(
+        bind_host="127.0.0.1",
+        bind_port=port,
+        public_base_url=base_url,
+        db_path=tmp_path / "media_bearer.db",
+        auth_mode=AuthMode.BEARER_ONLY,
+        browser_token="b-browser-tok",
+        agent_token="b-agent-tok",
+        admin_token="b-admin-tok",
+        csrf_secret=csrf_secret,
+        bridge_tokens={"ws-b": "b-bridge-tok"},
+        media_token_ttl_sec=600,
+        scheduler_tick_sec=1.0,
+    )
+    live = _LiveServer(create_app(cfg), port)
+    await live.start()
+    agent_headers = {"Authorization": "Bearer b-agent-tok"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http:
+            # Reserve & upload video for artifact A + publish artifact B
+            res_a = await http.post(f"{base_url}/api/v1/artifacts/reserve", headers=agent_headers)
+            assert res_a.status_code == 201
+            art_a = res_a.json()["artifact_id"]
+
+            mp4_bytes = _make_minimal_mp4_bytes(8192)
+            up = await http.post(
+                f"{base_url}/api/v1/artifacts/{art_a}/media",
+                content=mp4_bytes,
+                headers={
+                    **agent_headers,
+                    "Content-Type": "video/mp4",
+                    "X-Media-Filename": "clip.mp4",
+                },
+            )
+            assert up.status_code == 201, up.text
+            src_a = up.json()["src"]
+
+            pub_a = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={
+                    "title": "Video Demo",
+                    "html": f'<video controls playsinline src="{src_a}#t=0.5"></video>',
+                    "reserved_artifact_id": art_a,
+                },
+                headers={**agent_headers, "Content-Type": "application/json"},
+            )
+            assert pub_a.status_code == 201, pub_a.text
+
+            pub_b = await http.post(
+                f"{base_url}/api/v1/artifacts",
+                json={"title": "Other Artifact", "html": "<p>other</p>"},
+                headers={**agent_headers, "Content-Type": "application/json"},
+            )
+            assert pub_b.status_code == 201
+            art_b = pub_b.json()["artifact_id"]
+
+            # Login browser session to obtain cookie + CSRF
+            login = await http.post(
+                f"{base_url}/api/v1/browser/auth/session",
+                json={"token": "b-browser-tok"},
+                headers={"Origin": base_url, "Sec-Fetch-Site": "same-origin"},
+            )
+            assert login.status_code == 200, login.text
+            csrf_tok = login.json()["csrf_token"]
+
+            # /render mints ?mt= token and rewrites <video src="..."> preserving #t=0.5
+            render = await http.get(f"{base_url}/api/v1/browser/artifacts/{art_a}/render")
+            assert render.status_code == 200, render.text
+            r_data = render.json()
+            mt_a = r_data["media_token"]
+            assert mt_a
+            assert f"mt={mt_a}" in r_data["srcdoc"]
+            assert "#t=0.5" in r_data["srcdoc"]
+
+            # Unauthenticated fetch with valid ?mt= works (for opaque-origin srcdoc iframe)
+            async with httpx.AsyncClient(timeout=10.0) as anon:
+                ok_range = await anon.get(
+                    f"{base_url}{src_a}?mt={mt_a}",
+                    headers={"Range": "bytes=0-31"},
+                )
+                assert ok_range.status_code == 206
+                assert ok_range.content == mp4_bytes[:32]
+                cc = ok_range.headers.get("cache-control", "")
+                assert "private" in cc and "max-age=" in cc
+
+                # Agent & bridge tokens MUST be rejected on /media/
+                for bad_tok in ("b-agent-tok", "b-bridge-tok"):
+                    bad_auth = await anon.get(
+                        f"{base_url}{src_a}",
+                        headers={"Authorization": f"Bearer {bad_tok}"},
+                    )
+                    assert bad_auth.status_code == 401
+
+            # Refresh token for artifact B and confirm cross-artifact rejection on A
+            ref_b = await http.post(
+                f"{base_url}/api/v1/browser/artifacts/{art_b}/media-token",
+                headers={
+                    "Origin": base_url,
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Artifact-CSRF": csrf_tok,
+                },
+            )
+            assert ref_b.status_code == 200, ref_b.text
+            mt_b = ref_b.json()["media_token"]
+            async with httpx.AsyncClient(timeout=10.0) as anon:
+                cross = await anon.get(f"{base_url}{src_a}?mt={mt_b}")
+                assert cross.status_code == 401
+    finally:
         await live.stop()

@@ -17,8 +17,13 @@ from local_artifacts.core.constants import (
     DEFAULT_CSRF_TTL_SEC,
     DEFAULT_LEASE_MAX_DURATION_MS,
     DEFAULT_LEASE_TTL_MS,
+    DEFAULT_MAX_ARTIFACT_MEDIA_BYTES,
+    DEFAULT_MAX_ARTIFACT_MEDIA_COUNT,
     DEFAULT_MAX_DELIVERY_ATTEMPTS,
     DEFAULT_MAX_IN_FLIGHT,
+    DEFAULT_MAX_MEDIA_BYTES,
+    DEFAULT_MAX_TOTAL_MEDIA_BYTES,
+    DEFAULT_MEDIA_TOKEN_TTL_SEC,
     DEFAULT_RETENTION_CHANGELOG_DAYS,
     DEFAULT_RETENTION_DELIVERIES_DAYS,
     DEFAULT_RETENTION_LIVE_EVENTS_DAYS,
@@ -127,10 +132,19 @@ class ServerConfig(BaseModel):
     retention_live_events_days: int = DEFAULT_RETENTION_LIVE_EVENTS_DAYS
     scheduler_tick_sec: float = 1.0
     sse_heartbeat_interval_sec: float = DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC
+    max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES
+    max_artifact_media_bytes: int = DEFAULT_MAX_ARTIFACT_MEDIA_BYTES
+    max_total_media_bytes: int = DEFAULT_MAX_TOTAL_MEDIA_BYTES
+    max_artifact_media_count: int = DEFAULT_MAX_ARTIFACT_MEDIA_COUNT
+    media_token_ttl_sec: int = DEFAULT_MEDIA_TOKEN_TTL_SEC
 
     @property
     def public_origin(self) -> str:
         return origin_of(self.public_base_url)
+
+    @property
+    def media_dir(self) -> Path:
+        return self.db_path.parent / "media"
 
     def validate_startup(self) -> None:
         """Fail fast on unsafe bind/auth combinations before serving traffic."""
@@ -157,6 +171,16 @@ class ServerConfig(BaseModel):
             raise ValueError("AUTH_MODE=bearer_only requires LOCAL_ARTIFACTS_BROWSER_TOKEN")
         if self.auth_mode in {AuthMode.TAILSCALE_HEADER, AuthMode.BEARER_ONLY} and not self.csrf_secret:
             raise ValueError("LOCAL_ARTIFACTS_CSRF_SECRET is required")
+        if self.max_media_bytes < 1:
+            raise ValueError("max_media_bytes must be >= 1")
+        if self.max_artifact_media_bytes < self.max_media_bytes:
+            raise ValueError("max_artifact_media_bytes must be >= max_media_bytes")
+        if self.max_total_media_bytes < self.max_artifact_media_bytes:
+            raise ValueError("max_total_media_bytes must be >= max_artifact_media_bytes")
+        if self.max_artifact_media_count < 1:
+            raise ValueError("max_artifact_media_count must be >= 1")
+        if self.media_token_ttl_sec < 60:
+            raise ValueError("media_token_ttl_sec must be >= 60")
 
     @classmethod
     def from_env(cls, overrides: dict[str, Any] | None = None) -> ServerConfig:
@@ -206,6 +230,19 @@ class ServerConfig(BaseModel):
             ),
             "scheduler_tick_sec": float(tick_raw) if tick_raw else 1.0,
             "sse_heartbeat_interval_sec": float(hb_raw) if hb_raw else DEFAULT_SSE_HEARTBEAT_INTERVAL_SEC,
+            "max_media_bytes": _env_int("LOCAL_ARTIFACTS_MAX_MEDIA_BYTES", DEFAULT_MAX_MEDIA_BYTES),
+            "max_artifact_media_bytes": _env_int(
+                "LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_BYTES", DEFAULT_MAX_ARTIFACT_MEDIA_BYTES
+            ),
+            "max_total_media_bytes": _env_int(
+                "LOCAL_ARTIFACTS_MAX_TOTAL_MEDIA_BYTES", DEFAULT_MAX_TOTAL_MEDIA_BYTES
+            ),
+            "max_artifact_media_count": _env_int(
+                "LOCAL_ARTIFACTS_MAX_ARTIFACT_MEDIA_COUNT", DEFAULT_MAX_ARTIFACT_MEDIA_COUNT
+            ),
+            "media_token_ttl_sec": _env_int(
+                "LOCAL_ARTIFACTS_MEDIA_TOKEN_TTL_SEC", DEFAULT_MEDIA_TOKEN_TTL_SEC
+            ),
         }
         if overrides:
             data.update(overrides)

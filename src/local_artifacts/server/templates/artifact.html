@@ -88,6 +88,8 @@
         id="artifact-frame"
         title="Sandboxed artifact content"
         sandbox="allow-scripts allow-forms"
+        allow="fullscreen"
+        allowfullscreen
         referrerpolicy="no-referrer"
       ></iframe>
     </main>
@@ -98,10 +100,31 @@
     </footer>
   </div>
 
+  <div id="la-lightbox" class="la-lightbox" role="dialog" aria-modal="true" aria-label="Media viewer" hidden>
+    <div class="la-lightbox-topbar">
+      <span id="la-lightbox-counter" class="la-lightbox-counter" aria-live="polite"></span>
+      <div class="la-lightbox-actions">
+        <button id="la-lightbox-zoom" type="button" class="btn la-lightbox-btn" aria-label="Toggle zoom" aria-pressed="false">Zoom</button>
+        <button id="la-lightbox-fullscreen" type="button" class="btn la-lightbox-btn" aria-label="Toggle fullscreen">Fullscreen</button>
+        <button id="la-lightbox-close" type="button" class="btn la-lightbox-btn" aria-label="Close media viewer">&times;</button>
+      </div>
+    </div>
+    <div class="la-lightbox-stage">
+      <button id="la-lightbox-prev" type="button" class="btn la-lightbox-nav la-lightbox-prev" aria-label="Previous media">&#8249;</button>
+      <div id="la-lightbox-viewport" class="la-lightbox-viewport">
+        <img id="la-lightbox-img" class="la-lightbox-media" alt="" hidden>
+        <video id="la-lightbox-video" class="la-lightbox-media" controls playsinline hidden></video>
+      </div>
+      <button id="la-lightbox-next" type="button" class="btn la-lightbox-nav la-lightbox-next" aria-label="Next media">&#8250;</button>
+    </div>
+    <div id="la-lightbox-caption" class="la-lightbox-caption" hidden></div>
+  </div>
+
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script id="la-host-config" type="application/json">{{HOST_CONFIG_JSON}}</script>
   <script src="/static/host-common.js"></script>
+  <script src="/static/host-lightbox.js"></script>
   <script src="/static/host-viewer.js"></script>
 </body>
 </html>

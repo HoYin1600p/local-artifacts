@@ -24,24 +24,28 @@ from local_artifacts.core.constants import (
 from local_artifacts.server.db.artifacts_repo import ArtifactsRepoMixin
 from local_artifacts.server.db.browser_state_repo import BrowserStateRepoMixin
 from local_artifacts.server.db.connection import DatabaseConnectionMixin
+from local_artifacts.server.db.media_repo import MediaRepoMixin
 from local_artifacts.server.db.outbox_repo import OutboxRepoMixin
 from local_artifacts.server.db.schema import (
     SCHEMA_V1_SQL,
+    SCHEMA_V2_MEDIA_SQL,
     VENDOR_MANIFEST_VERSION,
     WAL_CHECKPOINT_THRESHOLD_BYTES,
     AckDeliveryResult,
     HeartbeatResult,
     NackDeliveryResult,
 )
+from local_artifacts.server.media_store import MediaLifecycleCoordinator
 
 
 class ArtifactDatabase(
     DatabaseConnectionMixin,
     ArtifactsRepoMixin,
     BrowserStateRepoMixin,
+    MediaRepoMixin,
     OutboxRepoMixin,
 ):
-    """SQLite WAL database implementing ArtifactRepository, ChangeLogRepository, and outbox ops."""
+    """SQLite WAL database implementing ArtifactRepository, MediaRepository, ChangeLogRepository, and outbox ops."""
 
     def __init__(
         self,
@@ -60,8 +64,17 @@ class ArtifactDatabase(
         idempotency_ttl_hours: int = DEFAULT_IDEMPOTENCY_TTL_HOURS,
         public_base_url: str = "http://127.0.0.1:8195",
         event_bus: Any | None = None,
+        media_coordinator: MediaLifecycleCoordinator | None = None,
     ) -> None:
         self.db_path = Path(db_path)
+        self.media_dir = self.db_path.parent / "media"
+        self.coordinator: MediaLifecycleCoordinator = (
+            media_coordinator
+            if media_coordinator is not None
+            else MediaLifecycleCoordinator(self.media_dir)
+        )
+        if self.coordinator._media_dir is None:
+            self.coordinator._media_dir = self.media_dir
         self.clock: Clock = clock or SystemClock()
         sync_val = sqlite_synchronous.strip().upper()
         if sync_val not in {"FULL", "NORMAL"}:
@@ -92,6 +105,7 @@ __all__ = [
     "HeartbeatResult",
     "NackDeliveryResult",
     "SCHEMA_V1_SQL",
+    "SCHEMA_V2_MEDIA_SQL",
     "VENDOR_MANIFEST_VERSION",
     "WAL_CHECKPOINT_THRESHOLD_BYTES",
 ]

@@ -16,14 +16,17 @@ from local_artifacts.core.config import ServerConfig
 from local_artifacts.core.constants import AuthMode, ErrorCode
 from local_artifacts.core.contracts import BrowserDeps
 from local_artifacts.core.errors import LocalArtifactsError
+from local_artifacts.core.security import media_token_bucket_expiry, sign_media_token
 from local_artifacts.server.app import AUTH_SESSION_MAX_BODY_BYTES, create_app
 from local_artifacts.server.auth import (
     BROWSER_SESSION_COOKIE_NAME,
     CSRF_HEADER_NAME,
     SlidingWindowRateLimiter,
     authenticate_browser_request,
+    authenticate_media_request,
     issue_browser_session_cookie,
     issue_csrf_token,
+    media_token_remaining_ttl_sec,
     verify_browser_csrf,
 )
 from local_artifacts.server.main import main as server_main
@@ -544,3 +547,58 @@ def test_server_main_env_file_backup(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert backup_file.exists()
     with sqlite3.connect(str(backup_file)) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_media_auth_isolation_and_revoke_client_id_validation(
+    server_config: ServerConfig,
+    fake_clock: FakeClock,
+    admin_headers: dict[str, str],
+) -> None:
+    cfg = server_config.model_copy(update={"auth_mode": AuthMode.BEARER_ONLY})
+    now_sec = fake_clock.now_ms() // 1000
+    exp = media_token_bucket_expiry(now_sec=now_sec, ttl_sec=600, bucket_sec=300)
+    mt = sign_media_token(cfg.csrf_secret, "art_alpha", expires_at_sec=exp, extra_secret=cfg.browser_token)
+
+    class _Req:
+        def __init__(self, headers=None, cookies=None, query_params=None) -> None:
+            self.headers = headers or {}
+            self.cookies = cookies or {}
+            self.query_params = query_params or {}
+
+    assert (
+        authenticate_media_request(
+            _Req(query_params={"mt": mt}),  # type: ignore[arg-type]
+            cfg,
+            "art_alpha",
+            clock=fake_clock,
+        )
+        == "media_token"
+    )
+    assert media_token_remaining_ttl_sec(mt, now_sec=now_sec) == exp - now_sec
+
+    with pytest.raises(LocalArtifactsError) as exc_cross:
+        authenticate_media_request(
+            _Req(query_params={"mt": mt}),  # type: ignore[arg-type]
+            cfg,
+            "art_beta",
+            clock=fake_clock,
+        )
+    assert exc_cross.value.code == ErrorCode.UNAUTHORIZED
+
+    with pytest.raises(LocalArtifactsError) as exc_agent:
+        authenticate_media_request(
+            _Req(headers={"Authorization": f"Bearer {cfg.agent_token}"}),  # type: ignore[arg-type]
+            cfg,
+            "art_alpha",
+            clock=fake_clock,
+        )
+    assert exc_agent.value.code == ErrorCode.UNAUTHORIZED
+
+    app = _make_app(server_config, fake_clock)
+    with TestClient(app) as client:
+        r_bad = client.post(
+            "/api/v1/admin/bridge-clients/-bad-flag/revoke",
+            headers=admin_headers,
+        )
+        assert r_bad.status_code == 400
+        assert r_bad.json()["error"]["code"] == ErrorCode.INVALID_REQUEST.value

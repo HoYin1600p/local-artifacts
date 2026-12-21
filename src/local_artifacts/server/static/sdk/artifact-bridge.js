@@ -1,4 +1,4 @@
-/* local-artifacts ArtifactBridge SDK v1.0.0 (runs inside sandboxed srcdoc iframe) */
+/* local-artifacts ArtifactBridge SDK v1.1.0 (runs inside sandboxed srcdoc iframe) */
 (function () {
   "use strict";
 
@@ -16,11 +16,15 @@
     }
   }
 
-  // Keep nonces strictly inside private closure scope.
+  // Keep nonces and media capability token strictly inside private closure scope.
   var frameNonce = String(bootstrap.frameNonce || "");
   var hostNonce = String(bootstrap.hostNonce || "");
   var parentOrigin = String(bootstrap.parentOrigin || "");
+  var mediaToken = String(bootstrap.mediaToken || "");
   var rawMeta = bootstrap.meta && typeof bootstrap.meta === "object" ? bootstrap.meta : {};
+
+  var LIGHTBOX_MAX_PAYLOAD_BYTES = 200 * 1024;
+  var MEDIA_TARGET_RE = /^med_[0-9a-f]{16,64}(?:\.(?:png|jpg|jpeg|webp|gif|mp4|webm|mov|mp3|wav|ogg))?$/i;
 
   var meta = Object.freeze({
     artifactId: String(rawMeta.artifactId || ""),
@@ -29,7 +33,7 @@
     pushMode: String(rawMeta.pushMode || "explicit_submit"),
     debounceMs: Number(rawMeta.debounceMs || 2000),
     stateSchemaVersion: Number(rawMeta.stateSchemaVersion || 1),
-    sdkVersion: String(rawMeta.sdkVersion || "1.0.0"),
+    sdkVersion: String(rawMeta.sdkVersion || "1.1.0"),
     theme: rawMeta.theme === "light" ? "light" : "dark",
   });
 
@@ -288,6 +292,26 @@
       return;
     }
 
+    if (type === "host.media_token") {
+      if (data.ok && typeof data.mediaToken === "string") {
+        mediaToken = data.mediaToken;
+      }
+      var tokenEntry = data.reqId ? pending.get(data.reqId) : null;
+      if (tokenEntry) {
+        pending.delete(data.reqId);
+        clearTimeout(tokenEntry.timer);
+        if (data.ok) {
+          tokenEntry.resolve({
+            mediaTokenUpdated: Boolean(data.mediaToken),
+            expiresAt: data.expiresAt || null,
+          });
+        } else {
+          tokenEntry.reject(new Error(String(data.error || "Failed to refresh media token")));
+        }
+      }
+      return;
+    }
+
     if (type === "host.dispose") {
       rejectAllPending("Frame disposed by host");
     }
@@ -356,6 +380,258 @@
       version: meta.version,
       stateRevision: stateRevision,
     });
+  }
+
+  function utf8ByteLength(str) {
+    if (typeof TextEncoder === "function") {
+      return new TextEncoder().encode(str).length;
+    }
+    try {
+      return unescape(encodeURIComponent(str)).length;
+    } catch (_err) {
+      return str.length;
+    }
+  }
+
+  function appendOrReplaceMt(queryStr, token) {
+    var parts = [];
+    if (queryStr) {
+      var rawPairs = queryStr.split("&");
+      var i;
+      for (i = 0; i < rawPairs.length; i += 1) {
+        var pair = rawPairs[i];
+        if (!pair) {
+          continue;
+        }
+        var eqIdx = pair.indexOf("=");
+        var key = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
+        if (key === "mt") {
+          continue;
+        }
+        parts.push(pair);
+      }
+    }
+    if (token) {
+      parts.push("mt=" + encodeURIComponent(token));
+    }
+    return parts.join("&");
+  }
+
+  function resolveMediaUrl(idOrPath) {
+    if (typeof idOrPath !== "string") {
+      return "";
+    }
+    var trimmed = idOrPath.trim();
+    if (!trimmed) {
+      return "";
+    }
+    var artifactId = meta.artifactId;
+    if (!artifactId) {
+      return trimmed;
+    }
+
+    var hashIdx = trimmed.indexOf("#");
+    var beforeHash = hashIdx === -1 ? trimmed : trimmed.slice(0, hashIdx);
+    var fragment = hashIdx === -1 ? "" : trimmed.slice(hashIdx);
+    var queryIdx = beforeHash.indexOf("?");
+    var pathPart = queryIdx === -1 ? beforeHash : beforeHash.slice(0, queryIdx);
+    var queryPart = queryIdx === -1 ? "" : beforeHash.slice(queryIdx + 1);
+
+    var target = "";
+    if (MEDIA_TARGET_RE.test(pathPart)) {
+      target = pathPart;
+    } else if (pathPart.indexOf("/media/") === 0) {
+      var relParts = pathPart.split("/");
+      if (relParts.length === 4 && relParts[2] === artifactId && MEDIA_TARGET_RE.test(relParts[3])) {
+        target = relParts[3];
+      } else {
+        return trimmed;
+      }
+    } else if (parentOrigin && pathPart.indexOf(parentOrigin + "/media/") === 0) {
+      var suffix = pathPart.slice(parentOrigin.length);
+      var absParts = suffix.split("/");
+      if (absParts.length === 4 && absParts[2] === artifactId && MEDIA_TARGET_RE.test(absParts[3])) {
+        target = absParts[3];
+      } else {
+        return trimmed;
+      }
+    } else {
+      return trimmed;
+    }
+
+    var nextQuery = mediaToken ? appendOrReplaceMt(queryPart, mediaToken) : queryPart;
+    var base = (parentOrigin || "") + "/media/" + artifactId + "/" + target;
+    return base + (nextQuery ? "?" + nextQuery : "") + fragment;
+  }
+
+  function normalizeLightboxItem(raw) {
+    if (!raw || typeof raw !== "object") {
+      return null;
+    }
+    var src = typeof raw.src === "string" ? raw.src.trim() : "";
+    if (!src) {
+      return null;
+    }
+    var type = raw.type === "video" ? "video" : "image";
+    var item = {
+      type: type,
+      src: resolveMediaUrl(src),
+    };
+    if (typeof raw.alt === "string" && raw.alt) {
+      item.alt = raw.alt.slice(0, 512);
+    }
+    if (typeof raw.caption === "string" && raw.caption) {
+      item.caption = raw.caption.slice(0, 1024);
+    }
+    if (type === "video" && typeof raw.poster === "string" && raw.poster.trim()) {
+      item.poster = resolveMediaUrl(raw.poster.trim());
+    }
+    return item;
+  }
+
+  function openLightboxInternal(opts) {
+    if (disposed || !opts || typeof opts !== "object") {
+      return false;
+    }
+    var rawItems = Array.isArray(opts.items) ? opts.items : [];
+    var items = [];
+    var i;
+    for (i = 0; i < rawItems.length; i += 1) {
+      var normalized = normalizeLightboxItem(rawItems[i]);
+      if (normalized) {
+        items.push(normalized);
+      }
+    }
+    if (!items.length) {
+      return false;
+    }
+    var idx = Number(opts.index || 0);
+    if (!isFinite(idx) || idx < 0) {
+      idx = 0;
+    }
+    if (idx >= items.length) {
+      idx = items.length - 1;
+    }
+    idx = Math.floor(idx);
+
+    function payloadFits(candidateItems, candidateIdx) {
+      var serialized = JSON.stringify({
+        channel: CHANNEL,
+        nonce: frameNonce,
+        type: "bridge.open_lightbox",
+        items: candidateItems,
+        index: candidateIdx,
+      });
+      return utf8ByteLength(serialized) < LIGHTBOX_MAX_PAYLOAD_BYTES;
+    }
+
+    var sendItems = items;
+    var sendIndex = idx;
+    if (!payloadFits(sendItems, sendIndex)) {
+      var activeItem = items[idx];
+      if (!payloadFits([activeItem], 0)) {
+        return false;
+      }
+      sendItems = [activeItem];
+      sendIndex = 0;
+    }
+
+    postToHost("bridge.open_lightbox", {
+      items: sendItems,
+      index: sendIndex,
+    });
+    return true;
+  }
+
+  function closestMatching(el, selector) {
+    if (!el) {
+      return null;
+    }
+    if (typeof el.closest === "function") {
+      return el.closest(selector);
+    }
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (typeof cur.matches === "function" && cur.matches(selector)) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function isEligibleLightboxImg(img) {
+    if (!img || String(img.tagName || "").toUpperCase() !== "IMG") {
+      return false;
+    }
+    if (img.hasAttribute && img.hasAttribute("data-no-lightbox")) {
+      return false;
+    }
+    if (closestMatching(img, "[data-no-lightbox]")) {
+      return false;
+    }
+    var hasOptIn = Boolean(img.hasAttribute && img.hasAttribute("data-lightbox"));
+    if (!hasOptIn && closestMatching(img, "a, button, summary")) {
+      return false;
+    }
+    var src = img.currentSrc || (img.getAttribute ? img.getAttribute("src") : "") || img.src || "";
+    return Boolean(typeof src === "string" && src.trim());
+  }
+
+  function imgToLightboxItem(img) {
+    var src = img.currentSrc || (img.getAttribute ? img.getAttribute("src") : "") || img.src || "";
+    var alt = img.getAttribute ? String(img.getAttribute("alt") || "") : String(img.alt || "");
+    var caption = img.getAttribute ? String(img.getAttribute("data-caption") || alt || "") : alt;
+    return {
+      type: "image",
+      src: String(src).trim(),
+      alt: alt,
+      caption: caption,
+    };
+  }
+
+  if (document && typeof document.addEventListener === "function") {
+    document.addEventListener(
+      "click",
+      function (event) {
+        if (!event || event.defaultPrevented || disposed) {
+          return;
+        }
+        var target = event.target;
+        if (!isEligibleLightboxImg(target)) {
+          return;
+        }
+        var groupName =
+          target.getAttribute && target.getAttribute("data-lightbox-group")
+            ? String(target.getAttribute("data-lightbox-group"))
+            : "";
+        var items = [];
+        var activeIndex = 0;
+        if (groupName && typeof document.querySelectorAll === "function") {
+          var groupNodes = document.querySelectorAll("img[data-lightbox-group]");
+          var i;
+          for (i = 0; i < groupNodes.length; i += 1) {
+            var node = groupNodes[i];
+            if (
+              node.getAttribute &&
+              node.getAttribute("data-lightbox-group") === groupName &&
+              isEligibleLightboxImg(node)
+            ) {
+              if (node === target) {
+                activeIndex = items.length;
+              }
+              items.push(imgToLightboxItem(node));
+            }
+          }
+        }
+        if (!items.length) {
+          items.push(imgToLightboxItem(target));
+          activeIndex = 0;
+        }
+        openLightboxInternal({ items: items, index: activeIndex });
+      },
+      false
+    );
   }
 
   var api = {
@@ -483,6 +759,14 @@
 
     getMeta: function getMeta() {
       return Object.assign({}, meta);
+    },
+
+    mediaUrl: function mediaUrl(idOrPath) {
+      return resolveMediaUrl(idOrPath);
+    },
+
+    openLightbox: function openLightbox(opts) {
+      return openLightboxInternal(opts);
     },
   };
 

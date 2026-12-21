@@ -18,11 +18,11 @@ from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from local_artifacts.core.config import origin_of
 from local_artifacts.core.constants import SDK_VERSION
-from local_artifacts.core.security import escape_script_json
+from local_artifacts.core.security import escape_script_json, validate_safe_identifier
 from local_artifacts.server.vendor_manifest import (
     VendorAsset,
     VendorManifest,
@@ -40,6 +40,8 @@ __all__ = [
     "clear_caches",
     "load_vendor_manifest",
     "parent_csp_header",
+    "rewrite_media_url",
+    "rewrite_srcset",
     "sandbox_csp_meta_content",
     "strict_host_csp_header",
 ]
@@ -72,6 +74,18 @@ _RAW_TEXT_TAGS = frozenset(
 _FOREIGN_ROOT_TAGS = frozenset({"svg", "math"})
 _HTML_INTEGRATION_TAGS = frozenset({"foreignobject", "annotation-xml"})
 _VENDOR_URL_ATTRS = frozenset({"src", "href"})
+_MEDIA_URL_ATTRS_BY_TAG: dict[str, frozenset[str]] = {
+    "img": frozenset({"src"}),
+    "video": frozenset({"src", "poster"}),
+    "audio": frozenset({"src"}),
+    "source": frozenset({"src"}),
+}
+_MEDIA_SRCSET_TAGS = frozenset({"img", "source"})
+_MEDIA_TARGET_RE = re.compile(
+    r"^med_[0-9a-f]{16,64}(?:\.(?:png|jpg|jpeg|webp|gif|mp4|webm|mov|mp3|wav|ogg))?$",
+    re.IGNORECASE,
+)
+_ASCII_WS = frozenset(" \t\n\f\r")
 _STRIPPED_META_HTTP_EQUIV = frozenset(
     {"content-security-policy", "refresh", "x-dns-prefetch-control"}
 )
@@ -97,17 +111,25 @@ def _read_sdk_file(filename: str) -> str:
     return (_SDK_DIR / filename).read_text(encoding="utf-8")
 
 
-def sandbox_csp_meta_content(public_origin: str) -> str:
+def _validated_artifact_id(artifact_id: str | None) -> str | None:
+    if artifact_id is None:
+        return None
+    return validate_safe_identifier(artifact_id, field_name="artifact_id", allow_empty=False)
+
+
+def sandbox_csp_meta_content(public_origin: str, artifact_id: str | None = None) -> str:
     """Return the exact strict CSP injected as the first child of iframe ``<head>``."""
     origin = origin_of(public_origin)
     vendor = f"{origin}/vendor/"
+    safe_aid = _validated_artifact_id(artifact_id)
+    media_scope = f" {origin}/media/{safe_aid}/" if safe_aid else ""
     return (
         "default-src 'none'; "
         f"script-src 'unsafe-inline' {vendor}; "
         f"style-src 'unsafe-inline' {vendor}; "
-        f"img-src data: blob: {vendor}; "
+        f"img-src data: blob: {vendor}{media_scope}; "
         f"font-src data: {vendor}; "
-        "media-src data: blob:; "
+        f"media-src data: blob:{media_scope}; "
         "connect-src 'none'; "
         "frame-src 'none'; "
         "object-src 'none'; "
@@ -134,7 +156,7 @@ def strict_host_csp_header(public_origin: str) -> str:
     )
 
 
-def parent_csp_header(public_origin: str) -> str:
+def parent_csp_header(public_origin: str, artifact_id: str | None = None) -> str:
     """Build parent document ``Content-Security-Policy`` compatible with ``srcdoc``.
 
     IMPORTANT: Browsers enforce the intersection of the parent document's CSP and
@@ -149,13 +171,15 @@ def parent_csp_header(public_origin: str) -> str:
     """
     origin = origin_of(public_origin)
     vendor = f"{origin}/vendor/"
+    safe_aid = _validated_artifact_id(artifact_id)
+    media_scope = f" {origin}/media/{safe_aid}/" if safe_aid else ""
     return (
         "default-src 'self'; "
         f"script-src 'self' 'unsafe-inline' {vendor}; "
         f"style-src 'self' 'unsafe-inline' {vendor}; "
-        f"img-src 'self' data: blob: {vendor}; "
+        f"img-src 'self' data: blob: {vendor}{media_scope}; "
         f"font-src 'self' data: {vendor}; "
-        "media-src 'self' data: blob:; "
+        f"media-src 'self' data: blob:{media_scope}; "
         "connect-src 'self'; "
         "frame-src 'self'; "
         "object-src 'none'; "
@@ -197,6 +221,108 @@ def _strip_id_attr(attrs: list[tuple[str, str | None]]) -> list[tuple[str, str |
     return [(name, value) for name, value in attrs if name.strip().lower() != "id"]
 
 
+def rewrite_media_url(
+    raw_url: str,
+    public_origin: str,
+    artifact_id: str | None = None,
+    media_token: str = "",
+) -> str:
+    """Rewrite matching same-artifact media URLs to absolute origin URLs with optional ``mt``."""
+    safe_aid = _validated_artifact_id(artifact_id)
+    if not safe_aid or not raw_url:
+        return raw_url
+    stripped = raw_url.strip()
+    if not stripped or "\\" in stripped:
+        return raw_url
+    parsed = urlsplit(stripped)
+    origin = origin_of(public_origin)
+    if parsed.scheme or parsed.netloc:
+        if not (parsed.scheme and parsed.netloc):
+            return raw_url
+        if f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" != origin:
+            return raw_url
+    path = parsed.path
+    parts = path.split("/")
+    if len(parts) != 4 or parts[0] != "" or parts[1] != "media" or parts[2] != safe_aid:
+        return raw_url
+    target = parts[3]
+    if not _MEDIA_TARGET_RE.fullmatch(target):
+        return raw_url
+
+    query = parsed.query
+    if media_token:
+        params = [(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k != "mt"]
+        params.append(("mt", media_token))
+        query = urlencode(params)
+    parsed_origin = urlsplit(origin)
+    return urlunsplit((parsed_origin.scheme, parsed_origin.netloc, path, query, parsed.fragment))
+
+
+def rewrite_srcset(
+    value: str,
+    public_origin: str,
+    artifact_id: str | None = None,
+    media_token: str = "",
+) -> str:
+    """WHATWG-aligned ``srcset`` candidate URL rewriter preserving ``data:`` commas and descriptors."""
+    safe_aid = _validated_artifact_id(artifact_id)
+    if not safe_aid or not value:
+        return value
+    n = len(value)
+    pos = 0
+    out: list[str] = []
+    changed = False
+
+    while pos < n:
+        sep_start = pos
+        while pos < n and (value[pos] in _ASCII_WS or value[pos] == ","):
+            pos += 1
+        if pos > sep_start:
+            out.append(value[sep_start:pos])
+        if pos >= n:
+            break
+
+        url_start = pos
+        while pos < n and value[pos] not in _ASCII_WS:
+            pos += 1
+        raw_url_token = value[url_start:pos]
+        trailing_commas = 0
+        if raw_url_token.endswith(","):
+            trimmed_token = raw_url_token.rstrip(",")
+            trailing_commas = len(raw_url_token) - len(trimmed_token)
+            raw_url_token = trimmed_token
+        rewritten_url = (
+            rewrite_media_url(raw_url_token, public_origin, safe_aid, media_token)
+            if raw_url_token
+            else raw_url_token
+        )
+        if rewritten_url != raw_url_token:
+            changed = True
+        out.append(rewritten_url)
+        if trailing_commas:
+            out.append("," * trailing_commas)
+            continue
+
+        # Parse descriptor until unparenthesized comma (WHATWG "in descriptor" / "in parens").
+        desc_start = pos
+        in_parens = False
+        while pos < n:
+            ch = value[pos]
+            if in_parens:
+                if ch == ")":
+                    in_parens = False
+            else:
+                if ch == "(":
+                    in_parens = True
+                elif ch == ",":
+                    break
+            pos += 1
+        if pos > desc_start:
+            out.append(value[desc_start:pos])
+
+    return "".join(out) if changed else value
+
+
 def _rewrite_attrs(
     tag: str,
     attrs: list[tuple[str, str | None]],
@@ -204,10 +330,13 @@ def _rewrite_attrs(
     public_origin: str,
     manifest: VendorManifest,
     used_vendor_aliases: set[str],
+    artifact_id: str | None = None,
+    media_token: str = "",
 ) -> tuple[list[tuple[str, str | None]], bool]:
     out: list[tuple[str, str | None]] = []
     rewrote_vendor = False
     has_crossorigin = False
+    media_url_attrs = _MEDIA_URL_ATTRS_BY_TAG.get(tag)
     for name, value in attrs:
         low_name = name.lower()
         if low_name == "crossorigin":
@@ -222,6 +351,11 @@ def _rewrite_attrs(
                 value = f"{public_origin}/vendor/{asset.filename}{suffix}"
                 rewrote_vendor = True
                 used_vendor_aliases.add(asset.alias)
+        if value is not None and artifact_id:
+            if media_url_attrs and low_name in media_url_attrs:
+                value = rewrite_media_url(value, public_origin, artifact_id, media_token)
+            elif tag in _MEDIA_SRCSET_TAGS and low_name == "srcset":
+                value = rewrite_srcset(value, public_origin, artifact_id, media_token)
         out.append((name, value))
     if rewrote_vendor and not has_crossorigin and tag in {"script", "link"}:
         out.append(("crossorigin", "anonymous"))
@@ -290,10 +424,19 @@ class _StructuralArtifactParser(HTMLParser):
         "noframes",
     )
 
-    def __init__(self, *, public_origin: str, manifest: VendorManifest) -> None:
+    def __init__(
+        self,
+        *,
+        public_origin: str,
+        manifest: VendorManifest,
+        artifact_id: str | None = None,
+        media_token: str = "",
+    ) -> None:
         super().__init__(convert_charrefs=False)
         self.public_origin = public_origin
         self.manifest = manifest
+        self.artifact_id = _validated_artifact_id(artifact_id)
+        self.media_token = media_token
         self.html_attrs: list[tuple[str, str | None]] = []
         self.body_attrs: list[tuple[str, str | None]] = []
         self._seen_html = False
@@ -395,6 +538,8 @@ class _StructuralArtifactParser(HTMLParser):
             public_origin=self.public_origin,
             manifest=self.manifest,
             used_vendor_aliases=self.used_vendor_aliases,
+            artifact_id=self.artifact_id,
+            media_token=self.media_token,
         )
         if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
             return
@@ -436,6 +581,8 @@ class _StructuralArtifactParser(HTMLParser):
             public_origin=self.public_origin,
             manifest=self.manifest,
             used_vendor_aliases=self.used_vendor_aliases,
+            artifact_id=self.artifact_id,
+            media_token=self.media_token,
         )
         if low == "link" and _should_strip_link(rewritten, rewrote_vendor=rewrote_vendor):
             return
@@ -518,10 +665,12 @@ def _build_bootstrap_segments(
     meta: dict[str, Any],
     initial_state: dict[str, Any],
     parent_origin: str,
+    media_token: str = "",
 ) -> tuple[tuple[str, str, str], tuple[str, str]]:
     """Build JSON bootstrap ``<script>`` with structured slots for frame & host nonces."""
     payload = {
         "parentOrigin": parent_origin,
+        "mediaToken": media_token,
         "meta": meta,
         "state": initial_state,
     }
@@ -557,23 +706,31 @@ def build_srcdoc_template(
     state_schema_version: int = 1,
     theme: str = "dark",
     vendor_dir: str | None = None,
+    media_token: str = "",
 ) -> SrcdocTemplate:
     """Assemble a sandboxed ``srcdoc`` template structurally without regexes."""
     origin = origin_of(public_origin)
+    safe_aid = _validated_artifact_id(artifact_id)
+    assert safe_aid is not None
     manifest = load_vendor_manifest(vendor_dir)
 
-    parser = _StructuralArtifactParser(public_origin=origin, manifest=manifest)
+    parser = _StructuralArtifactParser(
+        public_origin=origin,
+        manifest=manifest,
+        artifact_id=safe_aid,
+        media_token=media_token,
+    )
     parser.feed(author_html or "")
     parser.close()
 
-    csp_content = sandbox_csp_meta_content(origin)
+    csp_content = sandbox_csp_meta_content(origin, artifact_id=safe_aid)
     csp_meta = f'<meta http-equiv="Content-Security-Policy" content="{html.escape(csp_content, quote=True)}">'
 
     theme_css = _safe_inline_style_text(_read_sdk_file("artifact-theme.css"))
     bridge_js = _safe_inline_script_text(_read_sdk_file("artifact-bridge.js"))
 
     meta_payload = {
-        "artifactId": artifact_id,
+        "artifactId": safe_aid,
         "version": int(version),
         "title": title,
         "pushMode": push_mode,
@@ -588,6 +745,7 @@ def build_srcdoc_template(
         meta=meta_payload,
         initial_state=initial_state if isinstance(initial_state, dict) else {},
         parent_origin=origin,
+        media_token=media_token,
     )
 
     # Inject declared vendor libraries that were not already referenced via /vendor/...
@@ -659,6 +817,7 @@ def assemble_srcdoc(
     state_schema_version: int = 1,
     theme: str = "dark",
     vendor_dir: str | None = None,
+    media_token: str = "",
 ) -> str:
     """Convenience wrapper returning the assembled ``srcdoc`` HTML string.
 
@@ -679,6 +838,7 @@ def assemble_srcdoc(
         state_schema_version=state_schema_version,
         theme=theme,
         vendor_dir=vendor_dir,
+        media_token=media_token,
     )
     if frame_nonce is None or host_nonce is None:
         return template.render_with_placeholders()

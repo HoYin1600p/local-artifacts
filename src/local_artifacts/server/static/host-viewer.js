@@ -64,6 +64,12 @@
   var msgTimestamps = [];
   var dismissedReplyText = "";
   var recentMutationIds = [];
+  var lightbox = window.LALightbox
+    ? window.LALightbox.create({
+        artifactId: artifactId,
+        origin: window.location.origin,
+      })
+    : null;
 
   function recordMutationId(id) {
     if (!id) {
@@ -229,6 +235,9 @@
   }
 
   function invalidateFrame(reason) {
+    if (lightbox) {
+      lightbox.close();
+    }
     postToFrame("host.dispose", { reason: reason || "reload" });
     if (beforeReloadAckResolver) {
       var resolveAck = beforeReloadAckResolver;
@@ -350,6 +359,8 @@
     frameBootstrapped = false;
     if (iframe) {
       iframe.setAttribute("sandbox", "allow-scripts allow-forms");
+      iframe.setAttribute("allow", "fullscreen");
+      iframe.setAttribute("allowfullscreen", "");
       iframe.setAttribute("referrerpolicy", "no-referrer");
       iframe.srcdoc = String(data.srcdoc || "");
     }
@@ -791,6 +802,9 @@
 
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") {
+      if (lightbox && lightbox.isOpen()) {
+        return;
+      }
       if (mobileMenu && !mobileMenu.hidden) {
         closeMobileMenu();
       }
@@ -884,6 +898,16 @@
       requestSubmitConfirmation(data.reqId, data);
       return;
     }
+    if (type === "bridge.open_lightbox") {
+      if (lightbox) {
+        lightbox.open({ items: data.items, index: data.index });
+      }
+      return;
+    }
+    if (type === "media.refresh_token") {
+      executeRefreshMediaToken(data.reqId);
+      return;
+    }
     if (type === "bridge.before_reload_ack") {
       if (beforeReloadAckResolver) {
         var finishAck = beforeReloadAckResolver;
@@ -893,6 +917,46 @@
       return;
     }
   });
+
+  async function executeRefreshMediaToken(reqId) {
+    var opLoadSeq = loadSeq;
+    try {
+      var resp = await host.apiFetch(
+        "/api/v1/browser/artifacts/" + encodeURIComponent(artifactId) + "/media-token",
+        { method: "POST", body: "{}" }
+      );
+      if (opLoadSeq !== loadSeq) {
+        return;
+      }
+      if (!resp.ok) {
+        postToFrame("host.media_token", {
+          reqId: reqId || "",
+          ok: false,
+          error: "Failed to refresh media token (HTTP " + resp.status + ")",
+        });
+        return;
+      }
+      var data = await resp.json();
+      if (opLoadSeq !== loadSeq) {
+        return;
+      }
+      postToFrame("host.media_token", {
+        reqId: reqId || "",
+        ok: true,
+        mediaToken: String((data && data.media_token) || ""),
+        expiresAt: data && data.media_token_expires_at ? data.media_token_expires_at : null,
+      });
+    } catch (_err) {
+      if (opLoadSeq !== loadSeq) {
+        return;
+      }
+      postToFrame("host.media_token", {
+        reqId: reqId || "",
+        ok: false,
+        error: "Network error while refreshing media token",
+      });
+    }
+  }
 
   async function refreshMetadata() {
     var opLoadSeq = loadSeq;
@@ -1057,6 +1121,20 @@
       },
     }
   );
+
+  window.addEventListener("pagehide", function (ev) {
+    if (ev && ev.persisted) {
+      return;
+    }
+    if (lightbox) {
+      lightbox.destroy();
+    }
+  });
+  window.addEventListener("beforeunload", function () {
+    if (lightbox) {
+      lightbox.destroy();
+    }
+  });
 
   loadArtifactFrame("latest");
 })();

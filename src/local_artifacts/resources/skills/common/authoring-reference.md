@@ -11,9 +11,9 @@ The host automatically injects the following before author scripts execute:
   - `default-src 'none'`
   - `script-src 'unsafe-inline' <public_origin>/vendor/`
   - `style-src 'unsafe-inline' <public_origin>/vendor/`
-  - `img-src data: blob: <public_origin>/vendor/`
+  - `img-src data: blob: <public_origin>/vendor/ <public_origin>/media/<artifact_id>/`
   - `font-src data: <public_origin>/vendor/`
-  - `media-src data: blob:`
+  - `media-src data: blob: <public_origin>/media/<artifact_id>/`
   - `connect-src 'none'` (no `fetch`, `XMLHttpRequest`, `WebSocket`, or `EventSource`)
   - `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`
 - `artifact-theme.css` (dark/light CSS variables and mobile-first utilities)
@@ -87,6 +87,39 @@ Signals to the host chrome that initial rendering is complete (`BOOTING -> READY
 ### `getMeta() -> object`
 Returns read-only metadata:
 `{ artifactId, version, pushMode, debounceMs, stateSchemaVersion, sdkVersion, theme }`.
+
+### `openLightbox({ items, index }) -> void`
+Opens the trusted host-owned fullscreen lightbox viewer (zoom/pan, keyboard/swipe navigation, safe-area close control).
+- `items`: array of `{ src, type?, alt?, caption? }` objects (or URL strings). `src` should be a signed media URL (from `media:<alias_or_basename>` substitution or `ArtifactBridge.mediaUrl(...)`).
+- `index` (integer, default `0`): zero-based starting item index.
+
+### `mediaUrl(ref) -> string`
+Resolves an artifact media reference (`media_id`, alias, or server-provided signed path) to a usable capability URL for dynamic rendering in JS.
+
+## Disk-Backed Media Workflow (Zero-Base64)
+
+Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact HTML. Base64 inflates the 2 MiB HTML limit, defeats HTTP `Range` streaming, and increases memory pressure on mobile devices.
+
+### Publishing & Managing Media
+- **Clean v1 publish via reservation:** pass `media_paths=[...]` to `publish_artifact(...)` (MCP) or repeated `--media <[alias=]path>` flags to `local-artifacts publish` (CLI). The server reserves an unpublished draft slot, streams the files to disk under `<data_dir>/media/`, replaces `media:<alias_or_basename>` placeholders in your HTML with signed capability URLs, and commits a clean **v1** publish with no broken image flash.
+- **Standalone upload / list / delete:**
+  - MCP: `upload_media`, `list_media`, `delete_media`
+  - CLI: `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`
+- **Historical version caveat:** deleting an attachment removes its backing file from `<data_dir>/media/`; any historical artifact version that still references that `media_id` will receive `404` for that asset.
+
+### Supported Formats & Codec Caveat
+- **Images:** PNG, JPG, WebP, GIF
+- **Video:** MP4, WebM, MOV
+- **Audio:** MP3, WAV, OGG
+- **Disallowed:** SVG, HTML, and JS attachments are strictly rejected for security.
+- Server-side header/magic-byte validation **does not guarantee browser codec support** (for example, HEVC or ProRes inside MP4/MOV may not play in every mobile or desktop browser).
+
+### Mobile Playback & Built-In Host Lightbox
+- Always include `controls playsinline` on `<video controls playsinline>` so iOS Safari allows inline playback instead of forcing fullscreen takeover.
+- Every `<img>` automatically opens the built-in host fullscreen lightbox when clicked or tapped (`<img>` auto-lightbox).
+  - Add `data-no-lightbox` to opt out (for decorative icons or images inside custom interactive widgets).
+  - Add `data-lightbox-group="<group-name>"` to group related images into a navigable gallery.
+  - Call `ArtifactBridge.openLightbox({ items, index })` to launch the lightbox programmatically.
 
 ## Push Modes: `explicit_submit` vs `debounced_live`
 
