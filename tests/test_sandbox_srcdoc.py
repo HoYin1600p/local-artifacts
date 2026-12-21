@@ -14,6 +14,7 @@ import pytest
 from local_artifacts.server.sandbox import (
     FRAME_NONCE_PLACEHOLDER,
     HOST_NONCE_PLACEHOLDER,
+    _StructuralArtifactParser,
     assemble_srcdoc,
     build_srcdoc_template,
     load_vendor_manifest,
@@ -1032,3 +1033,26 @@ assert.equal(posted[0].msg.index, 1);
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "ALL_NODE_VM_TESTS_OK" in proc.stdout
+
+
+def test_python314_set_cdata_mode_kwargs_and_plaintext_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = load_vendor_manifest()
+    captured: list[tuple[str, dict[str, object]]] = []
+
+    def _fake_super(self: HTMLParser, elem: str, *, escapable: bool = False) -> None:
+        captured.append((elem, {"escapable": escapable}))
+        self.cdata_elem = elem.lower()
+
+    monkeypatch.setattr(HTMLParser, "set_cdata_mode", _fake_super)
+
+    parser = _StructuralArtifactParser(
+        public_origin="https://artifacts.example.ts.net",
+        manifest=manifest,
+    )
+    parser.set_cdata_mode("plaintext", escapable=False)
+    assert parser.cdata_elem is None
+    assert captured == []
+
+    parser.set_cdata_mode("style", escapable=False)
+    assert parser.cdata_elem == "style"
+    assert captured == [("style", {"escapable": False})]

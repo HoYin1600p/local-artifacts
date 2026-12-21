@@ -456,12 +456,17 @@ class _StructuralArtifactParser(HTMLParser):
     def _in_foreign_content(self) -> bool:
         return bool(self._ns_stack and self._ns_stack[-1][0] == "foreign")
 
-    def set_cdata_mode(self, elem: str) -> None:
+    def set_cdata_mode(self, elem: str, **kwargs: Any) -> None:
         # Inside <svg>/<math>, HTML raw-text semantics do NOT apply to <style>/<script>/<title>.
-        # Likewise, never allow a nested raw-text tag to overwrite an active cdata_elem.
-        if self._in_foreign_content() or self.cdata_elem is not None:
+        # Likewise, never allow a nested raw-text tag to overwrite an active cdata_elem,
+        # and never enter Python 3.14+ plaintext mode since <plaintext> tags are stripped.
+        low = elem.lower()
+        if low == "plaintext" or self._in_foreign_content() or self.cdata_elem is not None:
             return
-        super().set_cdata_mode(elem.lower())
+        if kwargs:
+            super().set_cdata_mode(low, **kwargs)
+        else:
+            super().set_cdata_mode(low)
 
     def _target_list(self) -> list[str]:
         if self._script_in_head_depth > 0:
