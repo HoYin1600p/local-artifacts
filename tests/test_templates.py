@@ -737,19 +737,20 @@ def test_validation_catches_edge_cases_and_reserved_keys() -> None:
                 {"items": [{"id": bad_key, "title": "Proto", "thumbnail": {"src": "media:a"}}]}
             )
 
-    with pytest.raises(ValidationError, match="reserved decision field"):
-        ReviewGallerySpec.model_validate(
-            {
-                "items": [
-                    {
-                        "id": "m1",
-                        "title": "Collide",
-                        "thumbnail": {"src": "media:a"},
-                        "submit_meta": {"decision": "FORGED"},
-                    }
-                ]
-            }
-        )
+    for reserved in ("decision", "review_revision"):
+        with pytest.raises(ValidationError, match="reserved decision field"):
+            ReviewGallerySpec.model_validate(
+                {
+                    "items": [
+                        {
+                            "id": "m1",
+                            "title": "Collide",
+                            "thumbnail": {"src": "media:a"},
+                            "submit_meta": {reserved: "FORGED"},
+                        }
+                    ]
+                }
+            )
 
     # Bad page link URL
     with pytest.raises(ValidationError, match="page link"):
@@ -878,14 +879,16 @@ def test_skill_bundle_contains_template_reference() -> None:
 
 
 def test_runtime_round2_regressions(tmp_path: Path) -> None:
-    """Cover Round 2 audit cases: reconfirmation cleanup, extension/bare-ID media snapshots,
-    revision invalidation, pending-submit modal lock, onBeforeReload promise, remote draft reset,
+    """Cover Round 2/3 audit cases: selective reconfirmation cleanup preserving concurrent edits,
+    cleanup error vs submit success, canonical sorted-key nested submit_meta, symmetric review_revision,
+    extension/bare-ID media snapshots, pending-submit modal lock, onBeforeReload promise,
+    draft preservation across sibling patches + focused textarea reset on dropped decision,
     and malformed view entries."""
     aid = "art_abcdef0123456789abcdef01"
     mid_ext = "med_4444444444444444"
     mid_bare = "med_5555555555555555"
     spec: dict[str, Any] = {
-        "title": "Round 2 Regression Gallery",
+        "title": "Round 2/3 Regression Gallery",
         "items": [
             {
                 "id": "rev-item",
@@ -897,7 +900,7 @@ def test_runtime_round2_regressions(tmp_path: Path) -> None:
                     {"label": "Front", "view_key": "front", "src": f"/media/{aid}/{mid_ext}.png"},
                     {"label": "Back", "view_key": "back", "src": mid_bare},
                 ],
-                "submit_meta": {"revision": 2},
+                "submit_meta": {"nested": {"z": 1, "a": [2, 3]}},
             },
             {
                 "id": "live-item",
@@ -907,6 +910,13 @@ def test_runtime_round2_regressions(tmp_path: Path) -> None:
                 "views": [
                     {"label": "Front", "view_key": "front", "src": f"/media/{aid}/{mid_ext}.png"},
                 ],
+                "submit_meta": {"nested": {"b": 1, "a": 2}},
+            },
+            {
+                "id": "removed-rev-item",
+                "title": "No Longer Versioned",
+                "status": "REVIEW",
+                "thumbnail": {"src": mid_bare},
             },
         ],
     }
@@ -922,16 +932,28 @@ def test_runtime_round2_regressions(tmp_path: Path) -> None:
     )
 
     harness = """
-let serverState = {
+function canonicalSort(obj) {
+  if (obj === null || typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) return obj.map(canonicalSort);
+  const out = {};
+  Object.keys(obj).sort().forEach(k => { out[k] = canonicalSort(obj[k]); });
+  return out;
+}
+
+// Simulate canonical sort_keys=True persistence as done by local-artifacts server
+let serverState = canonicalSort({
   decisions: {
-    "rev-item": { item_id: "rev-item", decision: "APPROVED", review_revision: "rev-1", revision: 1, views: [{ toString: "invalid" }], note: "old rev" },
-    "live-item": { item_id: "live-item", decision: "REDO_ALL", views: [{ toString: "invalid" }], note: "bad view obj survives safely" }
+    "rev-item": { item_id: "rev-item", decision: "APPROVED", review_revision: "rev-1", nested: { a: [2, 3], z: 1 }, views: [], note: "old rev" },
+    "removed-rev-item": { item_id: "removed-rev-item", decision: "APPROVED", review_revision: "old-rev", views: [], note: "rev removed" },
+    "live-item": { item_id: "live-item", decision: "REDO_ALL", nested: { a: 2, b: 1 }, views: [{ toString: "invalid" }], note: "sorted nested survives" }
   }
-};
+});
 let saveCalls = [];
 let resolveSlowSave = null;
 let slowNextSave = false;
+let failNextSave = false;
 let resolveSubmit = null;
+let submitMode = "reconfirm_concurrent";
 let onMediaCb = null;
 let onStateCb = null;
 let onBeforeReloadCb = null;
@@ -939,24 +961,43 @@ let onBeforeReloadCb = null;
 window.ArtifactBridge = {
   getState: () => JSON.parse(JSON.stringify(serverState)),
   saveState: (st) => {
-    saveCalls.push(JSON.parse(JSON.stringify(st)));
+    const sorted = canonicalSort(JSON.parse(JSON.stringify(st)));
+    saveCalls.push(sorted);
+    if (failNextSave) {
+      failNextSave = false;
+      return Promise.reject(new Error("cleanup offline"));
+    }
     if (slowNextSave) {
       slowNextSave = false;
       return new Promise((res) => {
         resolveSlowSave = () => {
-          serverState = JSON.parse(JSON.stringify(st));
+          serverState = sorted;
           res({ stateRevision: saveCalls.length });
         };
       });
     }
-    serverState = JSON.parse(JSON.stringify(st));
+    serverState = sorted;
     return Promise.resolve({ stateRevision: saveCalls.length });
   },
   submit: (action, payload, opts) => {
-    // Simulate host revision-change reconfirmation where server state STILL retains decisions!
     return new Promise((res) => {
       resolveSubmit = () => {
-        serverState = { decisions: { "live-item": { item_id: "live-item", decision: "REDO_ALL", views: [], note: "leftover" } } };
+        if (submitMode === "reconfirm_concurrent") {
+          // Host reconfirmation returns both the unchanged submitted record AND a concurrent new pick on rev-item
+          serverState = canonicalSort({
+            decisions: {
+              "live-item": { item_id: "live-item", decision: "REDO_ALL", nested: { a: 2, b: 1 }, views: [], note: "sorted nested survives" },
+              "rev-item": { item_id: "rev-item", decision: "APPROVED", review_revision: "rev-2", nested: { a: [2, 3], z: 1 }, views: [], note: "concurrent session pick" }
+            }
+          });
+        } else if (submitMode === "reconfirm_cleanup_fail") {
+          serverState = canonicalSort({
+            decisions: {
+              "rev-item": { item_id: "rev-item", decision: "APPROVED", review_revision: "rev-2", nested: { a: [2, 3], z: 1 }, views: [], note: "concurrent session pick" }
+            }
+          });
+          failNextSave = true;
+        }
         res({ ok: true });
       };
     });
@@ -978,13 +1019,12 @@ window.ArtifactBridge = {
 
 eval(window.__gallerySource);
 
-// 1. Stale rev-item decision invalidated; live-item survived despite malformed object in views[]
+// 1. Both rev-item (changed rev) and removed-rev-item (removed rev) invalidated; live-item survived with sorted nested submit_meta!
 const queuedAtBoot = __ids["rg-sb-txt"].textContent;
 
 // 2. Media snapshot with extensionless canonical src updates BOTH extension-bearing path AND bare med_id
 const cardRev = __ids["rg-grid"].children[0];
 await cardRev.click();
-const beforeSyncImgs = __ids["rg-modal-content"].querySelectorAll("img").map(i => i.getAttribute("src"));
 onMediaCb({
   action: "sync",
   media: [
@@ -1004,8 +1044,8 @@ onMediaCb({
 const afterRestoreImgs = __ids["rg-modal-content"].querySelectorAll("img").map(i => i.getAttribute("src"));
 await __ids["rg-modal-close"].click();
 
-// 3. Submit pending -> opening a modal while pending disables textarea & checkboxes; resolving with leftover state clears server state
-const savesBeforeSubmit = saveCalls.length;
+// 3. Submit pending -> modal opened while pending disables controls; selective reconfirmation cleanup
+// prunes submitted live-item while PRESERVING concurrent rev-item pick!
 const submitPromise = __ids["rg-sb-go"].click();
 await new Promise(r => setTimeout(r, 10));
 await cardRev.click();
@@ -1014,27 +1054,36 @@ const pendingCheckboxDisabled = __ids["rg-modal-content"].querySelector('input[t
 await __ids["rg-modal-close"].click();
 resolveSubmit();
 await submitPromise;
-const reconfirmClearedServer = Object.keys(serverState.decisions || {}).length === 0 && saveCalls.length === savesBeforeSubmit + 1;
+const remainingAfterSelectiveCleanup = Object.keys(serverState.decisions || {});
 
-// 4. Remote reset clears local draft notes so reopening and approving does NOT resurrect old note
+// 4. Successful submit followed by failed cleanup save reports success + cleanup warning (NOT "Submit failed")
+submitMode = "reconfirm_cleanup_fail";
+const submitPromise2 = __ids["rg-sb-go"].click();
+await new Promise(r => setTimeout(r, 10));
+resolveSubmit();
+await submitPromise2;
+const cleanupFailBanner = __ids["rg-agent-reply"].textContent;
+const stillQueuedAfterCleanupFail = __ids["rg-sb-txt"].textContent;
+
+// 5. Focused textarea resets cleanly when its queued decision is remotely dropped,
+//    AND an unsent local draft note survives an unrelated sibling state_patch!
 await cardRev.click();
 const noteEl = __ids["rg-modal-content"].querySelector("textarea");
-noteEl.value = "temporary draft note";
+noteEl.focus();
+onStateCb({ state: {} }); // drops rev-item's queued decision while textarea is focused
+const focusedTextareaAfterDrop = noteEl.value;
+noteEl.value = "unsent local draft";
 await noteEl.dispatchEvent("input");
-await __ids["rg-modal-close"].click();
-onStateCb({ state: {} });
-await cardRev.click();
-const noteAfterReset = __ids["rg-modal-content"].querySelector("textarea").value;
+onStateCb({ state: { agent_notes: "unrelated sibling patch" } });
+const unsentDraftAfterSiblingPatch = noteEl.value;
+
+// 6. onBeforeReload returns a Promise that waits for an already-in-flight save
 const approveBtn = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
 await approveBtn.click();
-const savedNoteAfterReset = serverState.decisions["rev-item"].note;
-
-// 5. onBeforeReload returns a Promise that waits for an already-in-flight save
 slowNextSave = true;
-const noteEl2 = __ids["rg-modal-content"].querySelector("textarea");
-noteEl2.value = "in-flight note";
-await noteEl2.dispatchEvent("input");
-await noteEl2.dispatchEvent("blur"); // starts slow in-flight save
+noteEl.value = "in-flight note";
+await noteEl.dispatchEvent("input");
+await noteEl.dispatchEvent("blur");
 let reloadResolved = false;
 const reloadPromise = onBeforeReloadCb();
 const reloadReturnedThenable = Boolean(reloadPromise && typeof reloadPromise.then === "function");
@@ -1047,15 +1096,16 @@ const settledAfterSave = reloadResolved;
 
 return {
   queuedAtBoot,
-  beforeSyncImgs,
   afterSyncImgs,
   afterEmptyImgs,
   afterRestoreImgs,
   pendingTextareaDisabled,
   pendingCheckboxDisabled,
-  reconfirmClearedServer,
-  noteAfterReset,
-  savedNoteAfterReset,
+  remainingAfterSelectiveCleanup,
+  cleanupFailBanner,
+  stillQueuedAfterCleanupFail,
+  focusedTextareaAfterDrop,
+  unsentDraftAfterSiblingPatch,
   reloadReturnedThenable,
   waitedBeforeSaveSettled,
   settledAfterSave,
@@ -1070,9 +1120,12 @@ return {
     assert res["afterRestoreImgs"][1] is None
     assert res["pendingTextareaDisabled"] is True
     assert res["pendingCheckboxDisabled"] is True
-    assert res["reconfirmClearedServer"] is True
-    assert res["noteAfterReset"] == ""
-    assert res["savedNoteAfterReset"] == ""
+    assert res["remainingAfterSelectiveCleanup"] == ["rev-item"]
+    assert res["cleanupFailBanner"].startswith("Submitted 1 decision(s), but clearing saved draft failed:")
+    assert "Submit failed" not in res["cleanupFailBanner"]
+    assert res["stillQueuedAfterCleanupFail"] == "1 decision queued"
+    assert res["focusedTextareaAfterDrop"] == ""
+    assert res["unsentDraftAfterSiblingPatch"] == "unsent local draft"
     assert res["reloadReturnedThenable"] is True
     assert res["waitedBeforeSaveSettled"] is True
     assert res["settledAfterSave"] is True
@@ -1094,6 +1147,12 @@ def test_cli_alias_preflight_and_windows_stdin_utf8_bom(tmp_path: Path, capsys: 
     sheet_file = tmp_path / "sheet_01.png"
     sheet_file.write_bytes(b"\x89PNG\r\n\x1a\n")
 
+    # Title containing literal 'data-ref-key="alias:fake"' must NOT trigger a false alias error
+    decoy_spec = get_sample_data("review-gallery")
+    decoy_spec["title"] = 'Decoy data-ref-key="alias:fake" title'
+    decoy_file = tmp_path / "decoy_spec.json"
+    decoy_file.write_text(json.dumps(decoy_spec), encoding="utf-8")
+
     mock_client = MagicMock()
     mock_client.__enter__.return_value = mock_client
     mock_client.__exit__.return_value = None
@@ -1102,16 +1161,31 @@ def test_cli_alias_preflight_and_windows_stdin_utf8_bom(tmp_path: Path, capsys: 
     mock_cfg = MagicMock(client_id="ws-test")
 
     with patch("local_artifacts.mcp_client.cli._load_client", return_value=(mock_cfg, mock_client)):
-        # Missing --media for alias 'sheet_01' fails fast on both publish and update
-        rc = cli_main(
+        # Missing --media for alias 'sheet_01' fails fast on BOTH publish and update
+        rc_pub = cli_main(
+            [
+                "publish",
+                "--title",
+                "T",
+                "--template",
+                "review-gallery",
+                "--template-data",
+                str(spec_file),
+                "--no-await-input",
+                "--json",
+            ]
+        )
+        assert rc_pub == 1
+        assert "sheet_01" in json.loads(capsys.readouterr().err)["error"]["message"]
+
+        rc_upd = cli_main(
             ["update", "art_1", "--template", "review-gallery", "--template-data", str(spec_file), "--json"]
         )
-        assert rc == 1
-        err = json.loads(capsys.readouterr().err)
-        assert "sheet_01" in err["error"]["message"]
+        assert rc_upd == 1
+        assert "sheet_01" in json.loads(capsys.readouterr().err)["error"]["message"]
 
         # Supplying matching --media passes preflight
-        rc = cli_main(
+        rc_ok = cli_main(
             [
                 "update",
                 "art_1",
@@ -1124,7 +1198,23 @@ def test_cli_alias_preflight_and_windows_stdin_utf8_bom(tmp_path: Path, capsys: 
                 "--json",
             ]
         )
-        assert rc == 0
+        assert rc_ok == 0
+
+        # Literal data-ref-key text inside title does not cause false positive
+        rc_decoy = cli_main(
+            [
+                "publish",
+                "--title",
+                "Decoy",
+                "--template",
+                "review-gallery",
+                "--template-data",
+                str(decoy_file),
+                "--no-await-input",
+                "--json",
+            ]
+        )
+        assert rc_decoy == 0
 
     # Subprocess piped stdin with PYTHONUTF8=0, UTF-8 BOM, em-dash, curly quotes, and Japanese
     env = dict(os.environ)
@@ -1140,4 +1230,3 @@ def test_cli_alias_preflight_and_windows_stdin_utf8_bom(tmp_path: Path, capsys: 
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
     rendered = proc.stdout.decode("utf-8")
     assert "Alias Gallery — 日本語 “Quotes”" in rendered
-

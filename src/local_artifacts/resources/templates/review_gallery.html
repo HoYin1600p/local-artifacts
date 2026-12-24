@@ -772,22 +772,39 @@
     return rec;
   }
 
-  function entryMatchesItemRevision(item, entry) {
-    if (item.review_revision) {
-      if (typeof entry.review_revision !== "string" || entry.review_revision !== item.review_revision) {
-        return false;
+  function deepJsonEqual(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    var aArr = Array.isArray(a);
+    var bArr = Array.isArray(b);
+    if (aArr !== bArr) return false;
+    if (aArr) {
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!deepJsonEqual(a[i], b[i])) return false;
       }
+      return true;
     }
+    var aKeys = Object.keys(a);
+    var bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (var j = 0; j < aKeys.length; j++) {
+      var k = aKeys[j];
+      if (!hasOwn(b, k) || !deepJsonEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+
+  function entryMatchesItemRevision(item, entry) {
+    var expectedRev = item.review_revision ? String(item.review_revision) : "";
+    var savedRev = typeof entry.review_revision === "string" ? entry.review_revision : "";
+    if (expectedRev !== savedRev) return false;
     if (item.submit_meta && typeof item.submit_meta === "object" && !Array.isArray(item.submit_meta)) {
       var metaKeys = Object.keys(item.submit_meta);
       for (var i = 0; i < metaKeys.length; i++) {
         var mk = metaKeys[i];
         if (isSafeKey(mk) && hasOwn(entry, mk)) {
-          try {
-            if (JSON.stringify(entry[mk]) !== JSON.stringify(item.submit_meta[mk])) return false;
-          } catch (e) {
-            return false;
-          }
+          if (!deepJsonEqual(entry[mk], item.submit_meta[mk])) return false;
         }
       }
     }
@@ -1818,14 +1835,14 @@
         if (noteIn) noteIn.disabled = locked;
         viewControls.checkList.forEach(function (cb) { cb.disabled = locked; });
       },
-      syncFromState: function () {
+      syncFromState: function (force) {
         var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
-        if (noteIn && document.activeElement !== noteIn) {
+        if (noteIn && (force || document.activeElement !== noteIn)) {
           noteIn.value = cur ? (cur.note || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
         }
         var curViews = (cur && Array.isArray(cur.views)) ? cur.views : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
         Object.keys(viewControls.checkMap).forEach(function (vk) {
-          if (document.activeElement !== viewControls.checkMap[vk]) {
+          if (force || document.activeElement !== viewControls.checkMap[vk]) {
             viewControls.checkMap[vk].checked = curViews.indexOf(vk) !== -1;
           }
         });
@@ -1930,32 +1947,19 @@
       return;
     }
     setSubmittingLock(true);
+    var submittedList = [];
+    var submittedById = makeMap();
+    var submitSucceeded = false;
     try {
       await flushPendingNoteSave();
-      var list = collectActiveDecisionsList();
-      if (!list.length) return;
-      var clearedState = buildNextFullState(makeMap());
-      await bridge.submit(SPEC.submit_action || "gallery_review_submit", { decisions: list }, { state: clearedState });
-      decisions = makeMap();
-      list.forEach(function (d) {
-        if (isSafeKey(d.item_id)) {
-          delete draftNotes[d.item_id];
-          delete draftViews[d.item_id];
-        }
+      submittedList = collectActiveDecisionsList();
+      if (!submittedList.length) return;
+      submittedList.forEach(function (d) {
+        if (isSafeKey(d.item_id)) submittedById[d.item_id] = d;
       });
-      // If host revision-change reconfirmation left stale decisions in server state, clear them once.
-      if (typeof bridge.getState === "function" && typeof bridge.saveState === "function") {
-        var afterState = bridge.getState();
-        var leftover = (afterState && typeof afterState === "object" && hasOwn(afterState, STATE_KEY))
-          ? afterState[STATE_KEY]
-          : null;
-        if (leftover && typeof leftover === "object" && Object.keys(leftover).length > 0) {
-          await bridge.saveState(buildNextFullState(makeMap()), { merge: false });
-        }
-      }
-      if (typeof bridge.setDirty === "function") bridge.setDirty(false);
-      showBanner("Submitted " + list.length + " decision(s).", "");
-      if (bridge.notify) bridge.notify("Sent " + list.length + " decision(s)!", "success");
+      var clearedState = buildNextFullState(makeMap());
+      await bridge.submit(SPEC.submit_action || "gallery_review_submit", { decisions: submittedList }, { state: clearedState });
+      submitSucceeded = true;
     } catch (err) {
       if (err && err.code === "USER_CANCELLED") {
         if (bridge.notify) bridge.notify("Submission cancelled.", "info");
@@ -1965,8 +1969,52 @@
         if (bridge.notify) bridge.notify("Submit failed: " + msg, "error");
       }
     } finally {
+      if (submitSucceeded) {
+        var afterState = (typeof bridge.getState === "function") ? bridge.getState() : null;
+        var leftoverRaw = (afterState && typeof afterState === "object" && hasOwn(afterState, STATE_KEY))
+          ? afterState[STATE_KEY]
+          : null;
+        var leftoverNorm = normalizeDecisions(leftoverRaw);
+        var remaining = makeMap();
+        var needsPrune = false;
+        Object.keys(leftoverNorm).forEach(function (k) {
+          if (hasOwn(submittedById, k) && deepJsonEqual(leftoverNorm[k], submittedById[k])) {
+            needsPrune = true;
+          } else {
+            remaining[k] = leftoverNorm[k];
+          }
+        });
+        submittedList.forEach(function (d) {
+          if (isSafeKey(d.item_id) && !hasOwn(remaining, d.item_id)) {
+            delete draftNotes[d.item_id];
+            delete draftViews[d.item_id];
+          }
+        });
+        decisions = remaining;
+        var cleanupWarning = "";
+        if (needsPrune && typeof bridge.saveState === "function") {
+          try {
+            await bridge.saveState(buildNextFullState(remaining), { merge: false });
+          } catch (cleanErr) {
+            decisions = leftoverNorm;
+            cleanupWarning = (cleanErr && cleanErr.message) ? cleanErr.message : String(cleanErr || "cleanup failed");
+          }
+        }
+        var hasRemaining = collectActiveDecisionsList().length > 0;
+        if (typeof bridge.setDirty === "function") bridge.setDirty(hasRemaining);
+        if (cleanupWarning) {
+          showBanner(
+            "Submitted " + submittedList.length + " decision(s), but clearing saved draft failed: " + cleanupWarning,
+            "error"
+          );
+          if (bridge.notify) bridge.notify("Submitted, but draft cleanup failed: " + cleanupWarning, "warning");
+        } else {
+          showBanner("Submitted " + submittedList.length + " decision(s).", "");
+          if (bridge.notify) bridge.notify("Sent " + submittedList.length + " decision(s)!", "success");
+        }
+      }
       setSubmittingLock(false);
-      if (activeModalCtx) activeModalCtx.syncFromState();
+      if (activeModalCtx) activeModalCtx.syncFromState(submitSucceeded);
       applyFilters();
     }
   });
@@ -1978,20 +2026,17 @@
       var rawNs = hasOwn(evt.state, STATE_KEY) ? evt.state[STATE_KEY] : null;
       var prevDecisions = decisions;
       decisions = normalizeDecisions(rawNs);
-      // Clear stale local drafts when authoritative state drops or resets an item's decision.
+      var droppedAny = false;
       Object.keys(prevDecisions).forEach(function (k) {
         if (!hasOwn(decisions, k)) {
+          droppedAny = true;
           delete draftNotes[k];
           delete draftViews[k];
         }
       });
-      if (!Object.keys(decisions).length && (!rawNs || !Object.keys(rawNs).length)) {
-        draftNotes = makeMap();
-        draftViews = makeMap();
-      }
       refreshPickUI();
       applyFilters();
-      if (activeModalCtx) activeModalCtx.syncFromState();
+      if (activeModalCtx) activeModalCtx.syncFromState(droppedAny);
     });
   }
 

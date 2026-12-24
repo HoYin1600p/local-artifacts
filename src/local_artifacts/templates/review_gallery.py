@@ -31,7 +31,7 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MEDIA_PREFIX_RE = re.compile(r"media:", re.IGNORECASE)
 
 _FORBIDDEN_JS_KEYS = frozenset({"__proto__", "constructor", "prototype"})
-_RESERVED_DECISION_KEYS = frozenset({"item_id", "decision", "views", "note"})
+_RESERVED_DECISION_KEYS = frozenset({"item_id", "decision", "views", "note", "review_revision"})
 
 _TITLE_TOKEN = "<!--LA_RG_TITLE-->"
 _REFS_TOKEN = "<!--LA_RG_REFS-->"
@@ -692,6 +692,12 @@ def _escape_json_for_template(payload: dict[str, Any]) -> str:
     # In JSON strings, `media\u003a` parses identically to `media:` while remaining immune to
     # `substitute_media_placeholders()`, which should only rewrite `<img src="media:...">`.
     return _MEDIA_PREFIX_RE.sub(lambda m: m.group(0)[:-1] + "\\u003a", raw)
+
+
+def required_media_aliases(spec: ReviewGallerySpec | Mapping[str, Any]) -> list[str]:
+    """Return sorted media attachment aliases required by a validated ``review-gallery`` spec."""
+    model = spec if isinstance(spec, ReviewGallerySpec) else ReviewGallerySpec.model_validate(spec)
+    return sorted({k[6:] for k, _ in _collect_media_refs(model) if k.startswith("alias:")})
 
 
 def render_review_gallery(spec: ReviewGallerySpec | Mapping[str, Any]) -> str:

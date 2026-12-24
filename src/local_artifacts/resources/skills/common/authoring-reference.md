@@ -256,8 +256,8 @@ For mobile-first multi-view visual review galleries (supporting both direct `med
 - **Python:** `from local_artifacts.templates import render_template, ReviewGallerySpec`
 - **Media & State Contract:**
   - Each `GalleryImage` provides **either** `src` (`media:<alias>`, tokenless `/media/<artifact_id>/<media_id>`, `med_<id>`, or raster `data:image/...;base64,...`) **or** `crop` (`{ alias | src, col, row, cols, rows }`) — never both and never external `http(s)` URLs or persisted `?mt=` tokens.
-  - Set `review_revision` (or update `submit_meta`) whenever replacing an item's reviewable image under the same `id` so stale approvals from prior revisions are invalidated automatically.
-  - Queued review decisions are stored under `state_key` (default `"decisions"`) while preserving sibling artifact state keys, and submitted via `submit_action` (default `"gallery_review_submit"`) as `{ "decisions": [{ "item_id", "decision", "views", "note", ...submit_meta }] }`.
+  - Set `review_revision` whenever replacing an item's reviewable image under the same `id` so stale approvals from prior revisions are invalidated symmetrically.
+  - Queued review decisions are stored under `state_key` (default `"decisions"`) while preserving sibling artifact state keys, and submitted via `submit_action` (default `"gallery_review_submit"`) as `{ "decisions": [{ "item_id", "decision", "views", "note", "review_revision"?, ...submit_meta }] }`.
   - Per-item `actions: null` (omitted) inherits `spec.actions`; `actions: []` hides review controls for that item.
 - **UI & Lightbox:** 3-column mobile thumbnail grid, search (with `-term` exclusions) + configurable `filter_groups` + `My Picks` + `Hidden / Skipped`, detail inspector modal with per-item drafts, debounced note saving, and `requires_views` checkboxes, slim sticky Submit bar locked during host confirmation, and a custom lightbox with tap/pinch zoom (`1x..4x`), smooth 1-finger pan, and an edge-to-edge `100vw × 100dvh` 4-corner expand toggle (filling the full iframe viewport inside host chrome).
 

@@ -22,6 +22,7 @@ from local_artifacts.templates.review_gallery import (
     SpriteCrop,
     default_review_actions,
     render_review_gallery,
+    required_media_aliases,
     sample_review_gallery_spec,
 )
 
@@ -41,10 +42,12 @@ __all__ = [
     "default_review_actions",
     "get_sample_data",
     "get_template_info",
+    "get_template_required_media_aliases",
     "get_template_schema",
     "list_templates",
     "render_review_gallery",
     "render_template",
+    "required_media_aliases",
 ]
 
 
@@ -67,6 +70,7 @@ class _TemplateEntry:
     model_cls: type[BaseModel]
     renderer: Callable[[Any], str]
     sample_factory: Callable[[], dict[str, Any]]
+    alias_extractor: Callable[[Any], list[str]]
 
 
 _REGISTRY: dict[str, _TemplateEntry] = {
@@ -85,6 +89,7 @@ _REGISTRY: dict[str, _TemplateEntry] = {
         model_cls=ReviewGallerySpec,
         renderer=render_review_gallery,
         sample_factory=sample_review_gallery_spec,
+        alias_extractor=required_media_aliases,
     ),
 }
 
@@ -121,3 +126,8 @@ def get_sample_data(name: str) -> dict[str, Any]:
 def render_template(name: str, data: Mapping[str, Any] | BaseModel) -> str:
     """Render built-in template ``name`` from a validated JSON mapping or Pydantic model."""
     return _resolve_entry(name).renderer(data)
+
+
+def get_template_required_media_aliases(name: str, data: Mapping[str, Any] | BaseModel) -> list[str]:
+    """Return sorted ``media:<alias>`` attachment names required by ``name`` for ``data``."""
+    return _resolve_entry(name).alias_extractor(data)

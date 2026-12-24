@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -13,12 +12,11 @@ from typing import Any
 from local_artifacts.mcp_client.client_base import parse_media_spec
 from local_artifacts.templates import (
     get_sample_data,
+    get_template_required_media_aliases,
     get_template_schema,
     list_templates,
     render_template,
 )
-
-_HIDDEN_ALIAS_REF_RE = re.compile(r'data-ref-key="alias:([A-Za-z0-9._-]+)"')
 
 
 def _write_utf8_stdout(text: str) -> None:
@@ -66,9 +64,13 @@ def load_template_data(
     return parsed
 
 
-def validate_template_media_aliases(rendered_html: str, media_specs: Sequence[str] | None) -> None:
-    """Fail fast when a rendered template references ``media:<alias>`` not supplied via ``--media``."""
-    required_aliases = sorted(set(_HIDDEN_ALIAS_REF_RE.findall(rendered_html)))
+def validate_template_media_aliases(
+    template_name: str,
+    data: dict[str, Any],
+    media_specs: Sequence[str] | None,
+) -> None:
+    """Fail fast when a validated template spec references ``media:<alias>`` not supplied via ``--media``."""
+    required_aliases = get_template_required_media_aliases(template_name, data)
     if not required_aliases:
         return
     provided: set[str] = set()
@@ -117,7 +119,7 @@ def resolve_html_from_template_args(
         sample_flag="--template-sample" if allow_sample else None,
     )
     rendered = render_template(template_name, data)
-    validate_template_media_aliases(rendered, media_specs)
+    validate_template_media_aliases(template_name, data, media_specs)
     return rendered
 
 
