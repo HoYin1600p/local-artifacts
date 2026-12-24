@@ -33,9 +33,9 @@ _MEDIA_PREFIX_RE = re.compile(r"media:", re.IGNORECASE)
 _FORBIDDEN_JS_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 _RESERVED_DECISION_KEYS = frozenset({"item_id", "decision", "views", "note", "review_revision"})
 
-_TITLE_TOKEN = "<!--LA_RG_TITLE-->"
-_REFS_TOKEN = "<!--LA_RG_REFS-->"
-_DATA_TOKEN = "<!--LA_RG_DATA-->"
+_TITLE_MARKER = "<!--LA_RG_TITLE-->"
+_REFS_MARKER = "<!--LA_RG_REFS-->"
+_DATA_MARKER = "<!--LA_RG_DATA-->"
 
 StatusTone = Literal["ok", "warn", "bad", "neutral"]
 BadgeTone = Literal["neutral", "ok", "warn", "bad", "accent"]
@@ -725,13 +725,13 @@ def render_review_gallery(spec: ReviewGallerySpec | Mapping[str, Any]) -> str:
     safe_title = html.escape(model.title, quote=False)
     safe_json = _escape_json_for_template(payload)
 
-    if _TITLE_TOKEN not in template_html or _REFS_TOKEN not in template_html or _DATA_TOKEN not in template_html:
-        raise RuntimeError("Packaged review_gallery.html is missing required structural tokens.")
+    if _TITLE_MARKER not in template_html or _REFS_MARKER not in template_html or _DATA_MARKER not in template_html:
+        raise RuntimeError("Packaged review_gallery.html is missing required structural markers.")
 
     return (
-        template_html.replace(_TITLE_TOKEN, safe_title, 1)
-        .replace(_REFS_TOKEN, ref_tags, 1)
-        .replace(_DATA_TOKEN, safe_json, 1)
+        template_html.replace(_TITLE_MARKER, safe_title, 1)
+        .replace(_REFS_MARKER, ref_tags, 1)
+        .replace(_DATA_MARKER, safe_json, 1)
     )
 
 
