@@ -279,7 +279,7 @@
     top: calc(6px + env(safe-area-inset-top, 0px));
     left: max(8px, env(safe-area-inset-left, 0px));
     right: max(8px, env(safe-area-inset-right, 0px));
-    max-width: none; margin: 0; z-index: 12; pointer-events: none;
+    width: auto; max-width: none; margin: 0; z-index: 12; pointer-events: none;
   }
   .rg-lb-backdrop.la-lb-big .rg-lb-cap {
     background: rgba(2, 6, 14, 0.72); padding: 4px 9px; border-radius: 8px; backdrop-filter: blur(4px);
@@ -484,21 +484,42 @@
     return match ? match[1] : "";
   }
 
+  function extractCanonicalMediaId(urlOrPath) {
+    if (typeof urlOrPath !== "string" || !urlOrPath) return "";
+    var noQuery = urlOrPath.split("?")[0].split("#")[0];
+    var m = /(?:^|\/)(med_[0-9a-f]{16,64})(?:\.[a-z0-9]{1,8})?$/i.exec(noQuery);
+    return m ? m[1].toLowerCase() : "";
+  }
+
   // Hidden media references whose src attributes are substituted & signed by local-artifacts.
   var refImgByKey = makeMap();
+  var mediaSnapshotActive = false;
+  var liveMediaById = makeMap();
+
   document.querySelectorAll("img.rg-hidden-ref[data-ref-key]").forEach(function (img) {
     guardNoLightbox(img);
     var k = img.getAttribute("data-ref-key");
     if (isSafeKey(k)) {
       refImgByKey[k] = img;
-      var canon = extractCanonicalMediaPath(img.getAttribute("src") || "");
+      var rawSrc = img.getAttribute("src") || "";
+      var canon = extractCanonicalMediaPath(rawSrc);
+      var mid = extractCanonicalMediaId(rawSrc);
       if (canon) img.setAttribute("data-rg-canon-path", canon);
+      if (mid) img.setAttribute("data-rg-media-id", mid);
     }
   });
 
   function mediaRefKeyForSpec(imgSpec) {
     if (!imgSpec) return "";
-    if (imgSpec.crop && imgSpec.crop.alias) return "alias:" + imgSpec.crop.alias;
+    if (imgSpec.crop) {
+      if (imgSpec.crop.alias) return "alias:" + imgSpec.crop.alias;
+      if (typeof imgSpec.crop.src === "string") {
+        if (imgSpec.crop.src.indexOf("media:") === 0) return "alias:" + imgSpec.crop.src.slice(6);
+        if (imgSpec.crop.src.indexOf("/media/") === 0) return "path:" + imgSpec.crop.src;
+        return imgSpec.crop.src;
+      }
+      return "";
+    }
     if (imgSpec.media_alias) return "alias:" + imgSpec.media_alias;
     if (typeof imgSpec.src === "string") {
       if (imgSpec.src.indexOf("media:") === 0) return "alias:" + imgSpec.src.slice(6);
@@ -522,21 +543,31 @@
     return url;
   }
 
+  function resolveCandidateWithSnapshot(candidate, storedMediaId) {
+    var mid = storedMediaId || extractCanonicalMediaId(candidate);
+    if (mediaSnapshotActive && mid) {
+      if (!hasOwn(liveMediaById, mid)) return "";
+      var liveUrl = signIfArtifactMedia(liveMediaById[mid]);
+      return isSafeRenderUrl(liveUrl) ? liveUrl : "";
+    }
+    if (!candidate || candidate.indexOf("media:") === 0) return "";
+    var signed = signIfArtifactMedia(candidate);
+    return isSafeRenderUrl(signed) ? signed : "";
+  }
+
   function resolveMediaRef(refKey) {
     if (typeof refKey !== "string" || !refKey) return "";
     if (hasOwn(refImgByKey, refKey)) {
-      var raw = refImgByKey[refKey].getAttribute("src") || "";
-      if (!raw || raw.indexOf("media:") === 0) return "";
-      var signed = signIfArtifactMedia(raw);
-      return isSafeRenderUrl(signed) ? signed : "";
+      var refImg = refImgByKey[refKey];
+      var raw = refImg.getAttribute("src") || "";
+      var storedMid = refImg.getAttribute("data-rg-media-id") || "";
+      return resolveCandidateWithSnapshot(raw, storedMid);
     }
     if (refKey.indexOf("path:") === 0) {
-      var p = signIfArtifactMedia(refKey.slice(5));
-      return isSafeRenderUrl(p) ? p : "";
+      return resolveCandidateWithSnapshot(refKey.slice(5), "");
     }
     if (refKey.indexOf("alias:") === 0) return "";
-    var direct = signIfArtifactMedia(refKey);
-    return isSafeRenderUrl(direct) ? direct : "";
+    return resolveCandidateWithSnapshot(refKey, "");
   }
 
   function refreshRenderedMediaElements() {
@@ -555,27 +586,30 @@
   }
 
   function handleMediaSnapshot(mediaList) {
-    var bySrc = makeMap();
-    var byId = makeMap();
+    var byMediaId = makeMap();
     if (Array.isArray(mediaList)) {
       mediaList.forEach(function (m) {
         if (!m || typeof m.url !== "string" || !isSafeRenderUrl(m.url)) return;
-        if (typeof m.src === "string" && isSafeKey(m.src)) bySrc[m.src] = m.url;
-        if (typeof m.media_id === "string" && isSafeKey(m.media_id)) byId[m.media_id] = m.url;
+        var mid = extractCanonicalMediaId(m.media_id || "") ||
+          extractCanonicalMediaId(m.src || "") ||
+          extractCanonicalMediaId(m.url || "");
+        if (mid && isSafeKey(mid)) byMediaId[mid] = m.url;
       });
     }
+    mediaSnapshotActive = true;
+    liveMediaById = byMediaId;
+
     Object.keys(refImgByKey).forEach(function (k) {
       var img = refImgByKey[k];
-      var cur = img.getAttribute("src") || "";
-      var canon = img.getAttribute("data-rg-canon-path") || extractCanonicalMediaPath(cur);
-      if (canon) {
-        if (hasOwn(bySrc, canon)) {
-          img.setAttribute("src", bySrc[canon]);
+      var mid = img.getAttribute("data-rg-media-id") ||
+        extractCanonicalMediaId(img.getAttribute("data-rg-canon-path") || img.getAttribute("src") || "");
+      if (mid) {
+        img.setAttribute("data-rg-media-id", mid);
+        if (hasOwn(byMediaId, mid)) {
+          img.setAttribute("src", byMediaId[mid]);
         } else {
           img.removeAttribute("src");
         }
-      } else if (hasOwn(byId, k)) {
-        img.setAttribute("src", byId[k]);
       }
     });
     refreshRenderedMediaElements();
@@ -589,7 +623,7 @@
       if (!bridge || typeof bridge.refreshMediaToken !== "function") return;
       if (img.getAttribute("data-rg-token-retried") === "1") return;
       var key = img.getAttribute("data-rg-media-ref") || "";
-      if (!key) return;
+      if (!key || key.indexOf("data:") === 0 || key.indexOf("blob:") === 0) return;
       img.setAttribute("data-rg-token-retried", "1");
       if (!tokenRefreshInFlight) {
         tokenRefreshInFlight = Promise.resolve()
@@ -727,12 +761,37 @@
       views: Array.isArray(viewsList) ? viewsList.slice() : [],
       note: typeof noteText === "string" ? noteText.trim().slice(0, NOTES_MAX) : ""
     };
+    if (item.review_revision) {
+      rec.review_revision = item.review_revision;
+    }
     if (item.submit_meta && typeof item.submit_meta === "object" && !Array.isArray(item.submit_meta)) {
       Object.keys(item.submit_meta).forEach(function (mk) {
         if (isSafeKey(mk) && !hasOwn(rec, mk)) rec[mk] = item.submit_meta[mk];
       });
     }
     return rec;
+  }
+
+  function entryMatchesItemRevision(item, entry) {
+    if (item.review_revision) {
+      if (typeof entry.review_revision !== "string" || entry.review_revision !== item.review_revision) {
+        return false;
+      }
+    }
+    if (item.submit_meta && typeof item.submit_meta === "object" && !Array.isArray(item.submit_meta)) {
+      var metaKeys = Object.keys(item.submit_meta);
+      for (var i = 0; i < metaKeys.length; i++) {
+        var mk = metaKeys[i];
+        if (isSafeKey(mk) && hasOwn(entry, mk)) {
+          try {
+            if (JSON.stringify(entry[mk]) !== JSON.stringify(item.submit_meta[mk])) return false;
+          } catch (e) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
   }
 
   function normalizeDecisions(raw) {
@@ -743,6 +802,8 @@
       if (!isSafeKey(idStr) || !hasOwn(raw, idStr)) return;
       var entry = raw[idStr];
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+      if (entry.item_id !== undefined && entry.item_id !== item.id) return;
+      if (!entryMatchesItemRevision(item, entry)) return;
       var decId = typeof entry.decision === "string" ? entry.decision : "";
       if (!decId) return;
       var act = findActionMeta(item, decId);
@@ -751,8 +812,8 @@
       var cleanViews = [];
       if (Array.isArray(entry.views)) {
         entry.views.forEach(function (vk) {
-          var s = String(vk);
-          if (hasOwn(allowedViews, s) && cleanViews.indexOf(s) === -1) cleanViews.push(s);
+          if (typeof vk !== "string") return;
+          if (hasOwn(allowedViews, vk) && cleanViews.indexOf(vk) === -1) cleanViews.push(vk);
         });
       }
       if (act.requires_views && !cleanViews.length) return;
@@ -789,9 +850,7 @@
     if (bridge && typeof bridge.getState === "function") {
       var cur = bridge.getState();
       if (cur && typeof cur === "object" && !Array.isArray(cur)) {
-        Object.keys(cur).forEach(function (k) {
-          if (isSafeKey(k)) base[k] = cur[k];
-        });
+        base = cur;
       }
     }
     base[STATE_KEY] = serializeDecisionsPlain(nextDecisionsMap);
@@ -804,6 +863,7 @@
   var draftViews = makeMap();
   var isSubmitting = false;
   var noteSaveTimer = null;
+  var inFlightSavePromise = null;
   var activeModalCtx = null;
 
   if (bridge && typeof bridge.getState === "function") {
@@ -1123,7 +1183,7 @@
     var hasAny = collectActiveDecisionsList().length > 0;
     if (typeof bridge.setDirty === "function") bridge.setDirty(hasAny);
     var nextFull = buildNextFullState(decisions);
-    return bridge.saveState(nextFull, { merge: false }).catch(function (err) {
+    var p = bridge.saveState(nextFull, { merge: false }).catch(function (err) {
       var msg = (err && err.message) ? err.message : String(err || "Unknown error");
       var isConflict = err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT");
       showBanner(
@@ -1134,6 +1194,11 @@
       );
       if (bridge.notify) bridge.notify("Draft save failed: " + msg, "error");
     });
+    var tracked = p.finally(function () {
+      if (inFlightSavePromise === tracked) inFlightSavePromise = null;
+    });
+    inFlightSavePromise = tracked;
+    return tracked;
   }
 
   function scheduleNoteSave() {
@@ -1151,7 +1216,7 @@
     if (noteSaveTimer !== null) {
       return persistDecisionsNow();
     }
-    return Promise.resolve();
+    return inFlightSavePromise || Promise.resolve();
   }
 
   function applyFilters() {
@@ -1580,109 +1645,88 @@
     modalContent.appendChild(vGrid);
   }
 
-  function renderModalReviewPanel(item, views) {
-    var actions = itemActionsFor(item);
-    if (!ENABLE_REVIEW || !actions.length) return null;
+  function buildModalNoteInput(revBox, idStr, existing) {
+    if (!ENABLE_NOTES) return null;
+    var noteLbl = el("label", "rg-note-lbl", SPEC.notes_label || "Comments / Specific Changes:");
+    noteLbl.htmlFor = "rg-note-input";
+    revBox.appendChild(noteLbl);
+    var noteIn = document.createElement("textarea");
+    noteIn.id = "rg-note-input";
+    noteIn.rows = 3;
+    noteIn.maxLength = NOTES_MAX;
+    noteIn.className = "rg-note-in";
+    noteIn.placeholder = SPEC.notes_placeholder || "Add notes...";
+    noteIn.disabled = isSubmitting;
+    noteIn.value = existing ? (existing.note || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
+    noteIn.addEventListener("input", function () {
+      if (isSubmitting) return;
+      var val = (noteIn.value || "").slice(0, NOTES_MAX);
+      draftNotes[idStr] = val;
+      if (hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision) {
+        decisions[idStr].note = val.trim();
+        scheduleNoteSave();
+      }
+    });
+    noteIn.addEventListener("blur", function () { flushPendingNoteSave(); });
+    revBox.appendChild(noteIn);
+    return noteIn;
+  }
 
-    var idStr = String(item.id);
-    var revBox = el("div", "rg-rev-box");
-    var revSt = el("div", "rg-rev-status", "");
-    revBox.appendChild(revSt);
-
-    var existing = hasOwn(decisions, idStr) ? decisions[idStr] : null;
-    var noteIn = null;
-    if (ENABLE_NOTES) {
-      var noteLbl = el("label", "rg-note-lbl", SPEC.notes_label || "Comments / Specific Changes:");
-      noteLbl.htmlFor = "rg-note-input";
-      revBox.appendChild(noteLbl);
-      noteIn = document.createElement("textarea");
-      noteIn.id = "rg-note-input";
-      noteIn.rows = 3;
-      noteIn.maxLength = NOTES_MAX;
-      noteIn.className = "rg-note-in";
-      noteIn.placeholder = SPEC.notes_placeholder || "Add notes...";
-      noteIn.value = existing && existing.note ? existing.note : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
-      noteIn.addEventListener("input", function () {
-        if (isSubmitting) return;
-        var val = (noteIn.value || "").slice(0, NOTES_MAX);
-        draftNotes[idStr] = val;
-        if (hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision) {
-          decisions[idStr].note = val.trim();
-          scheduleNoteSave();
-        }
-      });
-      noteIn.addEventListener("blur", function () { flushPendingNoteSave(); });
-      revBox.appendChild(noteIn);
-    }
-
-    var needsViewChecks = actions.some(function (a) { return Boolean(a.requires_views); });
+  function buildModalViewCheckboxes(revBox, item, views, actions, existing, updateStatusText) {
     var checkMap = makeMap();
     var checkList = [];
-    if (needsViewChecks && views.length) {
-      var vChecks = el("div", "rg-v-checks");
-      vChecks.appendChild(el("span", "rg-sub", "Select view(s):"));
-      var initialViews = existing && Array.isArray(existing.views)
-        ? existing.views
-        : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
-      views.forEach(function (vw, idx) {
-        var vk = resolvedViewKey(vw, idx);
-        var lab = el("label", "rg-v-chk");
-        var cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.value = vk;
-        if (initialViews.indexOf(vk) !== -1) cb.checked = true;
-        cb.addEventListener("change", function () {
-          if (isSubmitting) return;
-          var picked = Object.keys(checkMap).filter(function (k) { return checkMap[k].checked; });
-          draftViews[idStr] = picked;
-          var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
-          if (cur && cur.decision) {
-            var curAct = findActionMeta(item, cur.decision);
-            if (curAct && curAct.requires_views) {
-              if (!picked.length) {
-                delete decisions[idStr];
-                updateStatusText();
-                persistDecisionsNow();
-                if (bridge && bridge.notify) bridge.notify("Cleared pick (no views selected).", "info");
-              } else {
-                cur.views = picked;
-                updateStatusText();
-                persistDecisionsNow();
-              }
+    var needsViewChecks = actions.some(function (a) { return Boolean(a.requires_views); });
+    if (!needsViewChecks || !views.length) return { checkMap: checkMap, checkList: checkList };
+
+    var idStr = String(item.id);
+    var vChecks = el("div", "rg-v-checks");
+    vChecks.appendChild(el("span", "rg-sub", "Select view(s):"));
+    var initialViews = existing && Array.isArray(existing.views)
+      ? existing.views
+      : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
+
+    views.forEach(function (vw, idx) {
+      var vk = resolvedViewKey(vw, idx);
+      var lab = el("label", "rg-v-chk");
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = vk;
+      cb.disabled = isSubmitting;
+      if (initialViews.indexOf(vk) !== -1) cb.checked = true;
+      cb.addEventListener("change", function () {
+        if (isSubmitting) return;
+        var picked = Object.keys(checkMap).filter(function (k) { return checkMap[k].checked; });
+        draftViews[idStr] = picked;
+        var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+        if (cur && cur.decision) {
+          var curAct = findActionMeta(item, cur.decision);
+          if (curAct && curAct.requires_views) {
+            if (!picked.length) {
+              delete decisions[idStr];
+              updateStatusText();
+              persistDecisionsNow();
+              if (bridge && bridge.notify) bridge.notify("Cleared pick (no views selected).", "info");
+            } else {
+              cur.views = picked;
+              updateStatusText();
+              persistDecisionsNow();
             }
           }
-        });
-        checkMap[vk] = cb;
-        checkList.push(cb);
-        lab.appendChild(cb);
-        lab.appendChild(document.createTextNode(vw.label || vk));
-        vChecks.appendChild(lab);
+        }
       });
-      revBox.appendChild(vChecks);
-    }
+      checkMap[vk] = cb;
+      checkList.push(cb);
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(vw.label || vk));
+      vChecks.appendChild(lab);
+    });
+    revBox.appendChild(vChecks);
+    return { checkMap: checkMap, checkList: checkList };
+  }
 
-    function updateStatusText() {
-      var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
-      revSt.textContent = (cur && cur.decision)
-        ? ("Queued decision: " + cur.decision + (cur.views && cur.views.length ? " (" + cur.views.join(", ") + ")" : ""))
-        : "1-Tap Review Action:";
-    }
-
-    function setPick(decId, viewsList) {
-      if (isSubmitting) return;
-      var noteVal = noteIn ? (noteIn.value || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
-      draftNotes[idStr] = noteVal;
-      draftViews[idStr] = viewsList ? viewsList.slice() : [];
-      decisions[idStr] = buildDecisionRecord(item, decId, viewsList, noteVal);
-      updateStatusText();
-      persistDecisionsNow();
-      if (bridge && bridge.notify) {
-        bridge.notify((item.display_id || item.id) + " marked " + decId + " \u2014 tap Submit at bottom when ready", "success");
-      }
-    }
-
+  function buildModalActionButtons(revBox, item, actions, checkMap, setPick, onClear) {
     var btnRow = el("div", "rg-rev-btns");
-    var actionBtnEntries = [];
+    var entries = [];
     actions.forEach(function (act) {
       var baseDisabled = isActionDisabled(item, act);
       var btn = el(
@@ -1705,45 +1749,85 @@
           setPick(act.id, []);
         }
       });
-      actionBtnEntries.push({ btn: btn, baseDisabled: baseDisabled });
+      entries.push({ btn: btn, baseDisabled: baseDisabled });
       btnRow.appendChild(btn);
     });
 
     var bClear = el("button", "rg-rbtn tone-neutral", "Clear Pick");
     bClear.type = "button";
     bClear.disabled = isSubmitting;
-    bClear.addEventListener("click", function () {
+    bClear.addEventListener("click", onClear);
+    btnRow.appendChild(bClear);
+    revBox.appendChild(btnRow);
+    return { entries: entries, clearBtn: bClear };
+  }
+
+  function renderModalReviewPanel(item, views) {
+    var actions = itemActionsFor(item);
+    if (!ENABLE_REVIEW || !actions.length) return null;
+
+    var idStr = String(item.id);
+    var revBox = el("div", "rg-rev-box");
+    var revSt = el("div", "rg-rev-status", "");
+    revBox.appendChild(revSt);
+
+    function updateStatusText() {
+      var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+      revSt.textContent = (cur && cur.decision)
+        ? ("Queued decision: " + cur.decision + (cur.views && cur.views.length ? " (" + cur.views.join(", ") + ")" : ""))
+        : "1-Tap Review Action:";
+    }
+
+    var existing = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+    var noteIn = buildModalNoteInput(revBox, idStr, existing);
+    var viewControls = buildModalViewCheckboxes(revBox, item, views, actions, existing, updateStatusText);
+
+    function setPick(decId, viewsList) {
+      if (isSubmitting) return;
+      var noteVal = noteIn ? (noteIn.value || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
+      draftNotes[idStr] = noteVal;
+      draftViews[idStr] = viewsList ? viewsList.slice() : [];
+      decisions[idStr] = buildDecisionRecord(item, decId, viewsList, noteVal);
+      updateStatusText();
+      persistDecisionsNow();
+      if (bridge && bridge.notify) {
+        bridge.notify((item.display_id || item.id) + " marked " + decId + " \u2014 tap Submit at bottom when ready", "success");
+      }
+    }
+
+    function clearPick() {
       if (isSubmitting) return;
       delete decisions[idStr];
       delete draftNotes[idStr];
       delete draftViews[idStr];
       if (noteIn) noteIn.value = "";
-      checkList.forEach(function (cb) { cb.checked = false; });
+      viewControls.checkList.forEach(function (cb) { cb.checked = false; });
       updateStatusText();
       persistDecisionsNow();
-    });
-    btnRow.appendChild(bClear);
+    }
 
-    revBox.appendChild(btnRow);
+    var btnControls = buildModalActionButtons(revBox, item, actions, viewControls.checkMap, setPick, clearPick);
     modalContent.appendChild(revBox);
     updateStatusText();
 
     return {
       itemId: idStr,
       setDisabled: function (locked) {
-        actionBtnEntries.forEach(function (e) { e.btn.disabled = e.baseDisabled || locked; });
-        bClear.disabled = locked;
+        btnControls.entries.forEach(function (e) { e.btn.disabled = e.baseDisabled || locked; });
+        btnControls.clearBtn.disabled = locked;
         if (noteIn) noteIn.disabled = locked;
-        checkList.forEach(function (cb) { cb.disabled = locked; });
+        viewControls.checkList.forEach(function (cb) { cb.disabled = locked; });
       },
       syncFromState: function () {
         var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
         if (noteIn && document.activeElement !== noteIn) {
-          noteIn.value = (cur && cur.note) ? cur.note : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
+          noteIn.value = cur ? (cur.note || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
         }
-        var curViews = (cur && Array.isArray(cur.views)) ? cur.views : [];
-        Object.keys(checkMap).forEach(function (vk) {
-          if (document.activeElement !== checkMap[vk]) checkMap[vk].checked = curViews.indexOf(vk) !== -1;
+        var curViews = (cur && Array.isArray(cur.views)) ? cur.views : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
+        Object.keys(viewControls.checkMap).forEach(function (vk) {
+          if (document.activeElement !== viewControls.checkMap[vk]) {
+            viewControls.checkMap[vk].checked = curViews.indexOf(vk) !== -1;
+          }
         });
         updateStatusText();
       }
@@ -1793,6 +1877,7 @@
 
     renderModalViews(item, views, lbList);
     activeModalCtx = renderModalReviewPanel(item, views);
+    if (activeModalCtx && isSubmitting) activeModalCtx.setDisabled(true);
     renderModalReference(item, lbList);
     if (item.summary) modalContent.appendChild(el("div", "rg-m-note", item.summary));
 
@@ -1844,11 +1929,11 @@
       showBanner("Standalone preview mode: publish this artifact via local-artifacts to submit decisions.", "info");
       return;
     }
-    await flushPendingNoteSave();
-    var list = collectActiveDecisionsList();
-    if (!list.length) return;
     setSubmittingLock(true);
     try {
+      await flushPendingNoteSave();
+      var list = collectActiveDecisionsList();
+      if (!list.length) return;
       var clearedState = buildNextFullState(makeMap());
       await bridge.submit(SPEC.submit_action || "gallery_review_submit", { decisions: list }, { state: clearedState });
       decisions = makeMap();
@@ -1858,6 +1943,16 @@
           delete draftViews[d.item_id];
         }
       });
+      // If host revision-change reconfirmation left stale decisions in server state, clear them once.
+      if (typeof bridge.getState === "function" && typeof bridge.saveState === "function") {
+        var afterState = bridge.getState();
+        var leftover = (afterState && typeof afterState === "object" && hasOwn(afterState, STATE_KEY))
+          ? afterState[STATE_KEY]
+          : null;
+        if (leftover && typeof leftover === "object" && Object.keys(leftover).length > 0) {
+          await bridge.saveState(buildNextFullState(makeMap()), { merge: false });
+        }
+      }
       if (typeof bridge.setDirty === "function") bridge.setDirty(false);
       showBanner("Submitted " + list.length + " decision(s).", "");
       if (bridge.notify) bridge.notify("Sent " + list.length + " decision(s)!", "success");
@@ -1879,8 +1974,21 @@
   if (bridge && typeof bridge.onStateChanged === "function") {
     bridge.onStateChanged(function (evt) {
       if (!evt || !evt.state || typeof evt.state !== "object") return;
+      cancelNoteSaveTimer();
       var rawNs = hasOwn(evt.state, STATE_KEY) ? evt.state[STATE_KEY] : null;
+      var prevDecisions = decisions;
       decisions = normalizeDecisions(rawNs);
+      // Clear stale local drafts when authoritative state drops or resets an item's decision.
+      Object.keys(prevDecisions).forEach(function (k) {
+        if (!hasOwn(decisions, k)) {
+          delete draftNotes[k];
+          delete draftViews[k];
+        }
+      });
+      if (!Object.keys(decisions).length && (!rawNs || !Object.keys(rawNs).length)) {
+        draftNotes = makeMap();
+        draftViews = makeMap();
+      }
       refreshPickUI();
       applyFilters();
       if (activeModalCtx) activeModalCtx.syncFromState();
@@ -1903,7 +2011,7 @@
   }
 
   if (bridge && typeof bridge.onBeforeReload === "function") {
-    bridge.onBeforeReload(function () { flushPendingNoteSave(); });
+    bridge.onBeforeReload(function () { return flushPendingNoteSave(); });
   }
 
   buildFilterUI();

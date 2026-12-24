@@ -237,13 +237,17 @@ local-artifacts publish --title "Asset Review" \
 # Quick interactive demo publish using the built-in sample
 local-artifacts publish --title "Gallery Demo" --template review-gallery --template-sample --no-await-input
 
-# Update an existing artifact from a fresh template spec (--template-data is required on update)
-local-artifacts update <artifact_id> --template review-gallery --template-data ./spec.json
+# Update an existing artifact with fresh attachments (media:<alias> only resolves --media flags passed in the same command;
+# to reuse already-uploaded media on update without re-uploading, reference canonical /media/<artifact_id>/<media_id> paths in spec.json)
+local-artifacts update <artifact_id> \
+  --template review-gallery --template-data ./spec.json \
+  --media sheet_01=./sheet_01.webp
 ```
 
 **Data & submission contract:**
-- Images must use either `src` (`media:<alias>`, tokenless `/media/<artifact_id>/<media_id>`, `med_<id>`, or raster `data:image/(png|jpeg|webp|gif);base64,...`) OR `crop` (`{ alias, col, row, cols, rows }`), never both and never external `http(s)` URLs (blocked by sandbox CSP).
+- Images must use either `src` (`media:<alias>`, tokenless `/media/<artifact_id>/<media_id>`, `med_<id>`, or raster `data:image/(png|jpeg|webp|gif);base64,...`) OR `crop` (`{ alias | src, col, row, cols, rows }`), never both and never external `http(s)` URLs (blocked by sandbox CSP).
 - Per-item `actions` defaults to `spec.actions` when omitted (`null`), or disables actions for that item when set to `[]`.
+- Set `review_revision` (or revision fields in `submit_meta`) when replacing an item's reviewable images while keeping the same `id` so stale approvals from an earlier revision are invalidated automatically.
 - Decisions are persisted under `state_key` (default `"decisions"`) without disturbing sibling state keys and submitted under `submit_action` (default `"gallery_review_submit"`) as `{ "decisions": [{ "item_id", "decision", "views", "note", ...submit_meta }] }`.
 - Standalone HTML opened directly from disk runs in read-only preview mode until published through `local-artifacts`.
 

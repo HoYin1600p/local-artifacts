@@ -875,3 +875,269 @@ def test_skill_bundle_contains_template_reference() -> None:
     ref_text = bundle["authoring-reference.md"].decode("utf-8")
     assert "review-gallery" in ref_text
     assert "local-artifacts template" in ref_text
+
+
+def test_runtime_round2_regressions(tmp_path: Path) -> None:
+    """Cover Round 2 audit cases: reconfirmation cleanup, extension/bare-ID media snapshots,
+    revision invalidation, pending-submit modal lock, onBeforeReload promise, remote draft reset,
+    and malformed view entries."""
+    aid = "art_abcdef0123456789abcdef01"
+    mid_ext = "med_4444444444444444"
+    mid_bare = "med_5555555555555555"
+    spec: dict[str, Any] = {
+        "title": "Round 2 Regression Gallery",
+        "items": [
+            {
+                "id": "rev-item",
+                "title": "Revised Asset",
+                "status": "REVIEW",
+                "review_revision": "rev-2",
+                "thumbnail": {"src": f"/media/{aid}/{mid_ext}.png"},
+                "views": [
+                    {"label": "Front", "view_key": "front", "src": f"/media/{aid}/{mid_ext}.png"},
+                    {"label": "Back", "view_key": "back", "src": mid_bare},
+                ],
+                "submit_meta": {"revision": 2},
+            },
+            {
+                "id": "live-item",
+                "title": "Active Asset",
+                "status": "REVIEW",
+                "thumbnail": {"crop": {"src": f"/media/{aid}/{mid_ext}.png", "col": 0, "row": 0, "cols": 2, "rows": 2}},
+                "views": [
+                    {"label": "Front", "view_key": "front", "src": f"/media/{aid}/{mid_ext}.png"},
+                ],
+            },
+        ],
+    }
+    rendered = render_review_gallery(spec)
+    assembled = assemble_srcdoc(
+        rendered,
+        public_origin="https://artifacts.example.test",
+        artifact_id=aid,
+        version=3,
+        frame_nonce="c" * 64,
+        host_nonce="d" * 64,
+        media_token="9999999999.tok1",
+    )
+
+    harness = """
+let serverState = {
+  decisions: {
+    "rev-item": { item_id: "rev-item", decision: "APPROVED", review_revision: "rev-1", revision: 1, views: [{ toString: "invalid" }], note: "old rev" },
+    "live-item": { item_id: "live-item", decision: "REDO_ALL", views: [{ toString: "invalid" }], note: "bad view obj survives safely" }
+  }
+};
+let saveCalls = [];
+let resolveSlowSave = null;
+let slowNextSave = false;
+let resolveSubmit = null;
+let onMediaCb = null;
+let onStateCb = null;
+let onBeforeReloadCb = null;
+
+window.ArtifactBridge = {
+  getState: () => JSON.parse(JSON.stringify(serverState)),
+  saveState: (st) => {
+    saveCalls.push(JSON.parse(JSON.stringify(st)));
+    if (slowNextSave) {
+      slowNextSave = false;
+      return new Promise((res) => {
+        resolveSlowSave = () => {
+          serverState = JSON.parse(JSON.stringify(st));
+          res({ stateRevision: saveCalls.length });
+        };
+      });
+    }
+    serverState = JSON.parse(JSON.stringify(st));
+    return Promise.resolve({ stateRevision: saveCalls.length });
+  },
+  submit: (action, payload, opts) => {
+    // Simulate host revision-change reconfirmation where server state STILL retains decisions!
+    return new Promise((res) => {
+      resolveSubmit = () => {
+        serverState = { decisions: { "live-item": { item_id: "live-item", decision: "REDO_ALL", views: [], note: "leftover" } } };
+        res({ ok: true });
+      };
+    });
+  },
+  mediaUrl: (u) => {
+    const clean = String(u).split("?")[0];
+    if (clean.startsWith("http")) return clean + "?mt=tok2";
+    if (clean.startsWith("/media/")) return "https://artifacts.example.test" + clean + "?mt=tok2";
+    return "https://artifacts.example.test/media/art_abcdef0123456789abcdef01/" + clean + "?mt=tok2";
+  },
+  setDirty: () => {},
+  notify: () => {},
+  ready: () => {},
+  onMediaChanged: (fn) => { onMediaCb = fn; },
+  onStateChanged: (fn) => { onStateCb = fn; },
+  onHostMessage: () => {},
+  onBeforeReload: (fn) => { onBeforeReloadCb = fn; },
+};
+
+eval(window.__gallerySource);
+
+// 1. Stale rev-item decision invalidated; live-item survived despite malformed object in views[]
+const queuedAtBoot = __ids["rg-sb-txt"].textContent;
+
+// 2. Media snapshot with extensionless canonical src updates BOTH extension-bearing path AND bare med_id
+const cardRev = __ids["rg-grid"].children[0];
+await cardRev.click();
+const beforeSyncImgs = __ids["rg-modal-content"].querySelectorAll("img").map(i => i.getAttribute("src"));
+onMediaCb({
+  action: "sync",
+  media: [
+    { media_id: "med_4444444444444444", src: "/media/art_abcdef0123456789abcdef01/med_4444444444444444", url: "https://artifacts.example.test/media/art_abcdef0123456789abcdef01/med_4444444444444444?mt=tok2" },
+    { media_id: "med_5555555555555555", src: "/media/art_abcdef0123456789abcdef01/med_5555555555555555", url: "https://artifacts.example.test/media/art_abcdef0123456789abcdef01/med_5555555555555555?mt=tok2" }
+  ]
+});
+const afterSyncImgs = __ids["rg-modal-content"].querySelectorAll("img").map(i => i.getAttribute("src"));
+onMediaCb({ action: "deleted", media: [] });
+const afterEmptyImgs = __ids["rg-modal-content"].querySelectorAll("img").map(i => i.getAttribute("src"));
+onMediaCb({
+  action: "sync",
+  media: [
+    { media_id: "med_4444444444444444", src: "/media/art_abcdef0123456789abcdef01/med_4444444444444444", url: "https://artifacts.example.test/media/art_abcdef0123456789abcdef01/med_4444444444444444?mt=tok3" }
+  ]
+});
+const afterRestoreImgs = __ids["rg-modal-content"].querySelectorAll("img").map(i => i.getAttribute("src"));
+await __ids["rg-modal-close"].click();
+
+// 3. Submit pending -> opening a modal while pending disables textarea & checkboxes; resolving with leftover state clears server state
+const savesBeforeSubmit = saveCalls.length;
+const submitPromise = __ids["rg-sb-go"].click();
+await new Promise(r => setTimeout(r, 10));
+await cardRev.click();
+const pendingTextareaDisabled = __ids["rg-modal-content"].querySelector("textarea").disabled;
+const pendingCheckboxDisabled = __ids["rg-modal-content"].querySelector('input[type="checkbox"]').disabled;
+await __ids["rg-modal-close"].click();
+resolveSubmit();
+await submitPromise;
+const reconfirmClearedServer = Object.keys(serverState.decisions || {}).length === 0 && saveCalls.length === savesBeforeSubmit + 1;
+
+// 4. Remote reset clears local draft notes so reopening and approving does NOT resurrect old note
+await cardRev.click();
+const noteEl = __ids["rg-modal-content"].querySelector("textarea");
+noteEl.value = "temporary draft note";
+await noteEl.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+onStateCb({ state: {} });
+await cardRev.click();
+const noteAfterReset = __ids["rg-modal-content"].querySelector("textarea").value;
+const approveBtn = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
+await approveBtn.click();
+const savedNoteAfterReset = serverState.decisions["rev-item"].note;
+
+// 5. onBeforeReload returns a Promise that waits for an already-in-flight save
+slowNextSave = true;
+const noteEl2 = __ids["rg-modal-content"].querySelector("textarea");
+noteEl2.value = "in-flight note";
+await noteEl2.dispatchEvent("input");
+await noteEl2.dispatchEvent("blur"); // starts slow in-flight save
+let reloadResolved = false;
+const reloadPromise = onBeforeReloadCb();
+const reloadReturnedThenable = Boolean(reloadPromise && typeof reloadPromise.then === "function");
+reloadPromise.then(() => { reloadResolved = true; });
+await new Promise(r => setTimeout(r, 10));
+const waitedBeforeSaveSettled = !reloadResolved;
+resolveSlowSave();
+await reloadPromise;
+const settledAfterSave = reloadResolved;
+
+return {
+  queuedAtBoot,
+  beforeSyncImgs,
+  afterSyncImgs,
+  afterEmptyImgs,
+  afterRestoreImgs,
+  pendingTextareaDisabled,
+  pendingCheckboxDisabled,
+  reconfirmClearedServer,
+  noteAfterReset,
+  savedNoteAfterReset,
+  reloadReturnedThenable,
+  waitedBeforeSaveSettled,
+  settledAfterSave,
+};
+"""
+    res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
+    assert res["queuedAtBoot"] == "1 decision queued"
+    assert res["afterSyncImgs"][0].endswith(f"/{mid_ext}?mt=tok2")
+    assert res["afterSyncImgs"][1].endswith(f"/{mid_bare}?mt=tok2")
+    assert res["afterEmptyImgs"] == [None, None]
+    assert res["afterRestoreImgs"][0].endswith(f"/{mid_ext}?mt=tok2")
+    assert res["afterRestoreImgs"][1] is None
+    assert res["pendingTextareaDisabled"] is True
+    assert res["pendingCheckboxDisabled"] is True
+    assert res["reconfirmClearedServer"] is True
+    assert res["noteAfterReset"] == ""
+    assert res["savedNoteAfterReset"] == ""
+    assert res["reloadReturnedThenable"] is True
+    assert res["waitedBeforeSaveSettled"] is True
+    assert res["settledAfterSave"] is True
+
+
+def test_cli_alias_preflight_and_windows_stdin_utf8_bom(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    alias_spec = {
+        "title": "Alias Gallery — 日本語 “Quotes”",
+        "items": [
+            {
+                "id": "a1",
+                "title": "Cropped Item",
+                "thumbnail": {"crop": {"alias": "sheet_01", "col": 0, "row": 0, "cols": 2, "rows": 2}},
+            }
+        ],
+    }
+    spec_file = tmp_path / "alias_spec.json"
+    spec_file.write_text(json.dumps(alias_spec, ensure_ascii=False), encoding="utf-8")
+    sheet_file = tmp_path / "sheet_01.png"
+    sheet_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.__exit__.return_value = None
+    mock_client.publish_with_media.return_value = {"artifact_id": "art_1", "url": "https://x/a/art_1", "version": 1}
+    mock_client.update_with_media.return_value = {"artifact_id": "art_1", "url": "https://x/a/art_1", "version": 2}
+    mock_cfg = MagicMock(client_id="ws-test")
+
+    with patch("local_artifacts.mcp_client.cli._load_client", return_value=(mock_cfg, mock_client)):
+        # Missing --media for alias 'sheet_01' fails fast on both publish and update
+        rc = cli_main(
+            ["update", "art_1", "--template", "review-gallery", "--template-data", str(spec_file), "--json"]
+        )
+        assert rc == 1
+        err = json.loads(capsys.readouterr().err)
+        assert "sheet_01" in err["error"]["message"]
+
+        # Supplying matching --media passes preflight
+        rc = cli_main(
+            [
+                "update",
+                "art_1",
+                "--template",
+                "review-gallery",
+                "--template-data",
+                str(spec_file),
+                "--media",
+                f"sheet_01={sheet_file}",
+                "--json",
+            ]
+        )
+        assert rc == 0
+
+    # Subprocess piped stdin with PYTHONUTF8=0, UTF-8 BOM, em-dash, curly quotes, and Japanese
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "0"
+    bom_payload = b"\xef\xbb\xbf" + json.dumps(alias_spec, ensure_ascii=False).encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "local_artifacts.mcp_client.cli", "template", "render", "review-gallery", "--data-file", "-"],
+        input=bom_payload,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    rendered = proc.stdout.decode("utf-8")
+    assert "Alias Gallery — 日本語 “Quotes”" in rendered
+

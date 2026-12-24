@@ -117,6 +117,7 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         allow_sample=True,
         html_arg=args.html,
         html_file=args.html_file,
+        media_specs=args.media,
     )
     if html is None:
         html = _read_html_input(args.html, args.html_file)
@@ -174,6 +175,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
         allow_sample=False,
         html_arg=args.html,
         html_file=args.html_file,
+        media_specs=args.media,
     )
     if html is None:
         html = _read_html_input(args.html, args.html_file)

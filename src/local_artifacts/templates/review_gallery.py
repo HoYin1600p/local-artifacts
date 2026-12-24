@@ -144,11 +144,20 @@ def _parse_aspect_ratio_value(value: str) -> float | None:
 
 
 class SpriteCrop(BaseModel):
-    """Tile coordinates inside a contact-sheet attachment referenced as ``media:<alias>``."""
+    """Tile coordinates inside a contact-sheet attachment referenced via ``alias`` or canonical ``src``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    alias: str = Field(..., min_length=1, max_length=128, description="Media attachment alias without 'media:' prefix.")
+    alias: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Media attachment alias without 'media:' prefix (exclusive with 'src').",
+    )
+    src: str | None = Field(
+        default=None,
+        description="Existing canonical sheet media path ('/media/<aid>/<med_id>' or 'med_<id>') for reuse on update.",
+    )
     col: int = Field(..., ge=0, description="Zero-based column index inside the sprite grid.")
     row: int = Field(..., ge=0, description="Zero-based row index inside the sprite grid.")
     cols: int = Field(..., ge=1, le=64, description="Total number of columns in the sprite sheet.")
@@ -156,14 +165,25 @@ class SpriteCrop(BaseModel):
 
     @field_validator("alias")
     @classmethod
-    def _check_alias(cls, v: str) -> str:
+    def _check_alias(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         cleaned = v.strip()
         if not _SAFE_ALIAS_RE.fullmatch(cleaned):
             raise ValueError(f"Invalid sprite sheet alias {v!r}; allowed [A-Za-z0-9._-].")
         return cleaned
 
+    @field_validator("src")
+    @classmethod
+    def _check_src(cls, v: str | None) -> str | None:
+        return _validate_safe_image_src(v)
+
     @model_validator(mode="after")
-    def _check_bounds(self) -> SpriteCrop:
+    def _check_bounds_and_source(self) -> SpriteCrop:
+        if self.alias is None and self.src is None:
+            raise ValueError("SpriteCrop must provide either 'alias' or 'src'.")
+        if self.alias is not None and self.src is not None:
+            raise ValueError("SpriteCrop must provide only one of 'alias' or 'src', not both.")
         if self.col >= self.cols:
             raise ValueError(f"Sprite crop col ({self.col}) must be < cols ({self.cols}).")
         if self.row >= self.rows:
@@ -397,6 +417,11 @@ class GalleryItem(BaseModel):
         default=None,
         description="Per-item action override. Omit (null) to inherit spec.actions; pass [] to disable actions for this item.",
     )
+    review_revision: str = Field(
+        default="",
+        max_length=128,
+        description="Optional stable revision token; changing it invalidates previously saved decisions for this item.",
+    )
     submit_meta: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("id")
@@ -558,7 +583,14 @@ def _collect_media_refs(spec: ReviewGallerySpec) -> list[tuple[str, str]]:
         if img is None:
             return
         if img.crop is not None:
-            add_ref(f"alias:{img.crop.alias}", f"media:{img.crop.alias}")
+            if img.crop.alias is not None:
+                add_ref(f"alias:{img.crop.alias}", f"media:{img.crop.alias}")
+            elif img.crop.src is not None:
+                if img.crop.src.startswith("media:"):
+                    alias = img.crop.src[6:]
+                    add_ref(f"alias:{alias}", f"media:{alias}")
+                elif img.crop.src.startswith("/media/"):
+                    add_ref(f"path:{img.crop.src}", img.crop.src)
         elif img.src is not None:
             if img.src.startswith("media:"):
                 alias = img.src[6:]
@@ -580,6 +612,9 @@ def _serialize_image_for_js(img: GalleryImage) -> dict[str, Any]:
     ar_num = _parse_aspect_ratio_value(img.aspect_ratio)
     if ar_num is not None:
         out["aspect_value"] = round(ar_num, 6)
+    if img.crop is not None and img.crop.src is not None and img.crop.src.startswith("media:"):
+        out["crop"]["alias"] = img.crop.src[6:]
+        out["crop"]["src"] = None
     if img.src is not None and img.src.startswith("media:"):
         out["media_alias"] = img.src[6:]
         out["src"] = None

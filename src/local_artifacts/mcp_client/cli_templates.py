@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from local_artifacts.mcp_client.client_base import parse_media_spec
 from local_artifacts.templates import (
     get_sample_data,
     get_template_schema,
     list_templates,
     render_template,
 )
+
+_HIDDEN_ALIAS_REF_RE = re.compile(r'data-ref-key="alias:([A-Za-z0-9._-]+)"')
 
 
 def _write_utf8_stdout(text: str) -> None:
@@ -25,6 +29,15 @@ def _write_utf8_stdout(text: str) -> None:
         buf.flush()
     else:
         sys.stdout.write(text)
+
+
+def _read_utf8_stdin() -> str:
+    """Read stdin as UTF-8 (handling optional BOM) even when Windows ``PYTHONUTF8`` is unset."""
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return buf.read().decode("utf-8-sig")
+    raw = sys.stdin.read()
+    return raw[1:] if raw.startswith("\ufeff") else raw
 
 
 def load_template_data(
@@ -43,12 +56,7 @@ def load_template_data(
         if sample_flag:
             raise ValueError(f"Provide template JSON via {data_flag} <path|-> or pass {sample_flag}.")
         raise ValueError(f"Provide template JSON via {data_flag} <path|->.")
-    if cleaned == "-":
-        raw = sys.stdin.read()
-        if raw.startswith("\ufeff"):
-            raw = raw[1:]
-    else:
-        raw = Path(cleaned).read_text(encoding="utf-8-sig")
+    raw = _read_utf8_stdin() if cleaned == "-" else Path(cleaned).read_text(encoding="utf-8-sig")
     try:
         parsed = json.loads(raw)
     except ValueError as exc:
@@ -56,6 +64,26 @@ def load_template_data(
     if not isinstance(parsed, dict):
         raise TypeError("Template data must be a JSON object.")
     return parsed
+
+
+def validate_template_media_aliases(rendered_html: str, media_specs: Sequence[str] | None) -> None:
+    """Fail fast when a rendered template references ``media:<alias>`` not supplied via ``--media``."""
+    required_aliases = sorted(set(_HIDDEN_ALIAS_REF_RE.findall(rendered_html)))
+    if not required_aliases:
+        return
+    provided: set[str] = set()
+    for spec in media_specs or ():
+        alias, path = parse_media_spec(spec)
+        provided.add(alias)
+        provided.add(path.name)
+    missing = [alias for alias in required_aliases if alias not in provided]
+    if missing:
+        missing_str = ", ".join(missing)
+        raise ValueError(
+            f"Template references unresolved media alias(es): {missing_str}. "
+            "Pass matching '--media <alias>=<file_path>' flags in this command, "
+            "or reference existing uploaded media via canonical '/media/<artifact_id>/<media_id>' paths."
+        )
 
 
 def resolve_html_from_template_args(
@@ -66,6 +94,7 @@ def resolve_html_from_template_args(
     allow_sample: bool = False,
     html_arg: str | None,
     html_file: str | None,
+    media_specs: Sequence[str] | None = None,
 ) -> str | None:
     """Render HTML from ``--template`` when provided, guarding against conflicting or unsafe flags."""
     if not template_name:
@@ -87,7 +116,9 @@ def resolve_html_from_template_args(
         data_flag="--template-data",
         sample_flag="--template-sample" if allow_sample else None,
     )
-    return render_template(template_name, data)
+    rendered = render_template(template_name, data)
+    validate_template_media_aliases(rendered, media_specs)
+    return rendered
 
 
 def cmd_template(args: argparse.Namespace, print_result: Callable[..., None]) -> int:
