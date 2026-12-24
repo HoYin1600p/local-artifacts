@@ -213,6 +213,40 @@ Local-artifacts stores images, video, and audio on disk under `<data_dir>/media/
 - **Optional zero-token waiter:** Run `local-artifacts wait --artifact <artifact_id>` to block locally on `bridge_state.db` without burning tokens until a submission arrives.
 - **Local ACK sync:** Replying, updating, or acknowledging an event with `ack_event_id` (via MCP or CLI) also marks the corresponding row acknowledged in the local `session_inbox`.
 
+### Built-in Artifact Templates
+
+`local-artifacts` ships reusable, CSP-compliant HTML templates that agents and scripts can render from validated JSON specs via Python or the CLI:
+
+- **`review-gallery`** — Mobile-first multi-view image review gallery featuring a dense thumbnail grid (3 columns on phones), instant search (`-exclude` supported) and customizable filter rows, detail inspector modal with per-item multi-view tiles, notes textarea (`16px` iOS-safe font floor) and configurable 1-tap review actions, slim sticky Submit bar that preserves sibling artifact state and clears queued picks on confirm, sprite-sheet (`crop`) or direct (`media:<alias>` / `/media/...`) attachment support, and a custom lightbox with tap/pinch zoom, smooth 1-finger pan, and an edge-to-edge `100vw × 100dvh` 4-corner expand toggle (filling the full iframe viewport beneath the host chrome).
+
+```bash
+# List templates, inspect JSON Schema, or emit a sample spec
+local-artifacts template list
+local-artifacts template schema review-gallery
+local-artifacts template sample review-gallery > spec.json
+
+# Render a sample or custom JSON spec to standalone preview HTML
+local-artifacts template render review-gallery --sample -o ./gallery.html
+local-artifacts template render review-gallery --data-file ./spec.json -o ./gallery.html
+
+# Publish directly from a template + media attachments (pass --harness/--session-id or --no-await-input)
+local-artifacts publish --title "Asset Review" \
+  --template review-gallery --template-data ./spec.json \
+  --media sheet_01=./sheet_01.webp
+
+# Quick interactive demo publish using the built-in sample
+local-artifacts publish --title "Gallery Demo" --template review-gallery --template-sample --no-await-input
+
+# Update an existing artifact from a fresh template spec (--template-data is required on update)
+local-artifacts update <artifact_id> --template review-gallery --template-data ./spec.json
+```
+
+**Data & submission contract:**
+- Images must use either `src` (`media:<alias>`, tokenless `/media/<artifact_id>/<media_id>`, `med_<id>`, or raster `data:image/(png|jpeg|webp|gif);base64,...`) OR `crop` (`{ alias, col, row, cols, rows }`), never both and never external `http(s)` URLs (blocked by sandbox CSP).
+- Per-item `actions` defaults to `spec.actions` when omitted (`null`), or disables actions for that item when set to `[]`.
+- Decisions are persisted under `state_key` (default `"decisions"`) without disturbing sibling state keys and submitted under `submit_action` (default `"gallery_review_submit"`) as `{ "decisions": [{ "item_id", "decision", "views", "note", ...submit_meta }] }`.
+- Standalone HTML opened directly from disk runs in read-only preview mode until published through `local-artifacts`.
+
 ### Vendored Libraries & CSP
 
 External CDNs and `fetch()` are blocked inside artifacts. Declare built-in libraries by alias using `libraries: [...]` (API/MCP) or `--library <alias>` (CLI), or reference vendored scripts using legacy `/vendor/...` paths — the server automatically injects or rewrites them to content-addressed `/vendor/<name>.<hash8>.min.js` URLs:

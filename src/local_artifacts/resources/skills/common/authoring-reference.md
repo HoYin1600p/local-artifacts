@@ -242,6 +242,24 @@ For streaming image/video generation or review galleries where new clips arrive 
 
 Pair live media uploads with `update_artifact(..., state_patch=...)` on the agent side: the gallery appends new clips cleanly through `onMediaChanged`, updates notes/status metadata through `onStateChanged`, and preserves user drafts through `saveState(..., { merge: true })`.
 
+## Built-in Templates (`review-gallery`)
+
+For mobile-first multi-view visual review galleries (supporting both direct `media:<alias>` / tokenless `/media/<artifact_id>/<media_id>` attachments and sprite-sheet cropped contact sheets), use the built-in `review-gallery` template instead of hand-writing gallery CSS/JS from scratch:
+
+- **CLI:**
+  - `local-artifacts template list [--json]`
+  - `local-artifacts template schema review-gallery`
+  - `local-artifacts template sample review-gallery`
+  - `local-artifacts template render review-gallery --data-file spec.json -o gallery.html`
+  - `local-artifacts publish --title "Review" --template review-gallery --template-data spec.json --media sheet_01=./sheet_01.webp` (supply `--harness`/`--session-id` for interactive wakes, or `--no-await-input` for standalone; pass `--template-sample` for a quick demo)
+  - `local-artifacts update <artifact_id> --template review-gallery --template-data spec.json` (`--template-data` is required on update)
+- **Python:** `from local_artifacts.templates import render_template, ReviewGallerySpec`
+- **Media & State Contract:**
+  - Each `GalleryImage` provides **either** `src` (`media:<alias>`, tokenless `/media/<artifact_id>/<media_id>`, `med_<id>`, or raster `data:image/...;base64,...`) **or** `crop` (`{ alias, col, row, cols, rows }`) — never both and never external `http(s)` URLs or persisted `?mt=` tokens.
+  - Queued review decisions are stored under `state_key` (default `"decisions"`) while preserving sibling artifact state keys, and submitted via `submit_action` (default `"gallery_review_submit"`) as `{ "decisions": [{ "item_id", "decision", "views", "note", ...submit_meta }] }`.
+  - Per-item `actions: null` (omitted) inherits `spec.actions`; `actions: []` hides review controls for that item.
+- **UI & Lightbox:** 3-column mobile thumbnail grid, search (with `-term` exclusions) + configurable `filter_groups` + `My Picks` + `Hidden / Skipped`, detail inspector modal with per-item drafts, debounced note saving, and `requires_views` checkboxes, slim sticky Submit bar locked during host confirmation, and a custom lightbox with tap/pinch zoom (`1x..4x`), smooth 1-finger pan, and an edge-to-edge `100vw × 100dvh` 4-corner expand toggle (filling the full iframe viewport inside host chrome).
+
 ## Push Modes: `explicit_submit` vs `debounced_live`
 
 | Mode | When to use | Agent wake trigger |

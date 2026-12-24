@@ -1,0 +1,1920 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title><!--LA_RG_TITLE--></title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  :root { --rg-cols-mobile: 3; }
+  body {
+    margin: 0;
+    padding: 0.75rem 0.75rem calc(5.5rem + env(safe-area-inset-bottom, 0px));
+    min-height: 100dvh;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--la-bg, #0f1117);
+    color: var(--la-text, #eef1f7);
+    line-height: 1.35;
+  }
+  .rg-wrap { max-width: 1360px; margin: 0 auto; }
+  .rg-header {
+    display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; align-items: baseline;
+    padding-bottom: 10px; border-bottom: 1px solid var(--la-border, #2c3345); margin-bottom: 10px;
+  }
+  .rg-header h1 { margin: 0; font-size: 1.18rem; }
+  .rg-sub { color: var(--la-text-muted, #9aa4b8); font-size: 0.8rem; }
+  .rg-reply {
+    margin-bottom: 10px; padding: 9px 12px; border-radius: 9px;
+    background: color-mix(in srgb, var(--la-success, #34d399) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--la-success, #34d399) 45%, transparent);
+    font-size: 0.84rem; display: none;
+  }
+  .rg-reply.is-error {
+    background: color-mix(in srgb, var(--la-danger, #f87171) 14%, transparent);
+    border-color: color-mix(in srgb, var(--la-danger, #f87171) 50%, transparent);
+  }
+  .rg-reply.is-info {
+    background: color-mix(in srgb, var(--la-accent, #5b9dff) 14%, transparent);
+    border-color: color-mix(in srgb, var(--la-accent, #5b9dff) 45%, transparent);
+  }
+  .rg-stats { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .rg-stat {
+    background: var(--la-surface, #171a23); border: 1px solid var(--la-border, #2c3345);
+    border-radius: 9px; padding: 5px 10px; font-size: 0.78rem;
+  }
+  .rg-stat b { color: var(--la-accent, #5b9dff); }
+  .rg-pager {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0;
+    padding: 8px 10px; border-radius: 10px;
+    background: var(--la-surface, #171a23); border: 1px solid var(--la-border, #2c3345); font-size: 0.78rem;
+  }
+  .rg-pg-lbl { font-weight: 700; color: var(--la-text-muted, #9aa4b8); }
+  .rg-pg-pill {
+    display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; border-radius: 999px;
+    border: 1px solid var(--la-border, #2c3345); background: var(--la-surface-2, #1f2430);
+    color: var(--la-text, #eef1f7); text-decoration: none; font-weight: 600; font-size: 0.8rem;
+  }
+  .rg-pg-pill.active {
+    background: var(--la-accent, #5b9dff); border-color: var(--la-accent, #5b9dff);
+    color: var(--la-accent-text, #081224);
+  }
+  .rg-pg-hint { margin-left: auto; color: var(--la-text-muted, #9aa4b8); font-size: 0.74rem; }
+  .rg-filters { display: flex; flex-direction: column; gap: 7px; margin-bottom: 12px; }
+  input.rg-search[type="search"] {
+    width: 100%; min-height: 44px; font-size: 16px; padding: 8px 12px; border-radius: 9px;
+    border: 1px solid var(--la-border, #2c3345); background: var(--la-surface, #171a23);
+    color: var(--la-text, #eef1f7);
+  }
+  .rg-frow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .rg-frow-lbl { font-size: 0.72rem; font-weight: 700; color: var(--la-text-muted, #9aa4b8); margin-right: 2px; }
+  button.rg-fbtn {
+    min-height: 40px; padding: 0 11px; border-radius: 999px;
+    border: 1px solid var(--la-border, #2c3345); background: var(--la-surface, #171a23);
+    color: var(--la-text, #eef1f7); cursor: pointer; font-weight: 600; font-size: 0.78rem;
+  }
+  button.rg-fbtn.active,
+  button.rg-fbtn.active:hover:not(:disabled) {
+    background: var(--la-accent, #5b9dff); border-color: var(--la-accent, #5b9dff);
+    color: var(--la-accent-text, #081224);
+  }
+  .rg-grid { display: grid; grid-template-columns: repeat(var(--rg-cols-mobile, 3), minmax(0, 1fr)); gap: 8px; }
+  @media (min-width: 640px) {
+    .rg-grid { grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; }
+  }
+  button.rg-card {
+    appearance: none; text-align: left; font: inherit; color: inherit; padding: 0; min-height: 0;
+    background: var(--la-surface, #171a23); border: 1px solid var(--la-border, #2c3345);
+    border-radius: 10px; overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
+    align-items: stretch; justify-content: flex-start; gap: 0;
+    transition: transform 0.12s ease, border-color 0.12s ease;
+  }
+  button.rg-card:hover:not(:disabled) { transform: translateY(-2px); border-color: var(--la-accent, #5b9dff); }
+  button.rg-card.st-ok { border-color: color-mix(in srgb, var(--la-success, #34d399) 65%, transparent); }
+  button.rg-card.st-warn { border-color: color-mix(in srgb, var(--la-warning, #fbbf24) 60%, transparent); }
+  button.rg-card.st-bad { border-color: color-mix(in srgb, var(--la-danger, #f87171) 55%, transparent); }
+  button.rg-card.has-pick { box-shadow: 0 0 0 2px var(--la-accent, #5b9dff); }
+  .rg-thumb {
+    position: relative; width: 100%; aspect-ratio: var(--rg-thumb-ar, 0.75);
+    background: var(--la-surface-2, #1f2430); overflow: hidden;
+  }
+  .rg-thumb img.rg-crop-img { position: absolute; max-width: none; height: auto; display: block; pointer-events: none; }
+  .rg-thumb img.rg-direct-img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+  .rg-id-tag {
+    position: absolute; top: 4px; left: 4px; font-family: ui-monospace, monospace;
+    font-size: 0.65rem; font-weight: 800; padding: 1px 5px; border-radius: 5px;
+    background: rgba(13, 16, 23, 0.88); color: #93c5fd;
+  }
+  .rg-sub-tag {
+    position: absolute; top: 22px; left: 4px; font-size: 0.58rem; font-weight: 800;
+    padding: 1px 5px; border-radius: 5px; background: #7e22ce;
+    color: #fff; text-transform: uppercase;
+  }
+  .rg-cnt-tag {
+    position: absolute; top: 4px; right: 4px; font-size: 0.64rem; font-weight: 700;
+    padding: 1px 5px; border-radius: 5px; background: rgba(13, 16, 23, 0.88); color: #e2e8f0;
+  }
+  .rg-st-dot {
+    position: absolute; bottom: 4px; left: 4px; font-size: 0.6rem; font-weight: 800;
+    text-transform: uppercase; padding: 1px 5px; border-radius: 999px;
+  }
+  .rg-st-dot.st-ok, .rg-badge.st-ok { background: #15803d; color: #fff; }
+  .rg-st-dot.st-warn, .rg-badge.st-warn { background: #b45309; color: #fff; }
+  .rg-st-dot.st-bad, .rg-badge.st-bad { background: #b91c1c; color: #fff; }
+  .rg-st-dot.st-neutral, .rg-badge.st-neutral { background: #334155; color: #f8fafc; }
+  .rg-badge.st-accent { background: #7e22ce; color: #fff; }
+  .rg-pick-tag {
+    display: none; position: absolute; bottom: 4px; right: 4px; font-size: 0.58rem; font-weight: 800;
+    padding: 1px 5px; border-radius: 999px; text-transform: uppercase; color: #fff;
+  }
+  .rg-pick-tag.show { display: inline-block; }
+  .rg-pick-tag.tone-success { background: #15803d; }
+  .rg-pick-tag.tone-primary { background: #1d4ed8; }
+  .rg-pick-tag.tone-warning { background: #b45309; }
+  .rg-pick-tag.tone-accent { background: #7e22ce; }
+  .rg-pick-tag.tone-danger { background: #b91c1c; }
+  .rg-pick-tag.tone-neutral { background: #475569; }
+  .rg-card-body { padding: 6px 7px; display: flex; flex-direction: column; gap: 2px; }
+  .rg-ctitle {
+    font-size: 0.72rem; font-weight: 650; display: -webkit-box;
+    -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .rg-cmeta { display: flex; justify-content: space-between; gap: 4px; font-size: 0.65rem; color: var(--la-text-muted, #9aa4b8); }
+  .rg-cmeta b { color: var(--la-text, #eef1f7); }
+  .rg-empty { padding: 24px; text-align: center; color: var(--la-text-muted, #9aa4b8); grid-column: 1 / -1; }
+  .rg-hidden-ref { display: none; }
+
+  /* Detail Inspector Modal */
+  .rg-modal-backdrop {
+    position: fixed; inset: 0; background: rgba(5, 8, 14, 0.86); z-index: 900;
+    display: none; align-items: flex-start; justify-content: center;
+    overflow-y: auto; overscroll-behavior: contain;
+    padding: 10px 8px calc(28px + env(safe-area-inset-bottom, 0px));
+  }
+  .rg-modal-backdrop.open { display: flex; }
+  .rg-modal {
+    width: 100%; max-width: 1040px; background: var(--la-surface, #171a23);
+    border: 1px solid var(--la-border, #2c3345); border-radius: 14px; padding: 14px; position: relative;
+  }
+  button.rg-m-close {
+    position: sticky; top: 0; float: right; min-width: 44px; min-height: 44px; padding: 0;
+    border-radius: 999px; border: 1px solid var(--la-border, #2c3345);
+    background: var(--la-surface-2, #1f2430); color: var(--la-text, #eef1f7);
+    font-size: 1.25rem; font-weight: 700; cursor: pointer; z-index: 3;
+  }
+  .rg-m-head { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; padding-right: 48px; }
+  .rg-m-id { font-family: ui-monospace, monospace; font-weight: 800; color: var(--la-accent, #5b9dff); font-size: 1rem; }
+  .rg-badge { font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; text-transform: uppercase; }
+  .rg-pill {
+    font-size: 0.72rem; padding: 2px 7px; border-radius: 999px;
+    background: var(--la-surface-2, #1f2430); color: var(--la-text-muted, #9aa4b8);
+    border: 1px solid var(--la-border, #2c3345);
+  }
+  .rg-m-title { margin: 8px 0 6px; font-size: 1.02rem; }
+  .rg-m-metrics { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.82rem; color: var(--la-text-muted, #9aa4b8); margin-bottom: 12px; }
+  .rg-m-metrics b { color: var(--la-text, #eef1f7); }
+  .rg-m-sec {
+    font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--la-accent, #5b9dff); margin: 12px 0 8px;
+  }
+  .rg-m-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; }
+  .rg-m-tile {
+    margin: 0; background: var(--la-surface-2, #1f2430);
+    border: 1px solid color-mix(in srgb, var(--la-accent, #5b9dff) 45%, transparent);
+    border-radius: 10px; overflow: hidden;
+  }
+  .rg-m-lbl {
+    display: flex; justify-content: space-between; align-items: center; padding: 6px 9px;
+    font-size: 0.74rem; font-weight: 700; color: var(--la-accent, #5b9dff);
+    background: color-mix(in srgb, var(--la-text, #eef1f7) 4%, transparent);
+  }
+  .rg-dims { font-family: ui-monospace, monospace; font-weight: 500; font-size: 0.68rem; color: var(--la-text-muted, #9aa4b8); }
+  .rg-tile-crop {
+    position: relative; width: 100%; aspect-ratio: var(--rg-tile-ar, 0.6667);
+    overflow: hidden; background: var(--la-bg, #0f1117); cursor: zoom-in;
+  }
+  .rg-tile-crop img.rg-crop-img { position: absolute; max-width: none; height: auto; display: block; pointer-events: none; }
+  .rg-tile-crop img.rg-direct-img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+  .rg-src-wrap { width: 180px; max-width: 100%; border-radius: 9px; overflow: hidden; border: 1px solid var(--la-border, #2c3345); }
+  .rg-m-note {
+    margin-top: 12px; font-size: 0.82rem; color: var(--la-text-muted, #9aa4b8);
+    background: var(--la-surface-2, #1f2430); padding: 9px 11px; border-radius: 9px;
+    white-space: pre-wrap;
+  }
+
+  /* Review Action Panel */
+  .rg-rev-box {
+    margin-top: 14px; padding: 12px; border-radius: 11px;
+    background: var(--la-surface-2, #1f2430); border: 1px solid var(--la-border, #2c3345);
+  }
+  .rg-rev-status { font-size: 0.82rem; font-weight: 700; margin-bottom: 8px; color: var(--la-accent, #5b9dff); }
+  .rg-rev-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  button.rg-rbtn {
+    min-height: 44px; padding: 0 14px; border-radius: 9px; border: 1px solid transparent;
+    font-weight: 700; font-size: 0.86rem; cursor: pointer; color: #fff;
+  }
+  button.rg-rbtn:hover:not(:disabled) { filter: brightness(1.08); border-color: rgba(255, 255, 255, 0.35); }
+  button.rg-rbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.rg-rbtn.tone-success { background: #15803d; }
+  button.rg-rbtn.tone-primary { background: #1d4ed8; }
+  button.rg-rbtn.tone-warning { background: #b45309; }
+  button.rg-rbtn.tone-accent { background: #7e22ce; }
+  button.rg-rbtn.tone-danger { background: #b91c1c; }
+  button.rg-rbtn.tone-neutral,
+  button.rg-rbtn.tone-neutral:hover:not(:disabled) {
+    background: transparent; border-color: var(--la-border, #2c3345); color: var(--la-text, #eef1f7);
+  }
+  .rg-v-checks { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+  .rg-v-chk {
+    display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 11px;
+    border-radius: 8px; background: var(--la-bg, #0f1117); border: 1px solid var(--la-border, #2c3345);
+    font-size: 0.82rem; cursor: pointer;
+  }
+  .rg-v-chk input { width: auto; min-height: 0; margin: 0; }
+  .rg-note-lbl { display: block; font-size: 0.78rem; font-weight: 700; color: var(--la-text-muted, #9aa4b8); margin: 10px 0 5px; }
+  textarea.rg-note-in {
+    width: 100%; min-height: 76px; padding: 9px 11px; font-size: 16px; font-family: inherit;
+    line-height: 1.4; resize: vertical; border-radius: 8px;
+    border: 1px solid var(--la-border, #2c3345); background: var(--la-bg, #0f1117);
+    color: var(--la-text, #eef1f7);
+  }
+
+  /* Slim responsive sticky Submit Bar */
+  .rg-submit-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 850;
+    background: color-mix(in srgb, var(--la-surface, #171a23) 96%, transparent);
+    backdrop-filter: blur(8px); border-top: 1px solid var(--la-border, #2c3345);
+    padding: 6px max(10px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+    display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .rg-submit-bar.show { display: flex; }
+  .rg-sb-txt { font-size: 0.8rem; font-weight: 700; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rg-sb-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+  button.rg-sb-go {
+    min-height: 44px; padding: 0 14px; border-radius: 8px; border: 0;
+    background: #15803d; color: #fff; font-weight: 800; font-size: 0.84rem; cursor: pointer;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  button.rg-sb-go:hover:not(:disabled) { background: #166534; border-color: transparent; }
+  button.rg-sb-clear {
+    min-height: 44px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid var(--la-border, #2c3345); background: transparent;
+    color: var(--la-text, #eef1f7); font-weight: 650; font-size: 0.8rem; cursor: pointer; white-space: nowrap;
+  }
+
+  /* Custom Lightbox: Tap/Pinch Zoom + 1-Finger Pan + Edge-to-Edge 4-Corner Expand */
+  .rg-lb-backdrop {
+    position: fixed; inset: 0; z-index: 1000; background: rgba(2, 6, 14, 0.96);
+    display: none; flex-direction: column; align-items: center; justify-content: center;
+    overscroll-behavior: contain;
+    padding: 10px 8px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .rg-lb-backdrop.open { display: flex; }
+  .rg-lb-backdrop.la-lb-big { padding: 0; }
+  .rg-lb-top {
+    width: 100%; max-width: 960px; display: flex; justify-content: space-between;
+    align-items: center; gap: 8px; margin-bottom: 8px;
+  }
+  .rg-lb-backdrop.la-lb-big .rg-lb-top {
+    position: fixed;
+    top: calc(6px + env(safe-area-inset-top, 0px));
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
+    max-width: none; margin: 0; z-index: 12; pointer-events: none;
+  }
+  .rg-lb-backdrop.la-lb-big .rg-lb-cap {
+    background: rgba(2, 6, 14, 0.72); padding: 4px 9px; border-radius: 8px; backdrop-filter: blur(4px);
+  }
+  .rg-lb-top-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; pointer-events: auto; }
+  .rg-lb-cap { font-size: 0.86rem; font-weight: 700; color: #e2e8f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button.rg-lb-btn {
+    min-width: 44px; min-height: 44px; padding: 0 11px; border-radius: 999px;
+    border: 1px solid #475569; background: rgba(30, 41, 59, 0.9); color: #f8fafc;
+    font-weight: 700; font-size: 0.92rem; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; backdrop-filter: blur(4px);
+  }
+  button.rg-lb-btn.active,
+  button.rg-lb-btn.active:hover:not(:disabled) {
+    border-color: #60a5fa; background: rgba(29, 78, 216, 0.85); color: #fff;
+  }
+  .rg-lb-ico.hidden { display: none; }
+  .rg-lb-stage {
+    position: relative; overflow: hidden; border-radius: 10px; background: #141822;
+    border: 1px solid #334155; touch-action: none; user-select: none; cursor: zoom-in;
+    width: min(94vw, calc(74dvh * var(--la-rg-ar, 0.6667)));
+    aspect-ratio: var(--la-rg-ar, 0.6667);
+  }
+  .rg-lb-stage.is-zoomed { cursor: grab; }
+  .rg-lb-stage.is-dragging { cursor: grabbing; }
+  .rg-lb-zoom-layer {
+    width: 100%; height: 100%; position: relative; transform-origin: 50% 50%; will-change: transform;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .rg-lb-crop { width: 100%; height: 100%; position: relative; overflow: hidden; flex-shrink: 0; }
+  .rg-lb-crop img.rg-crop-img { position: absolute; max-width: none; height: auto; display: block; pointer-events: none; }
+  .rg-lb-crop img.rg-direct-img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+  .rg-lb-backdrop.la-lb-big .rg-lb-stage {
+    width: 100vw; height: 100dvh; aspect-ratio: auto; border: 0; border-radius: 0; background: #02060e;
+  }
+  .rg-lb-backdrop.la-lb-big .rg-lb-crop {
+    width: min(100vw, calc(100dvh * var(--la-rg-ar, 0.6667)));
+    height: auto;
+    aspect-ratio: var(--la-rg-ar, 0.6667);
+  }
+  .rg-lb-backdrop.la-lb-big .rg-lb-hint { display: none; }
+  .rg-lb-backdrop.la-lb-big .rg-lb-nav {
+    position: fixed;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
+    margin: 0; z-index: 12; gap: 6px; pointer-events: none;
+  }
+  .rg-lb-backdrop.la-lb-big .rg-lb-nav .rg-lb-btn {
+    pointer-events: auto; background: rgba(15, 23, 42, 0.8);
+  }
+  .rg-lb-nav { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 10px; align-items: center; }
+  .rg-lb-zoom-pill { min-width: 54px; text-align: center; font-family: ui-monospace, monospace; font-size: 0.82rem; font-weight: 700; color: #93c5fd; }
+  .rg-lb-hint { font-size: 0.72rem; color: #94a3b8; margin-top: 6px; text-align: center; }
+</style>
+</head>
+<body>
+<!--LA_RG_REFS-->
+<div class="rg-wrap" id="rg-app">
+  <header class="rg-header">
+    <div>
+      <h1 id="rg-title"></h1>
+      <div class="rg-sub" id="rg-subtitle"></div>
+    </div>
+    <div class="rg-sub" id="rg-vis-count"></div>
+  </header>
+  <div id="rg-agent-reply" class="rg-reply" role="status" aria-live="polite"></div>
+  <div id="rg-stats" class="rg-stats"></div>
+  <nav id="rg-pager-top" class="rg-pager" aria-label="Gallery Pages" style="display:none"></nav>
+  <div class="rg-filters" id="rg-filters">
+    <input id="rg-search" class="rg-search" type="search" autocomplete="off" aria-label="Search gallery items">
+    <div id="rg-filter-rows"></div>
+  </div>
+  <section class="rg-grid" id="rg-grid"></section>
+  <nav id="rg-pager-bottom" class="rg-pager" aria-label="Gallery Pages" style="display:none"></nav>
+</div>
+
+<div class="rg-submit-bar" id="rg-submit-bar">
+  <div class="rg-sb-txt" id="rg-sb-txt">0 decisions queued</div>
+  <div class="rg-sb-actions">
+    <button type="button" class="rg-sb-clear" id="rg-sb-clear"></button>
+    <button type="button" class="rg-sb-go" id="rg-sb-go"></button>
+  </div>
+</div>
+
+<div class="rg-modal-backdrop" id="rg-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rg-modal-heading">
+  <div class="rg-modal">
+    <button type="button" class="rg-m-close" id="rg-modal-close" aria-label="Close detail view">&times;</button>
+    <div id="rg-modal-content"></div>
+  </div>
+</div>
+
+<div class="rg-lb-backdrop" id="rg-lb-backdrop" role="dialog" aria-modal="true" aria-label="Image viewer">
+  <div class="rg-lb-top">
+    <div class="rg-lb-cap" id="rg-lb-cap"></div>
+    <div class="rg-lb-top-actions">
+      <button type="button" class="rg-lb-btn" id="rg-lb-expand" aria-label="Toggle expanded viewer" aria-pressed="false" title="Expand viewer">
+        <svg id="rg-lb-ico-expand" class="rg-lb-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+        <svg id="rg-lb-ico-shrink" class="rg-lb-ico hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h3a2 2 0 0 0 2-2V3"/><path d="M16 3v3a2 2 0 0 0 2 2h3"/><path d="M8 21v-3a2 2 0 0 0-2-2H3"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/></svg>
+      </button>
+      <button type="button" class="rg-lb-btn" id="rg-lb-close" aria-label="Close image viewer">&times;</button>
+    </div>
+  </div>
+  <div class="rg-lb-stage" id="rg-lb-stage">
+    <div class="rg-lb-zoom-layer" id="rg-lb-zoom-layer">
+      <div class="rg-lb-crop" id="rg-lb-crop"><img id="rg-lb-img" alt="" data-no-lightbox></div>
+    </div>
+  </div>
+  <div class="rg-lb-nav">
+    <button type="button" class="rg-lb-btn" id="rg-lb-prev" aria-label="Previous image">&lsaquo; Prev</button>
+    <button type="button" class="rg-lb-btn" id="rg-lb-zout" aria-label="Zoom out">&minus;</button>
+    <button type="button" class="rg-lb-btn rg-lb-zoom-pill" id="rg-lb-zreset" title="Toggle zoom">1.0&times;</button>
+    <button type="button" class="rg-lb-btn" id="rg-lb-zin" aria-label="Zoom in">+</button>
+    <button type="button" class="rg-lb-btn" id="rg-lb-next" aria-label="Next image">Next &rsaquo;</button>
+  </div>
+  <div class="rg-lb-hint" id="rg-lb-hint"><span id="rg-lb-idx">1 / 1</span> &middot; Tap or pinch to zoom &middot; Drag with 1 finger to pan when zoomed</div>
+</div>
+
+<script id="la-rg-data" type="application/json"><!--LA_RG_DATA--></script>
+<script>
+(function () {
+  "use strict";
+
+  var FORBIDDEN_KEYS = Object.create(null);
+  FORBIDDEN_KEYS["__proto__"] = true;
+  FORBIDDEN_KEYS["constructor"] = true;
+  FORBIDDEN_KEYS["prototype"] = true;
+
+  function makeMap() { return Object.create(null); }
+  function hasOwn(obj, key) { return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key); }
+  function isSafeKey(key) { return typeof key === "string" && key.length > 0 && !FORBIDDEN_KEYS[key]; }
+
+  var bridge = window.ArtifactBridge || null;
+  var hasBridgeSubmit = Boolean(bridge && typeof bridge.submit === "function");
+  var dataEl = document.getElementById("la-rg-data");
+  var SPEC = JSON.parse((dataEl && dataEl.textContent) || "{}");
+  var ITEMS = Array.isArray(SPEC.items) ? SPEC.items : [];
+  var ITEMS_BY_ID = makeMap();
+  ITEMS.forEach(function (it) {
+    var k = String(it && it.id !== undefined ? it.id : "");
+    if (isSafeKey(k)) ITEMS_BY_ID[k] = it;
+  });
+
+  var STATE_KEY = isSafeKey(SPEC.state_key) ? SPEC.state_key : "decisions";
+  var ENABLE_REVIEW = SPEC.enable_review !== false;
+  var ENABLE_NOTES = SPEC.enable_notes !== false;
+  var NOTES_MAX = Number(SPEC.notes_max_length) > 0 ? Number(SPEC.notes_max_length) : 600;
+  var DEFAULT_ACTIONS = Array.isArray(SPEC.actions) ? SPEC.actions : [];
+
+  if (Number(SPEC.mobile_columns) >= 1 && Number(SPEC.mobile_columns) <= 4) {
+    document.documentElement.style.setProperty("--rg-cols-mobile", String(SPEC.mobile_columns));
+  }
+
+  var appRoot = document.getElementById("rg-app");
+  var replyEl = document.getElementById("rg-agent-reply");
+
+  function showBanner(text, kind) {
+    if (!replyEl) return;
+    replyEl.textContent = String(text || "");
+    replyEl.className = "rg-reply" + (kind ? " is-" + kind : "");
+    replyEl.style.display = text ? "block" : "none";
+  }
+
+  function guardNoLightbox(img) {
+    if (img) img.setAttribute("data-no-lightbox", "");
+  }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function isSafeRenderUrl(url) {
+    if (typeof url !== "string") return false;
+    var s = url.trim();
+    if (!s || /[\x00-\x1f\x7f]/.test(s)) return false;
+    var low = s.toLowerCase();
+    if (low.indexOf("javascript:") === 0 || low.indexOf("vbscript:") === 0) return false;
+    if (low.indexOf("data:") === 0) {
+      return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(s);
+    }
+    if (low.indexOf("blob:") === 0) return true;
+    if (s.indexOf("/") === 0 && s.indexOf("//") !== 0) return true;
+    return /^https?:\/\/[^/\s]+/i.test(s);
+  }
+
+  function isSafeLinkUrl(url) {
+    if (typeof url !== "string") return false;
+    var s = url.trim();
+    if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return false;
+    if (s.indexOf("/") === 0 && s.indexOf("//") !== 0) return true;
+    return /^https?:\/\/[^/\s]+/i.test(s);
+  }
+
+  function extractCanonicalMediaPath(url) {
+    if (typeof url !== "string" || !url) return "";
+    var noQuery = url.split("?")[0].split("#")[0];
+    if (noQuery.indexOf("/media/") === 0) return noQuery;
+    var match = /^https?:\/\/[^/]+(\/media\/.+)$/i.exec(noQuery);
+    return match ? match[1] : "";
+  }
+
+  // Hidden media references whose src attributes are substituted & signed by local-artifacts.
+  var refImgByKey = makeMap();
+  document.querySelectorAll("img.rg-hidden-ref[data-ref-key]").forEach(function (img) {
+    guardNoLightbox(img);
+    var k = img.getAttribute("data-ref-key");
+    if (isSafeKey(k)) {
+      refImgByKey[k] = img;
+      var canon = extractCanonicalMediaPath(img.getAttribute("src") || "");
+      if (canon) img.setAttribute("data-rg-canon-path", canon);
+    }
+  });
+
+  function mediaRefKeyForSpec(imgSpec) {
+    if (!imgSpec) return "";
+    if (imgSpec.crop && imgSpec.crop.alias) return "alias:" + imgSpec.crop.alias;
+    if (imgSpec.media_alias) return "alias:" + imgSpec.media_alias;
+    if (typeof imgSpec.src === "string") {
+      if (imgSpec.src.indexOf("media:") === 0) return "alias:" + imgSpec.src.slice(6);
+      if (imgSpec.src.indexOf("/media/") === 0) return "path:" + imgSpec.src;
+      return imgSpec.src;
+    }
+    return "";
+  }
+
+  function signIfArtifactMedia(url) {
+    if (!url || !bridge || typeof bridge.mediaUrl !== "function") return url;
+    var isArtifactTarget =
+      url.indexOf("/media/") === 0 ||
+      url.indexOf("med_") === 0 ||
+      /^https?:\/\/[^/]+\/media\//i.test(url);
+    if (!isArtifactTarget) return url;
+    try {
+      var signed = bridge.mediaUrl(url);
+      if (signed && isSafeRenderUrl(signed)) return signed;
+    } catch (e) {}
+    return url;
+  }
+
+  function resolveMediaRef(refKey) {
+    if (typeof refKey !== "string" || !refKey) return "";
+    if (hasOwn(refImgByKey, refKey)) {
+      var raw = refImgByKey[refKey].getAttribute("src") || "";
+      if (!raw || raw.indexOf("media:") === 0) return "";
+      var signed = signIfArtifactMedia(raw);
+      return isSafeRenderUrl(signed) ? signed : "";
+    }
+    if (refKey.indexOf("path:") === 0) {
+      var p = signIfArtifactMedia(refKey.slice(5));
+      return isSafeRenderUrl(p) ? p : "";
+    }
+    if (refKey.indexOf("alias:") === 0) return "";
+    var direct = signIfArtifactMedia(refKey);
+    return isSafeRenderUrl(direct) ? direct : "";
+  }
+
+  function refreshRenderedMediaElements() {
+    document.querySelectorAll("img[data-rg-media-ref]").forEach(function (img) {
+      var key = img.getAttribute("data-rg-media-ref") || "";
+      if (!key) return;
+      var next = resolveMediaRef(key);
+      if (!next) {
+        img.removeAttribute("src");
+        return;
+      }
+      if (img.getAttribute("src") !== next) {
+        img.setAttribute("src", next);
+      }
+    });
+  }
+
+  function handleMediaSnapshot(mediaList) {
+    var bySrc = makeMap();
+    var byId = makeMap();
+    if (Array.isArray(mediaList)) {
+      mediaList.forEach(function (m) {
+        if (!m || typeof m.url !== "string" || !isSafeRenderUrl(m.url)) return;
+        if (typeof m.src === "string" && isSafeKey(m.src)) bySrc[m.src] = m.url;
+        if (typeof m.media_id === "string" && isSafeKey(m.media_id)) byId[m.media_id] = m.url;
+      });
+    }
+    Object.keys(refImgByKey).forEach(function (k) {
+      var img = refImgByKey[k];
+      var cur = img.getAttribute("src") || "";
+      var canon = img.getAttribute("data-rg-canon-path") || extractCanonicalMediaPath(cur);
+      if (canon) {
+        if (hasOwn(bySrc, canon)) {
+          img.setAttribute("src", bySrc[canon]);
+        } else {
+          img.removeAttribute("src");
+        }
+      } else if (hasOwn(byId, k)) {
+        img.setAttribute("src", byId[k]);
+      }
+    });
+    refreshRenderedMediaElements();
+  }
+
+  var tokenRefreshInFlight = null;
+  function attachTokenRetry(img) {
+    if (!img || img._rgRetryBound) return;
+    img._rgRetryBound = true;
+    img.addEventListener("error", function () {
+      if (!bridge || typeof bridge.refreshMediaToken !== "function") return;
+      if (img.getAttribute("data-rg-token-retried") === "1") return;
+      var key = img.getAttribute("data-rg-media-ref") || "";
+      if (!key) return;
+      img.setAttribute("data-rg-token-retried", "1");
+      if (!tokenRefreshInFlight) {
+        tokenRefreshInFlight = Promise.resolve()
+          .then(function () { return bridge.refreshMediaToken(); })
+          .catch(function () { return ""; })
+          .finally(function () { tokenRefreshInFlight = null; });
+      }
+      tokenRefreshInFlight.then(function () {
+        var next = resolveMediaRef(key);
+        if (next && img.getAttribute("src") !== next) {
+          img.setAttribute("src", next);
+        }
+      });
+    });
+  }
+
+  function parseAspectRatio(imgSpec, fallback) {
+    if (imgSpec && typeof imgSpec.aspect_value === "number" && isFinite(imgSpec.aspect_value) && imgSpec.aspect_value > 0.05 && imgSpec.aspect_value < 20) {
+      return imgSpec.aspect_value;
+    }
+    var raw = imgSpec ? imgSpec.aspect_ratio : "";
+    if (typeof raw === "string" && raw.trim()) {
+      var parts = raw.split("/");
+      if (parts.length === 2) {
+        var a = parseFloat(parts[0]);
+        var b = parseFloat(parts[1]);
+        if (isFinite(a) && isFinite(b) && a > 0 && b > 0) {
+          var v = a / b;
+          if (v > 0.05 && v < 20) return v;
+        }
+      } else {
+        var num = parseFloat(raw);
+        if (isFinite(num) && num > 0.05 && num < 20) return num;
+      }
+    }
+    return fallback;
+  }
+
+  function computeEffectiveAspect(imgSpec, natW, natH) {
+    if (!natW || !natH || natW <= 0 || natH <= 0) return null;
+    var ratio = (imgSpec && imgSpec.crop)
+      ? (natW / imgSpec.crop.cols) / (natH / imgSpec.crop.rows)
+      : (natW / natH);
+    return (isFinite(ratio) && ratio > 0.05 && ratio < 20) ? ratio : null;
+  }
+
+  function bindAutoAspect(img, imgSpec, container, cssVarName, onUpdate) {
+    if (!img || !imgSpec || imgSpec.aspect_value || imgSpec.aspect_ratio) return;
+    function sync() {
+      var ar = computeEffectiveAspect(imgSpec, img.naturalWidth, img.naturalHeight);
+      if (ar && container) {
+        container.style.setProperty(cssVarName, String(ar));
+        if (typeof onUpdate === "function") onUpdate();
+      }
+    }
+    img.addEventListener("load", sync);
+    if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) sync();
+  }
+
+  function applyImageSpec(img, imgSpec, opts) {
+    guardNoLightbox(img);
+    attachTokenRetry(img);
+    img.removeAttribute("data-rg-token-retried");
+    img.style.width = "";
+    img.style.height = "";
+    img.style.left = "";
+    img.style.top = "";
+    var refKey = mediaRefKeyForSpec(imgSpec);
+    if (refKey) img.setAttribute("data-rg-media-ref", refKey);
+    else img.removeAttribute("data-rg-media-ref");
+    var resolved = resolveMediaRef(refKey);
+    if (imgSpec && imgSpec.crop) {
+      var c = imgSpec.crop;
+      img.className = "rg-crop-img";
+      if (resolved) img.setAttribute("src", resolved);
+      else img.removeAttribute("src");
+      img.style.width = (c.cols * 100) + "%";
+      img.style.height = (c.rows * 100) + "%";
+      img.style.left = (-c.col * 100) + "%";
+      img.style.top = (-c.row * 100) + "%";
+    } else {
+      img.className = "rg-direct-img";
+      if (resolved) img.setAttribute("src", resolved);
+      else img.removeAttribute("src");
+    }
+    if (opts && opts.container && opts.cssVar) {
+      bindAutoAspect(img, imgSpec, opts.container, opts.cssVar, opts.onUpdate);
+    }
+  }
+
+  // Action & View helpers
+  function itemActionsFor(item) {
+    if (item && Array.isArray(item.actions)) return item.actions;
+    return DEFAULT_ACTIONS;
+  }
+
+  function itemViewsFor(item) {
+    if (!item) return [];
+    return (Array.isArray(item.views) && item.views.length) ? item.views : (item.thumbnail ? [item.thumbnail] : []);
+  }
+
+  function resolvedViewKey(vw, idx) {
+    var k = (vw && vw.view_key) || (vw && vw.label && vw.label.trim()) || ("view_" + (idx + 1));
+    return String(k);
+  }
+
+  function validViewKeySetFor(item) {
+    var set = makeMap();
+    itemViewsFor(item).forEach(function (vw, idx) {
+      var vk = resolvedViewKey(vw, idx);
+      if (isSafeKey(vk)) set[vk] = true;
+    });
+    return set;
+  }
+
+  function findActionMeta(item, decisionId) {
+    var acts = itemActionsFor(item);
+    for (var i = 0; i < acts.length; i++) {
+      if (acts[i].id === decisionId) return acts[i];
+    }
+    return null;
+  }
+
+  function isActionDisabled(item, act) {
+    if (!item || !act) return true;
+    if (Array.isArray(item.disabled_actions) && item.disabled_actions.indexOf(act.id) !== -1) return true;
+    if (Array.isArray(act.disabled_when_statuses) && act.disabled_when_statuses.indexOf(item.status) !== -1) return true;
+    return false;
+  }
+
+  function buildDecisionRecord(item, decId, viewsList, noteText) {
+    var rec = {
+      item_id: item.id,
+      decision: decId,
+      views: Array.isArray(viewsList) ? viewsList.slice() : [],
+      note: typeof noteText === "string" ? noteText.trim().slice(0, NOTES_MAX) : ""
+    };
+    if (item.submit_meta && typeof item.submit_meta === "object" && !Array.isArray(item.submit_meta)) {
+      Object.keys(item.submit_meta).forEach(function (mk) {
+        if (isSafeKey(mk) && !hasOwn(rec, mk)) rec[mk] = item.submit_meta[mk];
+      });
+    }
+    return rec;
+  }
+
+  function normalizeDecisions(raw) {
+    var out = makeMap();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    ITEMS.forEach(function (item) {
+      var idStr = String(item.id);
+      if (!isSafeKey(idStr) || !hasOwn(raw, idStr)) return;
+      var entry = raw[idStr];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+      var decId = typeof entry.decision === "string" ? entry.decision : "";
+      if (!decId) return;
+      var act = findActionMeta(item, decId);
+      if (!act || isActionDisabled(item, act)) return;
+      var allowedViews = validViewKeySetFor(item);
+      var cleanViews = [];
+      if (Array.isArray(entry.views)) {
+        entry.views.forEach(function (vk) {
+          var s = String(vk);
+          if (hasOwn(allowedViews, s) && cleanViews.indexOf(s) === -1) cleanViews.push(s);
+        });
+      }
+      if (act.requires_views && !cleanViews.length) return;
+      var cleanNote = typeof entry.note === "string" ? entry.note : "";
+      out[idStr] = buildDecisionRecord(item, decId, cleanViews, cleanNote);
+    });
+    return out;
+  }
+
+  function serializeDecisionsPlain(decMap) {
+    var plain = {};
+    ITEMS.forEach(function (item) {
+      var idStr = String(item.id);
+      if (isSafeKey(idStr) && hasOwn(decMap, idStr) && decMap[idStr]) {
+        plain[idStr] = decMap[idStr];
+      }
+    });
+    return plain;
+  }
+
+  function collectActiveDecisionsList() {
+    var list = [];
+    ITEMS.forEach(function (item) {
+      var idStr = String(item.id);
+      if (isSafeKey(idStr) && hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision) {
+        list.push(decisions[idStr]);
+      }
+    });
+    return list;
+  }
+
+  function buildNextFullState(nextDecisionsMap) {
+    var base = {};
+    if (bridge && typeof bridge.getState === "function") {
+      var cur = bridge.getState();
+      if (cur && typeof cur === "object" && !Array.isArray(cur)) {
+        Object.keys(cur).forEach(function (k) {
+          if (isSafeKey(k)) base[k] = cur[k];
+        });
+      }
+    }
+    base[STATE_KEY] = serializeDecisionsPlain(nextDecisionsMap);
+    return base;
+  }
+
+  // Mutable state
+  var decisions = makeMap();
+  var draftNotes = makeMap();
+  var draftViews = makeMap();
+  var isSubmitting = false;
+  var noteSaveTimer = null;
+  var activeModalCtx = null;
+
+  if (bridge && typeof bridge.getState === "function") {
+    var st0 = bridge.getState();
+    if (st0 && typeof st0 === "object" && hasOwn(st0, STATE_KEY)) {
+      decisions = normalizeDecisions(st0[STATE_KEY]);
+    }
+  }
+
+  // Header, stats, pager
+  document.getElementById("rg-title").textContent = SPEC.title || "Review Gallery";
+  document.getElementById("rg-subtitle").textContent = SPEC.subtitle || "";
+  document.getElementById("rg-search").placeholder = SPEC.search_placeholder || "Search...";
+  document.getElementById("rg-sb-clear").textContent = SPEC.clear_button_label || "Clear All";
+  document.getElementById("rg-sb-go").textContent = SPEC.submit_button_label || "Submit Decisions";
+
+  var statsEl = document.getElementById("rg-stats");
+  if (Array.isArray(SPEC.stats) && SPEC.stats.length) {
+    SPEC.stats.forEach(function (st) {
+      var chip = el("div", "rg-stat");
+      chip.appendChild(document.createTextNode((st.label || "") + ": "));
+      chip.appendChild(el("b", "", st.value));
+      statsEl.appendChild(chip);
+    });
+  } else {
+    statsEl.style.display = "none";
+  }
+
+  function buildPager(container) {
+    var links = Array.isArray(SPEC.page_links) ? SPEC.page_links : [];
+    if (!links.length) return;
+    container.style.display = "flex";
+    container.appendChild(el("span", "rg-pg-lbl", "Pages:"));
+    links.forEach(function (lnk) {
+      if (lnk.active || !lnk.url || !isSafeLinkUrl(lnk.url)) {
+        container.appendChild(el("span", "rg-pg-pill" + (lnk.active ? " active" : ""), lnk.label || ""));
+      } else {
+        var a = el("a", "rg-pg-pill", lnk.label || "");
+        a.href = lnk.url;
+        a.rel = "noopener noreferrer";
+        a.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(lnk.url).then(function () {
+              if (bridge && bridge.notify) bridge.notify("Link copied to clipboard.", "info");
+            }).catch(function () {
+              if (bridge && bridge.notify) bridge.notify("URL: " + lnk.url, "info");
+            });
+          } else if (bridge && bridge.notify) {
+            bridge.notify("URL: " + lnk.url, "info");
+          }
+        });
+        container.appendChild(a);
+      }
+    });
+    if (SPEC.page_hint) container.appendChild(el("span", "rg-pg-hint", SPEC.page_hint));
+  }
+  buildPager(document.getElementById("rg-pager-top"));
+  buildPager(document.getElementById("rg-pager-bottom"));
+
+  // Filter state (null means unrestricted so literal "ALL" works as an option value)
+  var activeViewMode = "ACTIVE";
+  var activeFacets = makeMap();
+  var filterRowsRoot = document.getElementById("rg-filter-rows");
+  var facetOptionRefs = [];
+  var pickedCountSpan = null;
+  var activeItemsCount = ITEMS.filter(function (it) { return !it.hidden; }).length;
+  var hiddenItemsCount = ITEMS.length - activeItemsCount;
+
+  function itemInMode(item) {
+    var idStr = String(item.id);
+    if (activeViewMode === "HIDDEN") return Boolean(item.hidden);
+    if (activeViewMode === "PICKED") return Boolean(hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision);
+    return !item.hidden;
+  }
+
+  function itemMatchesFacet(item, key, selectedVal) {
+    if (selectedVal === null || selectedVal === undefined) return true;
+    if (!item.filters || !hasOwn(item.filters, key)) return false;
+    var fv = item.filters[key];
+    if (Array.isArray(fv)) return fv.indexOf(selectedVal) !== -1;
+    return String(fv === undefined || fv === null ? "" : fv) === selectedVal;
+  }
+
+  function refreshFacetOptionCounts() {
+    facetOptionRefs.forEach(function (ref) {
+      if (ref.explicitCount) return;
+      var cnt = 0;
+      ITEMS.forEach(function (item) {
+        if (itemInMode(item) && itemMatchesFacet(item, ref.groupKey, ref.value)) cnt += 1;
+      });
+      ref.button.textContent = ref.label + " (" + cnt + ")";
+    });
+  }
+
+  function setPressedInRow(row, activeBtn) {
+    row.querySelectorAll(".rg-fbtn").forEach(function (b) {
+      var isAct = b === activeBtn;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-pressed", isAct ? "true" : "false");
+    });
+  }
+
+  function buildFilterUI() {
+    filterRowsRoot.textContent = "";
+    facetOptionRefs = [];
+    var showPicks = ENABLE_REVIEW && SPEC.show_picks_filter !== false;
+    var showHidden = SPEC.enable_hidden_filter !== false && hiddenItemsCount > 0;
+    if (showPicks || showHidden) {
+      var modeRow = el("div", "rg-frow");
+      var bActive = el("button", "rg-fbtn active", "Active (" + activeItemsCount + ")");
+      bActive.type = "button";
+      bActive.setAttribute("aria-pressed", "true");
+      bActive.setAttribute("data-mode", "ACTIVE");
+      modeRow.appendChild(bActive);
+
+      if (showPicks) {
+        var bPick = el("button", "rg-fbtn");
+        bPick.type = "button";
+        bPick.setAttribute("aria-pressed", "false");
+        bPick.setAttribute("data-mode", "PICKED");
+        bPick.appendChild(document.createTextNode("My Picks ("));
+        pickedCountSpan = el("span", "", "0");
+        bPick.appendChild(pickedCountSpan);
+        bPick.appendChild(document.createTextNode(")"));
+        modeRow.appendChild(bPick);
+      }
+      if (showHidden) {
+        var bHid = el("button", "rg-fbtn", (SPEC.hidden_filter_label || "Hidden / Skipped") + " (" + hiddenItemsCount + ")");
+        bHid.type = "button";
+        bHid.setAttribute("aria-pressed", "false");
+        bHid.setAttribute("data-mode", "HIDDEN");
+        modeRow.appendChild(bHid);
+      }
+      modeRow.querySelectorAll(".rg-fbtn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          setPressedInRow(modeRow, btn);
+          activeViewMode = btn.getAttribute("data-mode") || "ACTIVE";
+          refreshFacetOptionCounts();
+          applyFilters();
+        });
+      });
+      filterRowsRoot.appendChild(modeRow);
+    }
+
+    var groups = Array.isArray(SPEC.filter_groups) ? SPEC.filter_groups : [];
+    groups.forEach(function (grp) {
+      if (!grp || !isSafeKey(grp.key)) return;
+      activeFacets[grp.key] = null;
+      var row = el("div", "rg-frow");
+      row.style.marginTop = "6px";
+      if (grp.label) row.appendChild(el("span", "rg-frow-lbl", grp.label + ":"));
+
+      var allBtn = el("button", "rg-fbtn active", grp.all_label || "All");
+      allBtn.type = "button";
+      allBtn.setAttribute("aria-pressed", "true");
+      allBtn.addEventListener("click", function () {
+        setPressedInRow(row, allBtn);
+        activeFacets[grp.key] = null;
+        applyFilters();
+      });
+      row.appendChild(allBtn);
+
+      var opts = Array.isArray(grp.options) ? grp.options : [];
+      opts.forEach(function (opt) {
+        var optVal = String(opt.value);
+        var optLabel = String(opt.label || optVal);
+        var txt = (opt.count !== null && opt.count !== undefined) ? (optLabel + " (" + opt.count + ")") : optLabel;
+        var btn = el("button", "rg-fbtn", txt);
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", "false");
+        btn.addEventListener("click", function () {
+          setPressedInRow(row, btn);
+          activeFacets[grp.key] = optVal;
+          applyFilters();
+        });
+        facetOptionRefs.push({
+          groupKey: grp.key,
+          value: optVal,
+          label: optLabel,
+          explicitCount: Boolean(opt.explicit_count),
+          button: btn
+        });
+        row.appendChild(btn);
+      });
+      filterRowsRoot.appendChild(row);
+    });
+  }
+
+  // Cards
+  var gridEl = document.getElementById("rg-grid");
+  var cardById = makeMap();
+  var emptyEl = el("div", "rg-empty", SPEC.empty_message || "No items match the current filters.");
+
+  function buildCards() {
+    gridEl.textContent = "";
+    cardById = makeMap();
+    ITEMS.forEach(function (item) {
+      var idStr = String(item.id);
+      if (!isSafeKey(idStr)) return;
+      var tone = item.status_tone || "neutral";
+      var btn = el("button", "rg-card st-" + tone);
+      btn.type = "button";
+      btn.setAttribute("data-id", idStr);
+
+      var thumb = el("div", "rg-thumb");
+      var ar = parseAspectRatio(item.thumbnail, 0.75);
+      thumb.style.setProperty("--rg-thumb-ar", String(ar));
+      var img = document.createElement("img");
+      img.alt = item.title || idStr;
+      img.loading = "lazy";
+      applyImageSpec(img, item.thumbnail, { container: thumb, cssVar: "--rg-thumb-ar" });
+      thumb.appendChild(img);
+
+      if (item.display_id) thumb.appendChild(el("span", "rg-id-tag", item.display_id));
+      if (item.sub_badge) thumb.appendChild(el("span", "rg-sub-tag", item.sub_badge));
+      if (item.corner_badge) thumb.appendChild(el("span", "rg-cnt-tag", item.corner_badge));
+      if (item.status_badge || item.status) {
+        thumb.appendChild(el("span", "rg-st-dot st-" + tone, item.status_badge || item.status));
+      }
+      var pickTag = el("span", "rg-pick-tag");
+      pickTag.setAttribute("data-pick-for", idStr);
+      thumb.appendChild(pickTag);
+      btn.appendChild(thumb);
+
+      var body = el("div", "rg-card-body");
+      body.appendChild(el("div", "rg-ctitle", item.title || idStr));
+      if (item.subtitle_left || item.subtitle_right) {
+        var meta = el("div", "rg-cmeta");
+        meta.appendChild(el("span", "", item.subtitle_left || ""));
+        meta.appendChild(el("b", "", item.subtitle_right || ""));
+        body.appendChild(meta);
+      }
+      btn.appendChild(body);
+      btn.addEventListener("click", function () { openModal(idStr, btn); });
+
+      cardById[idStr] = btn;
+      gridEl.appendChild(btn);
+    });
+    gridEl.appendChild(emptyEl);
+  }
+
+  var searchEl = document.getElementById("rg-search");
+  var visCountEl = document.getElementById("rg-vis-count");
+  var submitBar = document.getElementById("rg-submit-bar");
+  var sbTxt = document.getElementById("rg-sb-txt");
+  var sbClear = document.getElementById("rg-sb-clear");
+  var sbGo = document.getElementById("rg-sb-go");
+
+  function updateCardPickBadge(item) {
+    var idStr = String(item.id);
+    var card = cardById[idStr];
+    if (!card) return false;
+    var pick = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+    var tag = card.querySelector("[data-pick-for]");
+    if (pick && pick.decision) {
+      card.classList.add("has-pick");
+      if (tag) {
+        var meta = findActionMeta(item, pick.decision);
+        var tone = (meta && meta.tone) ? meta.tone : "primary";
+        tag.className = "rg-pick-tag show tone-" + tone;
+        tag.textContent = (meta && meta.pick_badge) ? meta.pick_badge : pick.decision.slice(0, 6);
+      }
+      return true;
+    }
+    card.classList.remove("has-pick");
+    if (tag) {
+      tag.className = "rg-pick-tag";
+      tag.textContent = "";
+    }
+    return false;
+  }
+
+  function refreshPickUI() {
+    var count = 0;
+    ITEMS.forEach(function (item) {
+      if (updateCardPickBadge(item)) count += 1;
+    });
+    if (pickedCountSpan) pickedCountSpan.textContent = String(count);
+    sbTxt.textContent = isSubmitting
+      ? "Awaiting host confirmation..."
+      : (count + (count === 1 ? " decision queued" : " decisions queued"));
+    if (ENABLE_REVIEW && count > 0) submitBar.classList.add("show");
+    else submitBar.classList.remove("show");
+    sbGo.disabled = isSubmitting || !hasBridgeSubmit || count === 0;
+    sbClear.disabled = isSubmitting || count === 0;
+    if (!hasBridgeSubmit) {
+      sbGo.textContent = "Preview only";
+      sbGo.title = "Publish to local-artifacts to submit decisions";
+    } else {
+      sbGo.textContent = isSubmitting ? "Sending..." : (SPEC.submit_button_label || "Submit Decisions");
+      sbGo.title = "";
+    }
+    refreshFacetOptionCounts();
+  }
+
+  function setSubmittingLock(locked) {
+    isSubmitting = Boolean(locked);
+    refreshPickUI();
+    if (activeModalCtx && typeof activeModalCtx.setDisabled === "function") {
+      activeModalCtx.setDisabled(isSubmitting);
+    }
+  }
+
+  function cancelNoteSaveTimer() {
+    if (noteSaveTimer !== null) {
+      clearTimeout(noteSaveTimer);
+      noteSaveTimer = null;
+    }
+  }
+
+  function persistDecisionsNow() {
+    cancelNoteSaveTimer();
+    refreshPickUI();
+    applyFilters();
+    if (!ENABLE_REVIEW || !bridge || typeof bridge.saveState !== "function") return Promise.resolve();
+    var hasAny = collectActiveDecisionsList().length > 0;
+    if (typeof bridge.setDirty === "function") bridge.setDirty(hasAny);
+    var nextFull = buildNextFullState(decisions);
+    return bridge.saveState(nextFull, { merge: false }).catch(function (err) {
+      var msg = (err && err.message) ? err.message : String(err || "Unknown error");
+      var isConflict = err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT");
+      showBanner(
+        isConflict
+          ? "Draft save conflict — reload the artifact before submitting."
+          : ("Draft save failed: " + msg),
+        "error"
+      );
+      if (bridge.notify) bridge.notify("Draft save failed: " + msg, "error");
+    });
+  }
+
+  function scheduleNoteSave() {
+    if (ENABLE_REVIEW && bridge && typeof bridge.setDirty === "function") {
+      bridge.setDirty(true);
+    }
+    cancelNoteSaveTimer();
+    noteSaveTimer = setTimeout(function () {
+      noteSaveTimer = null;
+      persistDecisionsNow();
+    }, 350);
+  }
+
+  function flushPendingNoteSave() {
+    if (noteSaveTimer !== null) {
+      return persistDecisionsNow();
+    }
+    return Promise.resolve();
+  }
+
+  function applyFilters() {
+    var query = (searchEl.value || "").trim().toLowerCase();
+    var terms = query ? query.split(/\s+/).filter(Boolean) : [];
+    var facetKeys = Object.keys(activeFacets);
+    var shown = 0;
+    ITEMS.forEach(function (item) {
+      var idStr = String(item.id);
+      var card = cardById[idStr];
+      if (!card) return;
+      var ok = itemInMode(item);
+      if (ok) {
+        for (var i = 0; i < facetKeys.length; i++) {
+          var fk = facetKeys[i];
+          if (!itemMatchesFacet(item, fk, activeFacets[fk])) { ok = false; break; }
+        }
+      }
+      if (ok && terms.length) {
+        var hay = String(item._search_haystack || "").toLowerCase();
+        for (var t = 0; t < terms.length; t++) {
+          var term = terms[t];
+          if (term.charAt(0) === "-" && term.length > 1) {
+            if (hay.indexOf(term.slice(1)) !== -1) { ok = false; break; }
+          } else if (hay.indexOf(term) === -1) {
+            ok = false; break;
+          }
+        }
+      }
+      card.style.display = ok ? "" : "none";
+      if (ok) shown += 1;
+    });
+    emptyEl.style.display = shown === 0 ? "block" : "none";
+    visCountEl.textContent = "Showing " + shown + " of " + ITEMS.length;
+  }
+
+  searchEl.addEventListener("input", applyFilters);
+
+  // Dialog background containment helper
+  var modalBackdrop = document.getElementById("rg-modal-backdrop");
+  var lbBackdrop = document.getElementById("rg-lb-backdrop");
+
+  function setElInert(node, val) {
+    if (!node) return;
+    if ("inert" in node) node.inert = Boolean(val);
+    if (val) node.setAttribute("aria-hidden", "true");
+    else node.removeAttribute("aria-hidden");
+  }
+
+  function syncDialogInertState() {
+    var modalOpen = modalBackdrop.classList.contains("open");
+    var lbOpen = lbBackdrop.classList.contains("open");
+    setElInert(appRoot, modalOpen || lbOpen);
+    setElInert(submitBar, modalOpen || lbOpen);
+    setElInert(modalBackdrop, lbOpen);
+  }
+
+  // Custom Lightbox: Tap/Pinch Zoom + 1-Finger Pan + Edge-to-Edge 4-Corner Expand
+  var lbStage = document.getElementById("rg-lb-stage");
+  var lbZoomLayer = document.getElementById("rg-lb-zoom-layer");
+  var lbCrop = document.getElementById("rg-lb-crop");
+  var lbImg = document.getElementById("rg-lb-img");
+  var lbCap = document.getElementById("rg-lb-cap");
+  var lbIdx = document.getElementById("rg-lb-idx");
+  var lbZReset = document.getElementById("rg-lb-zreset");
+  var lbExpandBtn = document.getElementById("rg-lb-expand");
+  var lbIcoExpand = document.getElementById("rg-lb-ico-expand");
+  var lbIcoShrink = document.getElementById("rg-lb-ico-shrink");
+  var lbCloseBtn = document.getElementById("rg-lb-close");
+
+  var lbExpanded = false;
+  var lbItems = [];
+  var lbPos = 0;
+  var lbReturnFocusEl = null;
+
+  var lbZoom = 1;
+  var lbTx = 0;
+  var lbTy = 0;
+  var lbPointers = makeMap();
+  var lbDragId = null;
+  var lbStartX = 0;
+  var lbStartY = 0;
+  var lbStartTx = 0;
+  var lbStartTy = 0;
+  var lbMoved = false;
+  var lbPinchDist0 = 0;
+  var lbPinchZoom0 = 1;
+  var lbPinchMidX0 = 0;
+  var lbPinchMidY0 = 0;
+  var lbPinchTx0 = 0;
+  var lbPinchTy0 = 0;
+  var lbWasPinching = false;
+
+  function activeLbPointerList() {
+    return Object.keys(lbPointers).map(function (k) { return lbPointers[k]; });
+  }
+
+  function resetLbGestures() {
+    lbPointers = makeMap();
+    lbDragId = null;
+    lbMoved = false;
+    lbWasPinching = false;
+    lbStage.classList.remove("is-dragging");
+  }
+
+  function reanchorLbPinch(pts) {
+    lbWasPinching = true;
+    lbMoved = true;
+    lbPinchDist0 = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+    lbPinchZoom0 = lbZoom;
+    lbPinchMidX0 = (pts[0].x + pts[1].x) / 2;
+    lbPinchMidY0 = (pts[0].y + pts[1].y) / 2;
+    lbPinchTx0 = lbTx;
+    lbPinchTy0 = lbTy;
+    lbStage.classList.add("is-dragging");
+  }
+
+  function clampLbPan() {
+    var rect = lbStage.getBoundingClientRect();
+    var baseW = (lbCrop && lbCrop.offsetWidth > 0) ? lbCrop.offsetWidth : rect.width;
+    var baseH = (lbCrop && lbCrop.offsetHeight > 0) ? lbCrop.offsetHeight : rect.height;
+    var cur = lbItems[lbPos];
+    if (cur && cur.image && !cur.image.crop && lbImg.naturalWidth > 0 && lbImg.naturalHeight > 0 && baseW > 0 && baseH > 0) {
+      var natAr = lbImg.naturalWidth / lbImg.naturalHeight;
+      var boxAr = baseW / baseH;
+      if (natAr > boxAr) baseH = baseW / natAr;
+      else baseW = baseH * natAr;
+    }
+    var maxX = Math.max(0, (baseW * lbZoom - rect.width) / 2);
+    var maxY = Math.max(0, (baseH * lbZoom - rect.height) / 2);
+    if (lbTx > maxX) lbTx = maxX;
+    if (lbTx < -maxX) lbTx = -maxX;
+    if (lbTy > maxY) lbTy = maxY;
+    if (lbTy < -maxY) lbTy = -maxY;
+  }
+
+  function applyLbTransform(animate) {
+    clampLbPan();
+    lbZoomLayer.style.transition = animate ? "transform 160ms ease-out" : "none";
+    lbZoomLayer.style.transform =
+      "translate3d(" + lbTx.toFixed(1) + "px," + lbTy.toFixed(1) + "px,0) scale(" + lbZoom.toFixed(3) + ")";
+    lbStage.classList.toggle("is-zoomed", lbZoom > 1.02);
+    if (lbZReset) lbZReset.textContent = lbZoom.toFixed(1) + "\u00d7";
+  }
+
+  function resetLbZoom(animate) {
+    lbZoom = 1;
+    lbTx = 0;
+    lbTy = 0;
+    resetLbGestures();
+    applyLbTransform(Boolean(animate));
+  }
+
+  function setLbZoom(nextZoom, cx, cy, animate) {
+    var clamped = Math.max(1, Math.min(4, nextZoom));
+    if (clamped <= 1.02) {
+      lbZoom = 1;
+      lbTx = 0;
+      lbTy = 0;
+      applyLbTransform(Boolean(animate));
+      return;
+    }
+    var rect = lbStage.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      var centerX = rect.left + rect.width / 2;
+      var centerY = rect.top + rect.height / 2;
+      var anchorX = isFinite(cx) ? cx : centerX;
+      var anchorY = isFinite(cy) ? cy : centerY;
+      var rx = anchorX - centerX;
+      var ry = anchorY - centerY;
+      var ratio = clamped / lbZoom;
+      lbTx = rx - (rx - lbTx) * ratio;
+      lbTy = ry - (ry - lbTy) * ratio;
+    }
+    lbZoom = clamped;
+    applyLbTransform(Boolean(animate));
+  }
+
+  function syncLbNaturalAspect() {
+    var cur = lbItems[lbPos];
+    if (!cur || !cur.image || cur.image.aspect_value || cur.image.aspect_ratio) return;
+    var eff = computeEffectiveAspect(cur.image, lbImg.naturalWidth, lbImg.naturalHeight);
+    if (eff) {
+      lbBackdrop.style.setProperty("--la-rg-ar", String(eff));
+      applyLbTransform(false);
+    }
+  }
+  lbImg.addEventListener("load", syncLbNaturalAspect);
+
+  function renderLB() {
+    if (!lbItems.length) return;
+    var entry = lbItems[lbPos];
+    var ar = parseAspectRatio(entry.image, entry.defaultAspect || 0.6667);
+    lbBackdrop.style.setProperty("--la-rg-ar", String(ar));
+    applyImageSpec(lbImg, entry.image);
+    lbImg.alt = entry.caption || "";
+    lbCap.textContent = entry.caption || "";
+    lbIdx.textContent = (lbPos + 1) + " / " + lbItems.length;
+    resetLbZoom(false);
+    if (lbImg.complete && lbImg.naturalWidth > 0 && lbImg.naturalHeight > 0) syncLbNaturalAspect();
+  }
+
+  function openLB(items, index, triggerEl) {
+    if (!items.length) return;
+    lbReturnFocusEl = triggerEl || document.activeElement;
+    lbItems = items;
+    lbPos = Math.max(0, Math.min(index, items.length - 1));
+    renderLB();
+    lbBackdrop.classList.add("open");
+    syncDialogInertState();
+    if (lbCloseBtn) lbCloseBtn.focus();
+  }
+
+  function closeLB() {
+    resetLbZoom(false);
+    lbBackdrop.classList.remove("open");
+    syncDialogInertState();
+    if (lbReturnFocusEl && typeof lbReturnFocusEl.focus === "function") lbReturnFocusEl.focus();
+    lbReturnFocusEl = null;
+  }
+
+  lbExpandBtn.addEventListener("click", function () {
+    lbExpanded = !lbExpanded;
+    lbBackdrop.classList.toggle("la-lb-big", lbExpanded);
+    lbExpandBtn.classList.toggle("active", lbExpanded);
+    lbExpandBtn.setAttribute("aria-pressed", lbExpanded ? "true" : "false");
+    lbIcoExpand.classList.toggle("hidden", lbExpanded);
+    lbIcoShrink.classList.toggle("hidden", !lbExpanded);
+    requestAnimationFrame(function () { applyLbTransform(false); });
+  });
+  lbCloseBtn.addEventListener("click", closeLB);
+  document.getElementById("rg-lb-prev").addEventListener("click", function () {
+    if (!lbItems.length) return;
+    lbPos = (lbPos - 1 + lbItems.length) % lbItems.length;
+    renderLB();
+  });
+  document.getElementById("rg-lb-next").addEventListener("click", function () {
+    if (!lbItems.length) return;
+    lbPos = (lbPos + 1) % lbItems.length;
+    renderLB();
+  });
+  document.getElementById("rg-lb-zin").addEventListener("click", function () {
+    setLbZoom(lbZoom < 1.2 ? 2.2 : lbZoom + 0.7, NaN, NaN, true);
+  });
+  document.getElementById("rg-lb-zout").addEventListener("click", function () {
+    setLbZoom(lbZoom - 0.7, NaN, NaN, true);
+  });
+  lbZReset.addEventListener("click", function () {
+    if (lbZoom > 1.02) resetLbZoom(true);
+    else setLbZoom(2.5, NaN, NaN, true);
+  });
+  lbBackdrop.addEventListener("click", function (ev) { if (ev.target === lbBackdrop) closeLB(); });
+  window.addEventListener("resize", function () {
+    if (lbBackdrop.classList.contains("open")) {
+      resetLbGestures();
+      applyLbTransform(false);
+    }
+  });
+  window.addEventListener("blur", resetLbGestures);
+
+  lbStage.addEventListener("pointerdown", function (ev) {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    var pid = String(ev.pointerId);
+    lbPointers[pid] = { id: pid, x: ev.clientX, y: ev.clientY };
+    try { lbStage.setPointerCapture(ev.pointerId); } catch (e) {}
+    var pts = activeLbPointerList();
+    if (pts.length === 1) {
+      lbDragId = pid;
+      lbStartX = ev.clientX;
+      lbStartY = ev.clientY;
+      lbStartTx = lbTx;
+      lbStartTy = lbTy;
+      lbMoved = false;
+      lbWasPinching = false;
+      if (lbZoom > 1.02) lbStage.classList.add("is-dragging");
+    } else if (pts.length >= 2) {
+      reanchorLbPinch(pts);
+    }
+  });
+
+  lbStage.addEventListener("pointermove", function (ev) {
+    var pid = String(ev.pointerId);
+    if (!hasOwn(lbPointers, pid)) return;
+    lbPointers[pid].x = ev.clientX;
+    lbPointers[pid].y = ev.clientY;
+    var pts = activeLbPointerList();
+    if (pts.length >= 2) {
+      var dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      var midX = (pts[0].x + pts[1].x) / 2;
+      var midY = (pts[0].y + pts[1].y) / 2;
+      var nextZ = Math.max(1, Math.min(4, lbPinchZoom0 * (dist / lbPinchDist0)));
+      var rect = lbStage.getBoundingClientRect();
+      var rx0 = lbPinchMidX0 - (rect.left + rect.width / 2);
+      var ry0 = lbPinchMidY0 - (rect.top + rect.height / 2);
+      var ratio = nextZ / lbPinchZoom0;
+      lbZoom = nextZ;
+      lbTx = (midX - lbPinchMidX0) + (rx0 - (rx0 - lbPinchTx0) * ratio);
+      lbTy = (midY - lbPinchMidY0) + (ry0 - (ry0 - lbPinchTy0) * ratio);
+      if (lbZoom <= 1.02) { lbZoom = 1; lbTx = 0; lbTy = 0; }
+      applyLbTransform(false);
+    } else if (pts.length === 1 && lbDragId === pid) {
+      var dx = ev.clientX - lbStartX;
+      var dy = ev.clientY - lbStartY;
+      if (!lbMoved && Math.hypot(dx, dy) > 8) lbMoved = true;
+      if (lbZoom > 1.02 && lbMoved) {
+        lbTx = lbStartTx + dx;
+        lbTy = lbStartTy + dy;
+        applyLbTransform(false);
+      }
+    }
+  });
+
+  function endLbPointer(ev, isCancel) {
+    var pid = String(ev.pointerId);
+    if (!hasOwn(lbPointers, pid)) return;
+    var endX = ev.clientX;
+    var endY = ev.clientY;
+    delete lbPointers[pid];
+    try { lbStage.releasePointerCapture(ev.pointerId); } catch (e) {}
+    var pts = activeLbPointerList();
+    if (pts.length >= 2) {
+      reanchorLbPinch(pts);
+      return;
+    }
+    if (pts.length === 1) {
+      lbDragId = pts[0].id;
+      lbStartX = pts[0].x;
+      lbStartY = pts[0].y;
+      lbStartTx = lbTx;
+      lbStartTy = lbTy;
+      lbMoved = true;
+      return;
+    }
+    lbStage.classList.remove("is-dragging");
+    var wasDrag = lbDragId === pid;
+    var wasMoved = lbMoved;
+    var wasPinch = lbWasPinching;
+    lbDragId = null;
+    lbMoved = false;
+    lbWasPinching = false;
+    if (isCancel || !wasDrag || wasPinch) return;
+
+    if (!wasMoved) {
+      if (lbZoom > 1.02) resetLbZoom(true);
+      else setLbZoom(2.5, endX, endY, true);
+      return;
+    }
+    var dx = endX - lbStartX;
+    var dy = endY - lbStartY;
+    if (lbZoom <= 1.02 && lbItems.length > 1 && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      lbPos = dx < 0 ? (lbPos + 1) % lbItems.length : (lbPos - 1 + lbItems.length) % lbItems.length;
+      renderLB();
+    }
+  }
+
+  lbStage.addEventListener("pointerup", function (ev) { endLbPointer(ev, false); });
+  lbStage.addEventListener("pointercancel", function (ev) { endLbPointer(ev, true); });
+  lbStage.addEventListener("lostpointercapture", function (ev) { endLbPointer(ev, true); });
+  lbStage.addEventListener("wheel", function (ev) {
+    ev.preventDefault();
+    var delta = ev.deltaY < 0 ? 0.35 : -0.35;
+    setLbZoom(lbZoom + delta, ev.clientX, ev.clientY, false);
+  }, { passive: false });
+
+  // Detail Inspector Modal (split into modular builders)
+  var modalContent = document.getElementById("rg-modal-content");
+  var modalCloseBtn = document.getElementById("rg-modal-close");
+  var currentItemId = null;
+  var modalReturnFocusEl = null;
+
+  function renderModalHeader(item) {
+    var head = el("div", "rg-m-head");
+    if (item.display_id) head.appendChild(el("span", "rg-m-id", item.display_id));
+    if (item.status) head.appendChild(el("span", "rg-badge st-" + (item.status_tone || "neutral"), item.status));
+    if (Array.isArray(item.pills)) {
+      item.pills.forEach(function (pill) {
+        var cls = (pill.tone && pill.tone !== "neutral") ? ("rg-badge st-" + pill.tone) : "rg-pill";
+        head.appendChild(el("span", cls, pill.text));
+      });
+    }
+    modalContent.appendChild(head);
+
+    var h2 = el("h2", "rg-m-title", item.title || item.id);
+    h2.id = "rg-modal-heading";
+    modalContent.appendChild(h2);
+
+    if (Array.isArray(item.metrics) && item.metrics.length) {
+      var mRow = el("div", "rg-m-metrics");
+      item.metrics.forEach(function (m) {
+        var sp = el("span");
+        sp.appendChild(document.createTextNode((m.label || "") + ": "));
+        sp.appendChild(el("b", "", m.value));
+        mRow.appendChild(sp);
+      });
+      modalContent.appendChild(mRow);
+    }
+  }
+
+  function renderModalViews(item, views, lbList) {
+    modalContent.appendChild(el("div", "rg-m-sec", SPEC.views_heading || "Views (tap any image to zoom)"));
+    var vGrid = el("div", "rg-m-grid");
+    views.forEach(function (vw, idx) {
+      var fig = el("figure", "rg-m-tile");
+      if (vw.label || vw.dims) {
+        var lbl = el("div", "rg-m-lbl");
+        lbl.appendChild(el("span", "", vw.label || ""));
+        if (vw.dims) lbl.appendChild(el("span", "rg-dims", vw.dims));
+        fig.appendChild(lbl);
+      }
+      var box = el("div", "rg-tile-crop");
+      box.tabIndex = 0;
+      box.setAttribute("role", "button");
+      box.setAttribute("aria-label", "Inspect " + (vw.label || ("view " + (idx + 1))));
+      box.style.setProperty("--rg-tile-ar", String(parseAspectRatio(vw, 0.6667)));
+      var im = document.createElement("img");
+      im.alt = vw.label || item.title || "";
+      applyImageSpec(im, vw, { container: box, cssVar: "--rg-tile-ar" });
+      box.appendChild(im);
+      box.addEventListener("click", function () { openLB(lbList, idx, box); });
+      box.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openLB(lbList, idx, box); }
+      });
+      fig.appendChild(box);
+      vGrid.appendChild(fig);
+    });
+    modalContent.appendChild(vGrid);
+  }
+
+  function renderModalReviewPanel(item, views) {
+    var actions = itemActionsFor(item);
+    if (!ENABLE_REVIEW || !actions.length) return null;
+
+    var idStr = String(item.id);
+    var revBox = el("div", "rg-rev-box");
+    var revSt = el("div", "rg-rev-status", "");
+    revBox.appendChild(revSt);
+
+    var existing = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+    var noteIn = null;
+    if (ENABLE_NOTES) {
+      var noteLbl = el("label", "rg-note-lbl", SPEC.notes_label || "Comments / Specific Changes:");
+      noteLbl.htmlFor = "rg-note-input";
+      revBox.appendChild(noteLbl);
+      noteIn = document.createElement("textarea");
+      noteIn.id = "rg-note-input";
+      noteIn.rows = 3;
+      noteIn.maxLength = NOTES_MAX;
+      noteIn.className = "rg-note-in";
+      noteIn.placeholder = SPEC.notes_placeholder || "Add notes...";
+      noteIn.value = existing && existing.note ? existing.note : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
+      noteIn.addEventListener("input", function () {
+        if (isSubmitting) return;
+        var val = (noteIn.value || "").slice(0, NOTES_MAX);
+        draftNotes[idStr] = val;
+        if (hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision) {
+          decisions[idStr].note = val.trim();
+          scheduleNoteSave();
+        }
+      });
+      noteIn.addEventListener("blur", function () { flushPendingNoteSave(); });
+      revBox.appendChild(noteIn);
+    }
+
+    var needsViewChecks = actions.some(function (a) { return Boolean(a.requires_views); });
+    var checkMap = makeMap();
+    var checkList = [];
+    if (needsViewChecks && views.length) {
+      var vChecks = el("div", "rg-v-checks");
+      vChecks.appendChild(el("span", "rg-sub", "Select view(s):"));
+      var initialViews = existing && Array.isArray(existing.views)
+        ? existing.views
+        : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
+      views.forEach(function (vw, idx) {
+        var vk = resolvedViewKey(vw, idx);
+        var lab = el("label", "rg-v-chk");
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = vk;
+        if (initialViews.indexOf(vk) !== -1) cb.checked = true;
+        cb.addEventListener("change", function () {
+          if (isSubmitting) return;
+          var picked = Object.keys(checkMap).filter(function (k) { return checkMap[k].checked; });
+          draftViews[idStr] = picked;
+          var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+          if (cur && cur.decision) {
+            var curAct = findActionMeta(item, cur.decision);
+            if (curAct && curAct.requires_views) {
+              if (!picked.length) {
+                delete decisions[idStr];
+                updateStatusText();
+                persistDecisionsNow();
+                if (bridge && bridge.notify) bridge.notify("Cleared pick (no views selected).", "info");
+              } else {
+                cur.views = picked;
+                updateStatusText();
+                persistDecisionsNow();
+              }
+            }
+          }
+        });
+        checkMap[vk] = cb;
+        checkList.push(cb);
+        lab.appendChild(cb);
+        lab.appendChild(document.createTextNode(vw.label || vk));
+        vChecks.appendChild(lab);
+      });
+      revBox.appendChild(vChecks);
+    }
+
+    function updateStatusText() {
+      var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+      revSt.textContent = (cur && cur.decision)
+        ? ("Queued decision: " + cur.decision + (cur.views && cur.views.length ? " (" + cur.views.join(", ") + ")" : ""))
+        : "1-Tap Review Action:";
+    }
+
+    function setPick(decId, viewsList) {
+      if (isSubmitting) return;
+      var noteVal = noteIn ? (noteIn.value || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
+      draftNotes[idStr] = noteVal;
+      draftViews[idStr] = viewsList ? viewsList.slice() : [];
+      decisions[idStr] = buildDecisionRecord(item, decId, viewsList, noteVal);
+      updateStatusText();
+      persistDecisionsNow();
+      if (bridge && bridge.notify) {
+        bridge.notify((item.display_id || item.id) + " marked " + decId + " \u2014 tap Submit at bottom when ready", "success");
+      }
+    }
+
+    var btnRow = el("div", "rg-rev-btns");
+    var actionBtnEntries = [];
+    actions.forEach(function (act) {
+      var baseDisabled = isActionDisabled(item, act);
+      var btn = el(
+        "button",
+        "rg-rbtn tone-" + (act.tone || "primary"),
+        (baseDisabled && act.disabled_label) ? act.disabled_label : act.label
+      );
+      btn.type = "button";
+      btn.disabled = baseDisabled || isSubmitting;
+      btn.addEventListener("click", function () {
+        if (isSubmitting) return;
+        if (act.requires_views) {
+          var picked = Object.keys(checkMap).filter(function (vk) { return checkMap[vk].checked; });
+          if (!picked.length) {
+            if (bridge && bridge.notify) bridge.notify("Select at least one view first.", "warning");
+            return;
+          }
+          setPick(act.id, picked);
+        } else {
+          setPick(act.id, []);
+        }
+      });
+      actionBtnEntries.push({ btn: btn, baseDisabled: baseDisabled });
+      btnRow.appendChild(btn);
+    });
+
+    var bClear = el("button", "rg-rbtn tone-neutral", "Clear Pick");
+    bClear.type = "button";
+    bClear.disabled = isSubmitting;
+    bClear.addEventListener("click", function () {
+      if (isSubmitting) return;
+      delete decisions[idStr];
+      delete draftNotes[idStr];
+      delete draftViews[idStr];
+      if (noteIn) noteIn.value = "";
+      checkList.forEach(function (cb) { cb.checked = false; });
+      updateStatusText();
+      persistDecisionsNow();
+    });
+    btnRow.appendChild(bClear);
+
+    revBox.appendChild(btnRow);
+    modalContent.appendChild(revBox);
+    updateStatusText();
+
+    return {
+      itemId: idStr,
+      setDisabled: function (locked) {
+        actionBtnEntries.forEach(function (e) { e.btn.disabled = e.baseDisabled || locked; });
+        bClear.disabled = locked;
+        if (noteIn) noteIn.disabled = locked;
+        checkList.forEach(function (cb) { cb.disabled = locked; });
+      },
+      syncFromState: function () {
+        var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
+        if (noteIn && document.activeElement !== noteIn) {
+          noteIn.value = (cur && cur.note) ? cur.note : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
+        }
+        var curViews = (cur && Array.isArray(cur.views)) ? cur.views : [];
+        Object.keys(checkMap).forEach(function (vk) {
+          if (document.activeElement !== checkMap[vk]) checkMap[vk].checked = curViews.indexOf(vk) !== -1;
+        });
+        updateStatusText();
+      }
+    };
+  }
+
+  function renderModalReference(item, lbList) {
+    if (!item.reference) return;
+    modalContent.appendChild(el("div", "rg-m-sec", item.reference_label || "Reference (tap to zoom)"));
+    var srcWrap = el("div", "rg-src-wrap");
+    var srcBox = el("div", "rg-tile-crop");
+    srcBox.tabIndex = 0;
+    srcBox.setAttribute("role", "button");
+    srcBox.setAttribute("aria-label", "Inspect reference image");
+    srcBox.style.setProperty("--rg-tile-ar", String(parseAspectRatio(item.reference, 0.75)));
+    var srcIm = document.createElement("img");
+    srcIm.alt = item.reference.label || "Reference";
+    applyImageSpec(srcIm, item.reference, { container: srcBox, cssVar: "--rg-tile-ar" });
+    srcBox.appendChild(srcIm);
+    srcBox.addEventListener("click", function () { openLB(lbList, lbList.length - 1, srcBox); });
+    srcBox.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openLB(lbList, lbList.length - 1, srcBox); }
+    });
+    srcWrap.appendChild(srcBox);
+    modalContent.appendChild(srcWrap);
+  }
+
+  function openModal(itemId, triggerEl) {
+    var idStr = String(itemId);
+    if (!isSafeKey(idStr) || !hasOwn(ITEMS_BY_ID, idStr)) return;
+    var item = ITEMS_BY_ID[idStr];
+    currentItemId = idStr;
+    modalReturnFocusEl = triggerEl || document.activeElement;
+    modalContent.textContent = "";
+
+    renderModalHeader(item);
+
+    var views = itemViewsFor(item);
+    var lbList = views.map(function (vw, idx) {
+      var cap = vw.caption || ((item.display_id ? item.display_id + " \u2014 " : "") + (vw.label || ("View " + (idx + 1))) + (vw.dims ? " (" + vw.dims + ")" : ""));
+      return { image: vw, caption: cap, defaultAspect: 0.6667 };
+    });
+    if (item.reference) {
+      var rCap = item.reference.caption || ((item.display_id ? item.display_id + " \u2014 " : "") + (item.reference.label || "Reference"));
+      lbList.push({ image: item.reference, caption: rCap, defaultAspect: 0.75 });
+    }
+
+    renderModalViews(item, views, lbList);
+    activeModalCtx = renderModalReviewPanel(item, views);
+    renderModalReference(item, lbList);
+    if (item.summary) modalContent.appendChild(el("div", "rg-m-note", item.summary));
+
+    modalBackdrop.classList.add("open");
+    modalBackdrop.scrollTop = 0;
+    syncDialogInertState();
+    if (modalCloseBtn) modalCloseBtn.focus();
+  }
+
+  function closeModal() {
+    flushPendingNoteSave();
+    modalBackdrop.classList.remove("open");
+    modalContent.textContent = "";
+    currentItemId = null;
+    activeModalCtx = null;
+    syncDialogInertState();
+    if (modalReturnFocusEl && typeof modalReturnFocusEl.focus === "function") modalReturnFocusEl.focus();
+    modalReturnFocusEl = null;
+  }
+
+  modalCloseBtn.addEventListener("click", closeModal);
+  modalBackdrop.addEventListener("click", function (ev) { if (ev.target === modalBackdrop) closeModal(); });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      if (lbBackdrop.classList.contains("open")) closeLB();
+      else if (modalBackdrop.classList.contains("open")) closeModal();
+    } else if (lbBackdrop.classList.contains("open")) {
+      if (ev.key === "ArrowLeft") document.getElementById("rg-lb-prev").click();
+      else if (ev.key === "ArrowRight") document.getElementById("rg-lb-next").click();
+      else if (ev.key === "+" || ev.key === "=") document.getElementById("rg-lb-zin").click();
+      else if (ev.key === "-") document.getElementById("rg-lb-zout").click();
+      else if (ev.key === "0") resetLbZoom(true);
+    }
+  });
+
+  sbClear.addEventListener("click", function () {
+    if (isSubmitting) return;
+    decisions = makeMap();
+    draftNotes = makeMap();
+    draftViews = makeMap();
+    if (activeModalCtx) activeModalCtx.syncFromState();
+    persistDecisionsNow();
+  });
+
+  sbGo.addEventListener("click", async function () {
+    if (isSubmitting) return;
+    if (!hasBridgeSubmit) {
+      showBanner("Standalone preview mode: publish this artifact via local-artifacts to submit decisions.", "info");
+      return;
+    }
+    await flushPendingNoteSave();
+    var list = collectActiveDecisionsList();
+    if (!list.length) return;
+    setSubmittingLock(true);
+    try {
+      var clearedState = buildNextFullState(makeMap());
+      await bridge.submit(SPEC.submit_action || "gallery_review_submit", { decisions: list }, { state: clearedState });
+      decisions = makeMap();
+      list.forEach(function (d) {
+        if (isSafeKey(d.item_id)) {
+          delete draftNotes[d.item_id];
+          delete draftViews[d.item_id];
+        }
+      });
+      if (typeof bridge.setDirty === "function") bridge.setDirty(false);
+      showBanner("Submitted " + list.length + " decision(s).", "");
+      if (bridge.notify) bridge.notify("Sent " + list.length + " decision(s)!", "success");
+    } catch (err) {
+      if (err && err.code === "USER_CANCELLED") {
+        if (bridge.notify) bridge.notify("Submission cancelled.", "info");
+      } else {
+        var msg = (err && err.message) ? err.message : String(err || "Unknown error");
+        showBanner("Submit failed: " + msg, "error");
+        if (bridge.notify) bridge.notify("Submit failed: " + msg, "error");
+      }
+    } finally {
+      setSubmittingLock(false);
+      if (activeModalCtx) activeModalCtx.syncFromState();
+      applyFilters();
+    }
+  });
+
+  if (bridge && typeof bridge.onStateChanged === "function") {
+    bridge.onStateChanged(function (evt) {
+      if (!evt || !evt.state || typeof evt.state !== "object") return;
+      var rawNs = hasOwn(evt.state, STATE_KEY) ? evt.state[STATE_KEY] : null;
+      decisions = normalizeDecisions(rawNs);
+      refreshPickUI();
+      applyFilters();
+      if (activeModalCtx) activeModalCtx.syncFromState();
+    });
+  }
+
+  if (bridge && typeof bridge.onHostMessage === "function") {
+    bridge.onHostMessage(function (msg) {
+      if (msg && msg.type === "agent_reply" && msg.message) {
+        showBanner(msg.message, "");
+        if (bridge.notify) bridge.notify(msg.message, "info");
+      }
+    });
+  }
+
+  if (bridge && typeof bridge.onMediaChanged === "function") {
+    bridge.onMediaChanged(function (evt) {
+      if (evt && Array.isArray(evt.media)) handleMediaSnapshot(evt.media);
+    });
+  }
+
+  if (bridge && typeof bridge.onBeforeReload === "function") {
+    bridge.onBeforeReload(function () { flushPendingNoteSave(); });
+  }
+
+  buildFilterUI();
+  buildCards();
+  refreshPickUI();
+  applyFilters();
+  if (!hasBridgeSubmit && ENABLE_REVIEW) {
+    showBanner("Standalone preview mode — publish via local-artifacts to enable interactive decision submission.", "info");
+  }
+  if (bridge && typeof bridge.ready === "function") bridge.ready();
+})();
+</script>
+</body>
+</html>
