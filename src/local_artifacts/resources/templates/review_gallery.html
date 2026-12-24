@@ -1197,10 +1197,11 @@
     refreshPickUI();
     applyFilters();
     if (!ENABLE_REVIEW || !bridge || typeof bridge.saveState !== "function") return Promise.resolve();
-    var hasAny = collectActiveDecisionsList().length > 0;
-    if (typeof bridge.setDirty === "function") bridge.setDirty(hasAny);
+    if (typeof bridge.setDirty === "function") bridge.setDirty(true);
     var nextFull = buildNextFullState(decisions);
-    var p = bridge.saveState(nextFull, { merge: false }).catch(function (err) {
+    var p = bridge.saveState(nextFull, { merge: false }).then(function () {
+      if (noteSaveTimer === null && typeof bridge.setDirty === "function") bridge.setDirty(false);
+    }).catch(function (err) {
       var msg = (err && err.message) ? err.message : String(err || "Unknown error");
       var isConflict = err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT");
       showBanner(
@@ -2000,11 +2001,11 @@
             cleanupWarning = (cleanErr && cleanErr.message) ? cleanErr.message : String(cleanErr || "cleanup failed");
           }
         }
-        var hasRemaining = collectActiveDecisionsList().length > 0;
-        if (typeof bridge.setDirty === "function") bridge.setDirty(hasRemaining);
+        if (typeof bridge.setDirty === "function") bridge.setDirty(Boolean(cleanupWarning));
         if (cleanupWarning) {
           showBanner(
-            "Submitted " + submittedList.length + " decision(s), but clearing saved draft failed: " + cleanupWarning,
+            "Submitted " + submittedList.length + " decision(s), but clearing saved draft failed (" +
+              cleanupWarning + "). Use Clear All before submitting again to avoid duplicates.",
             "error"
           );
           if (bridge.notify) bridge.notify("Submitted, but draft cleanup failed: " + cleanupWarning, "warning");
@@ -2014,7 +2015,9 @@
         }
       }
       setSubmittingLock(false);
-      if (activeModalCtx) activeModalCtx.syncFromState(submitSucceeded);
+      if (activeModalCtx) {
+        activeModalCtx.syncFromState(submitSucceeded && hasOwn(submittedById, activeModalCtx.itemId));
+      }
       applyFilters();
     }
   });
@@ -2026,17 +2029,17 @@
       var rawNs = hasOwn(evt.state, STATE_KEY) ? evt.state[STATE_KEY] : null;
       var prevDecisions = decisions;
       decisions = normalizeDecisions(rawNs);
-      var droppedAny = false;
+      var droppedIds = makeMap();
       Object.keys(prevDecisions).forEach(function (k) {
         if (!hasOwn(decisions, k)) {
-          droppedAny = true;
+          droppedIds[k] = true;
           delete draftNotes[k];
           delete draftViews[k];
         }
       });
       refreshPickUI();
       applyFilters();
-      if (activeModalCtx) activeModalCtx.syncFromState(droppedAny);
+      if (activeModalCtx) activeModalCtx.syncFromState(hasOwn(droppedIds, activeModalCtx.itemId));
     });
   }
 

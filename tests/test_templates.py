@@ -918,6 +918,13 @@ def test_runtime_round2_regressions(tmp_path: Path) -> None:
                 "status": "REVIEW",
                 "thumbnail": {"src": mid_bare},
             },
+            {
+                "id": "newly-versioned-item",
+                "title": "Newly Versioned",
+                "status": "REVIEW",
+                "review_revision": "rev-1",
+                "thumbnail": {"src": mid_bare},
+            },
         ],
     }
     rendered = render_review_gallery(spec)
@@ -945,10 +952,13 @@ let serverState = canonicalSort({
   decisions: {
     "rev-item": { item_id: "rev-item", decision: "APPROVED", review_revision: "rev-1", nested: { a: [2, 3], z: 1 }, views: [], note: "old rev" },
     "removed-rev-item": { item_id: "removed-rev-item", decision: "APPROVED", review_revision: "old-rev", views: [], note: "rev removed" },
+    "newly-versioned-item": { item_id: "newly-versioned-item", decision: "APPROVED", views: [], note: "was unversioned" },
     "live-item": { item_id: "live-item", decision: "REDO_ALL", nested: { a: 2, b: 1 }, views: [{ toString: "invalid" }], note: "sorted nested survives" }
   }
 });
 let saveCalls = [];
+let dirtyHistory = [];
+let currentDirty = false;
 let resolveSlowSave = null;
 let slowNextSave = false;
 let failNextSave = false;
@@ -1008,7 +1018,7 @@ window.ArtifactBridge = {
     if (clean.startsWith("/media/")) return "https://artifacts.example.test" + clean + "?mt=tok2";
     return "https://artifacts.example.test/media/art_abcdef0123456789abcdef01/" + clean + "?mt=tok2";
   },
-  setDirty: () => {},
+  setDirty: (d) => { currentDirty = Boolean(d); dirtyHistory.push(currentDirty); },
   notify: () => {},
   ready: () => {},
   onMediaChanged: (fn) => { onMediaCb = fn; },
@@ -1055,8 +1065,9 @@ await __ids["rg-modal-close"].click();
 resolveSubmit();
 await submitPromise;
 const remainingAfterSelectiveCleanup = Object.keys(serverState.decisions || {});
+const dirtyAfterSelectiveCleanup = currentDirty;
 
-// 4. Successful submit followed by failed cleanup save reports success + cleanup warning (NOT "Submit failed")
+// 4. Successful submit followed by failed cleanup save reports success + Clear All guidance (NOT "Submit failed")
 submitMode = "reconfirm_cleanup_fail";
 const submitPromise2 = __ids["rg-sb-go"].click();
 await new Promise(r => setTimeout(r, 10));
@@ -1064,26 +1075,45 @@ resolveSubmit();
 await submitPromise2;
 const cleanupFailBanner = __ids["rg-agent-reply"].textContent;
 const stillQueuedAfterCleanupFail = __ids["rg-sb-txt"].textContent;
+const dirtyAfterCleanupFail = currentDirty;
 
-// 5. Focused textarea resets cleanly when its queued decision is remotely dropped,
-//    AND an unsent local draft note survives an unrelated sibling state_patch!
+// 5a. Dropping item B does NOT reset focused note being typed on item A!
+const cardLive = __ids["rg-grid"].children[1];
+await cardLive.click();
+const liveNote = __ids["rg-modal-content"].querySelector("textarea");
+liveNote.focus();
+liveNote.value = "typing on live-item";
+await liveNote.dispatchEvent("input");
+onStateCb({ state: {} }); // drops rev-item (NOT live-item)
+const otherModalNoteSurvivedUnrelatedDrop = liveNote.value;
+await __ids["rg-modal-close"].click();
+
+// 5b. Focused textarea DOES reset when its OWN queued decision is remotely dropped,
+//     AND an unsent local draft note survives an unrelated sibling patch even after close/reopen!
 await cardRev.click();
+const revApprove0 = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
+await revApprove0.click();
 const noteEl = __ids["rg-modal-content"].querySelector("textarea");
 noteEl.focus();
-onStateCb({ state: {} }); // drops rev-item's queued decision while textarea is focused
+noteEl.value = "queued rev note";
+await noteEl.dispatchEvent("input");
+onStateCb({ state: {} }); // drops rev-item's OWN queued decision while focused
 const focusedTextareaAfterDrop = noteEl.value;
 noteEl.value = "unsent local draft";
 await noteEl.dispatchEvent("input");
 onStateCb({ state: { agent_notes: "unrelated sibling patch" } });
-const unsentDraftAfterSiblingPatch = noteEl.value;
+await __ids["rg-modal-close"].click();
+await cardRev.click();
+const unsentDraftAfterReopen = __ids["rg-modal-content"].querySelector("textarea").value;
 
 // 6. onBeforeReload returns a Promise that waits for an already-in-flight save
 const approveBtn = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
 await approveBtn.click();
 slowNextSave = true;
-noteEl.value = "in-flight note";
-await noteEl.dispatchEvent("input");
-await noteEl.dispatchEvent("blur");
+const noteEl2 = __ids["rg-modal-content"].querySelector("textarea");
+noteEl2.value = "in-flight note";
+await noteEl2.dispatchEvent("input");
+await noteEl2.dispatchEvent("blur");
 let reloadResolved = false;
 const reloadPromise = onBeforeReloadCb();
 const reloadReturnedThenable = Boolean(reloadPromise && typeof reloadPromise.then === "function");
@@ -1102,10 +1132,13 @@ return {
   pendingTextareaDisabled,
   pendingCheckboxDisabled,
   remainingAfterSelectiveCleanup,
+  dirtyAfterSelectiveCleanup,
   cleanupFailBanner,
   stillQueuedAfterCleanupFail,
+  dirtyAfterCleanupFail,
+  otherModalNoteSurvivedUnrelatedDrop,
   focusedTextareaAfterDrop,
-  unsentDraftAfterSiblingPatch,
+  unsentDraftAfterReopen,
   reloadReturnedThenable,
   waitedBeforeSaveSettled,
   settledAfterSave,
@@ -1121,11 +1154,15 @@ return {
     assert res["pendingTextareaDisabled"] is True
     assert res["pendingCheckboxDisabled"] is True
     assert res["remainingAfterSelectiveCleanup"] == ["rev-item"]
-    assert res["cleanupFailBanner"].startswith("Submitted 1 decision(s), but clearing saved draft failed:")
+    assert res["dirtyAfterSelectiveCleanup"] is False
+    assert res["cleanupFailBanner"].startswith("Submitted 1 decision(s), but clearing saved draft failed (")
+    assert "Clear All" in res["cleanupFailBanner"]
     assert "Submit failed" not in res["cleanupFailBanner"]
     assert res["stillQueuedAfterCleanupFail"] == "1 decision queued"
+    assert res["dirtyAfterCleanupFail"] is True
+    assert res["otherModalNoteSurvivedUnrelatedDrop"] == "typing on live-item"
     assert res["focusedTextareaAfterDrop"] == ""
-    assert res["unsentDraftAfterSiblingPatch"] == "unsent local draft"
+    assert res["unsentDraftAfterReopen"] == "unsent local draft"
     assert res["reloadReturnedThenable"] is True
     assert res["waitedBeforeSaveSettled"] is True
     assert res["settledAfterSave"] is True
