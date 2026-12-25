@@ -317,3 +317,5 @@ local-artifacts install-bridge --uninstall
 ## License
 
 Released under the [MIT License](LICENSE).
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/hoyin1600p-local-artifacts-gmp7k4?v=65f965e4e1b8981261071f5da97fcdfa)](https://m8ven.ai/mcp/hoyin1600p-local-artifacts-gmp7k4?s=readme)
