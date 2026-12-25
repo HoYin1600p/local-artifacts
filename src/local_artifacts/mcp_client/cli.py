@@ -37,6 +37,11 @@ from local_artifacts.mcp_client.cli_ops import (
     cmd_setup,
     discover_harnesses,
 )
+from local_artifacts.mcp_client.cli_templates import (
+    cmd_template,
+    register_template_subparser,
+    resolve_html_from_template_args,
+)
 from local_artifacts.mcp_client.client import SyncArtifactClient
 from local_artifacts.mcp_client.session_detect import resolve_session_context
 
@@ -105,9 +110,22 @@ def _load_client(config_path: str | None) -> tuple[ClientConfig, SyncArtifactCli
 
 
 def _cmd_publish(args: argparse.Namespace) -> int:
-    html = _read_html_input(args.html, args.html_file)
+    html = resolve_html_from_template_args(
+        args.template,
+        args.template_data,
+        template_sample=args.template_sample,
+        allow_sample=True,
+        html_arg=args.html,
+        html_file=args.html_file,
+        media_specs=args.media,
+    )
+    if html is None:
+        html = _read_html_input(args.html, args.html_file)
     if not html:
-        raise ValueError("Provide HTML via --html-file <path>, --html <html>, or --html - (stdin).")
+        raise ValueError(
+            "Provide HTML via --html-file <path>, --html <html>, --html - (stdin), "
+            "or --template <name> (--template-data <path|-> | --template-sample)."
+        )
     initial_state = _parse_json_obj(args.initial_state, "--initial-state") or {}
     cfg, client = _load_client(args.config)
     await_input = not args.no_await_input
@@ -150,7 +168,17 @@ def _cmd_publish(args: argparse.Namespace) -> int:
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
-    html = _read_html_input(args.html, args.html_file)
+    html = resolve_html_from_template_args(
+        args.template,
+        args.template_data,
+        template_sample=False,
+        allow_sample=False,
+        html_arg=args.html,
+        html_file=args.html_file,
+        media_specs=args.media,
+    )
+    if html is None:
+        html = _read_html_input(args.html, args.html_file)
     state_patch = _parse_json_obj(args.state_patch, "--state-patch")
     req = UpdateArtifactRequest(
         html=html,
@@ -310,6 +338,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return cmd_doctor(args, _print_result)
 
 
+def _cmd_template(args: argparse.Namespace) -> int:
+    return cmd_template(args, _print_result)
+
+
 def _cmd_wait(args: argparse.Namespace) -> int:
     db_path = Path(args.db) if args.db else resolve_default_bridge_db_path(
         Path(args.config) if args.config else None
@@ -388,6 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--description", default="")
     p_pub.add_argument("--html", help="HTML string, or '-' to read from stdin.")
     p_pub.add_argument("--html-file", help="Path to HTML file, or '-' for stdin.")
+    p_pub.add_argument("--template", help="Built-in template name (e.g. review-gallery).")
+    p_pub.add_argument("--template-data", help="JSON spec file (or '-' for stdin) for --template.")
+    p_pub.add_argument("--template-sample", action="store_true", help="Publish built-in sample spec for --template.")
     p_pub.add_argument("--library", action="append", help="Vendored library alias (repeatable).")
     p_pub.add_argument("--initial-state", help="Initial state as JSON object string.")
     p_pub.add_argument("--state-schema-version", type=int, default=1)
@@ -419,6 +454,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("artifact_id")
     p_upd.add_argument("--html", help="Updated HTML string, or '-' for stdin.")
     p_upd.add_argument("--html-file", help="Path to updated HTML file, or '-' for stdin.")
+    p_upd.add_argument("--template", help="Built-in template name (e.g. review-gallery).")
+    p_upd.add_argument("--template-data", help="JSON spec file (or '-' for stdin) required with --template.")
     p_upd.add_argument("--title")
     p_upd.add_argument("--description")
     p_upd.add_argument("--library", action="append")
@@ -601,6 +638,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--db", help="Optional bridge_state.db path override.")
     _add_common_flags(p_wait)
     p_wait.set_defaults(func=_cmd_wait)
+
+    # template
+    register_template_subparser(sub, _cmd_template)
 
     return parser
 
