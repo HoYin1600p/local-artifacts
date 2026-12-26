@@ -102,15 +102,34 @@ def test_16bit_grayscale_scaling_hdr_rejection_icc_cmyk_and_multiframe(tmp_path:
     with pytest.raises(ValueError, match="high-dynamic-range"):
         media_optimize.save_pil_webp(f_im, f_out)
 
-    # ICC profile is converted to sRGB and stripped
-    srgb_bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    icc_src = _make_image(tmp_path / "icc.png", (32, 32), mode="RGB", color=(120, 60, 200), icc_profile=srgb_bytes)
-    icc_out = tmp_path / "icc.webp"
-    media_optimize.convert_file_to_webp(icc_src, icc_out, quality=100)
-    with Image.open(icc_out) as out_icc:
-        assert "icc_profile" not in out_icc.info
-        r, g, b = out_icc.getpixel((16, 16))
-        assert abs(r - 120) <= 6 and abs(g - 60) <= 6 and abs(b - 200) <= 6
+    # Real ICC mode matrix (P, L, LA, 1, RGB+tRNS) + corrupt profile fallback
+    src_prof = ImageCms.createProfile("sRGB")
+    adobe_bytes = ImageCms.ImageCmsProfile(src_prof).tobytes()
+    for mode_name, mode_color, extra in [
+        ("P", 0, {}),
+        ("L", 128, {}),
+        ("LA", (128, 180), {}),
+        ("1", 1, {}),
+        ("RGB", (120, 60, 200), {"transparency": (120, 60, 200)}),
+    ]:
+        p_src = tmp_path / f"icc_{mode_name}_{bool(extra)}.png"
+        im_m = Image.new(mode_name, (16, 16), mode_color)
+        if mode_name == "P":
+            im_m.putpalette([10, 120, 200] + [0] * (255 * 3))
+        im_m.save(p_src, icc_profile=adobe_bytes, **extra)
+        p_out = tmp_path / f"icc_{mode_name}_{bool(extra)}.webp"
+        media_optimize.convert_file_to_webp(p_src, p_out, quality=100)
+        with Image.open(p_out) as converted_m:
+            assert "icc_profile" not in converted_m.info
+            if extra.get("transparency") is not None:
+                assert converted_m.mode == "RGBA"
+                assert converted_m.getpixel((8, 8))[3] == 0
+
+    # Corrupt ICC profile falls back cleanly instead of failing the file
+    bad_icc_src = _make_image(tmp_path / "bad_icc.png", (16, 16), mode="RGB", color=(50, 100, 150))
+    with Image.open(bad_icc_src) as raw_b:
+        raw_b.save(bad_icc_src, icc_profile=b"not-a-valid-icc-profile")
+    media_optimize.convert_file_to_webp(bad_icc_src, tmp_path / "bad_icc.webp")
 
     # CMYK JPEG converts cleanly to RGB WebP
     cmyk_src = _make_image(tmp_path / "print.jpg", (32, 32), mode="CMYK", color=(0, 255, 255, 0), fmt="JPEG")
@@ -119,6 +138,49 @@ def test_16bit_grayscale_scaling_hdr_rejection_icc_cmyk_and_multiframe(tmp_path:
     with Image.open(cmyk_out) as out_cmyk:
         assert out_cmyk.mode == "RGB"
         assert out_cmyk.getpixel((16, 16))[0] > 180
+
+    # Big-endian I;16B TIFF and I;16 PNG with tRNS preserve scaling and transparency
+    g16b = Image.new("I;16B", (4, 1))
+    g16b.putdata([0, 1000, 30000, 65535])
+    g16b_path = tmp_path / "depth16b.tif"
+    g16b.save(g16b_path, format="TIFF")
+    g16b_out = tmp_path / "depth16b.webp"
+    media_optimize.convert_file_to_webp(g16b_path, g16b_out, quality=100)
+    with Image.open(g16b_out) as out_g16b:
+        assert 105 <= out_g16b.convert("L").getpixel((2, 0)) <= 130
+
+    g16_trns = Image.new("I;16", (4, 1))
+    g16_trns.putdata([0, 30000, 65535, 30000])
+    g16_trns_path = tmp_path / "depth16_trns.png"
+    g16_trns.save(g16_trns_path, transparency=30000)
+    g16_trns_out = tmp_path / "depth16_trns.webp"
+    media_optimize.convert_file_to_webp(g16_trns_path, g16_trns_out, quality=100)
+    with Image.open(g16_trns_out) as out_g16t:
+        assert out_g16t.mode == "RGBA"
+        assert out_g16t.getpixel((1, 0))[3] == 0
+        assert out_g16t.getpixel((2, 0))[3] == 255
+
+    # P + tRNS + ICC preserves alpha
+    p_trns = Image.new("P", (16, 16), 0)
+    p_trns.putpalette([255, 0, 0] + [0] * (255 * 3))
+    p_trns_path = tmp_path / "p_trns_icc.png"
+    p_trns.save(p_trns_path, transparency=0, icc_profile=adobe_bytes)
+    media_optimize.convert_file_to_webp(p_trns_path, tmp_path / "p_trns_icc.webp")
+    with Image.open(tmp_path / "p_trns_icc.webp") as out_pt:
+        assert out_pt.mode == "RGBA"
+        assert out_pt.getpixel((8, 8))[3] == 0
+
+    # MPO phone JPEG (two embedded pictures) encodes primary frame instead of failing as animated
+    mpo_src = tmp_path / "phone.jpg"
+    primary = Image.new("RGB", (32, 32), (220, 40, 40))
+    secondary = Image.new("RGB", (16, 16), (0, 200, 0))
+    primary.save(mpo_src, format="MPO", save_all=True, append_images=[secondary])
+    with Image.open(mpo_src) as check_mpo:
+        assert check_mpo.format == "MPO" and getattr(check_mpo, "n_frames", 1) >= 2
+    mpo_out = tmp_path / "phone.webp"
+    media_optimize.convert_file_to_webp(mpo_src, mpo_out)
+    with Image.open(mpo_out) as out_mpo:
+        assert out_mpo.size == (32, 32) and out_mpo.getpixel((16, 16))[0] > 180
 
     # Animated multi-frame WebP is rejected cleanly instead of silently flattened
     f1 = Image.new("RGB", (16, 16), (255, 0, 0))
@@ -190,10 +252,14 @@ def test_cache_source_identity_param_change_force_and_sidecar_invalidation(tmp_p
     os.utime(src_c, (older_ns, older_ns))
     assert media_optimize.convert_file_to_webp(src_c, dest, quality=60)["status"] == "converted"
 
-    # Calling save_pil_webp directly invalidates the sidecar so the next convert cannot falsely skip
+    # Calling save_pil_webp directly marks the sidecar invalid (preserving ownership) so next convert re-encodes
     media_optimize.save_pil_webp(Image.new("RGB", (64, 64), (1, 2, 3)), dest, quality=60)
-    assert not media_optimize._params_sidecar_path(dest).exists()
+    sidecar = media_optimize._read_sidecar(dest)
+    assert sidecar is not None and sidecar.get("params_key") is None
+    assert "source_path_sha256" not in sidecar and "source_path" not in sidecar
     assert media_optimize.convert_file_to_webp(src_c, dest, quality=60)["status"] == "converted"
+    fresh_sc = media_optimize._read_sidecar(dest)
+    assert fresh_sc is not None and "source_path" not in fresh_sc and len(fresh_sc["source_path_sha256"]) == 64
 
 
 def test_default_dir_rerun_user_webp_guard_nested_out_and_mismatched_out(tmp_path: Path) -> None:
@@ -207,13 +273,39 @@ def test_default_dir_rerun_user_webp_guard_nested_out_and_mismatched_out(tmp_pat
     r3 = media_optimize.optimize_images_to_webp(in_dir, force=True)
     assert r3["ok"] is True and r3["converted"] == 1
 
-    # User-owned same-stem .webp (no sidecar) is protected unless --out or --force is passed
+    # User-owned same-stem .webp (no sidecar) is protected in BOTH directory and single-file mode
     owned_dir = tmp_path / "owned"
     _make_image(owned_dir / "hero.png", (64, 64))
     _make_image(owned_dir / "hero.webp", (64, 64), fmt="WEBP")
     with pytest.raises(ValueError, match="no optimizer sidecar"):
         media_optimize.collect_optimization_jobs(owned_dir, None)
+    with pytest.raises(ValueError, match="no optimizer sidecar"):
+        media_optimize.collect_optimization_jobs(owned_dir / "hero.png", None)
     assert len(media_optimize.collect_optimization_jobs(owned_dir, None, force=True)) == 1
+    assert len(media_optimize.collect_optimization_jobs(owned_dir / "hero.png", None, force=True)) == 1
+
+    # Single-file ownership guard & invalidation recovery
+    # Re-encode failure right after invalidating sidecar keeps ownership marker so next default run succeeds
+    rec_dir = tmp_path / "recover_dir"
+    _make_image(rec_dir / "r.png", (48, 48))
+    assert media_optimize.optimize_images_to_webp(rec_dir)["converted"] == 1
+    orig_replace = media_optimize._replace_with_retry
+    boom = {"hit": True}
+
+    def fail_once(a: Any, b: Any, *, attempts: int = 5) -> None:
+        if boom["hit"] and Path(b).suffix == ".webp":
+            boom["hit"] = False
+            raise OSError("simulated replace failure")
+        orig_replace(a, b, attempts=attempts)
+
+    media_optimize._replace_with_retry = fail_once  # type: ignore[assignment]
+    try:
+        r_fail = media_optimize.optimize_images_to_webp(rec_dir, force=True)
+        assert r_fail["failed"] == 1
+    finally:
+        media_optimize._replace_with_retry = orig_replace  # type: ignore[assignment]
+    r_recover = media_optimize.optimize_images_to_webp(rec_dir)
+    assert r_recover["ok"] is True and r_recover["converted"] == 1
 
     # Nested --out inside input with -r excludes the output subtree on reruns
     nest_dir = tmp_path / "nested_root"

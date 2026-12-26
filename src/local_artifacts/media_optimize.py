@@ -13,12 +13,14 @@ publisher scripts::
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import stat
 import tempfile
 import time
+from array import array
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -139,7 +141,14 @@ def _replace_with_retry(src: Path, dest: Path, *, attempts: int = 5) -> None:
             raise
 
 
-def _atomic_write(dest: Path, prefix: str, suffix: str, writer: Callable[[Path], None]) -> None:
+def _atomic_write(
+    dest: Path,
+    prefix: str,
+    suffix: str,
+    writer: Callable[[Path], None],
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     """Write via a sibling temp file, apply safe POSIX mode, and atomically replace ``dest``."""
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=dest.parent)
     os.close(fd)
@@ -153,6 +162,8 @@ def _atomic_write(dest: Path, prefix: str, suffix: str, writer: Callable[[Path],
                     mode = stat.S_IMODE(dest.stat().st_mode)
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, mode)
+        if before_replace is not None:
+            before_replace()
         _replace_with_retry(tmp_path, dest)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -160,20 +171,13 @@ def _atomic_write(dest: Path, prefix: str, suffix: str, writer: Callable[[Path],
         raise
 
 
-def _write_sidecar(
-    dest: Path,
-    *,
-    params_key: str,
-    source_path: Path,
-    source_stat: os.stat_result,
-) -> None:
+def _source_path_hash(source_path: Path) -> str:
+    norm = os.path.normcase(str(source_path.resolve()))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _write_sidecar_payload(dest: Path, payload: dict[str, Any]) -> None:
     sidecar = _params_sidecar_path(dest)
-    payload = {
-        "params_key": params_key,
-        "source_path": os.path.normcase(str(source_path.resolve())),
-        "source_size": int(source_stat.st_size),
-        "source_mtime_ns": int(source_stat.st_mtime_ns),
-    }
 
     def _write(tmp_path: Path) -> None:
         with tmp_path.open("w", encoding="utf-8") as fh:
@@ -184,14 +188,41 @@ def _write_sidecar(
     _atomic_write(sidecar, f".{dest.stem}.", ".meta.tmp", _write)
 
 
+def _write_sidecar(
+    dest: Path,
+    *,
+    params_key: str,
+    source_path: Path,
+    source_stat: os.stat_result,
+) -> None:
+    _write_sidecar_payload(
+        dest,
+        {
+            "params_key": params_key,
+            "source_path_sha256": _source_path_hash(source_path),
+            "source_size": int(source_stat.st_size),
+            "source_mtime_ns": int(source_stat.st_mtime_ns),
+        },
+    )
+
+
+def _mark_sidecar_invalid(dest: Path) -> None:
+    """Keep ownership marker present while preventing stale cache skips if replace is interrupted."""
+    if _params_sidecar_path(dest).exists():
+        with contextlib.suppress(OSError):
+            _write_sidecar_payload(dest, {"params_key": None, "invalidated": True})
+
+
 def _reject_multiframe(im: Any, label: str | Path) -> None:
+    if str(getattr(im, "format", "") or "").upper() == "MPO":
+        return
     frames = int(getattr(im, "n_frames", 1) or 1)
     if frames > 1 or bool(getattr(im, "is_animated", False)):
         raise ValueError(f"Animated or multi-page image ({frames} frames) is not supported: {label}")
 
 
 def _convert_icc_to_srgb(work: Any, *, target_mode: str) -> Any | None:
-    """Convert an image with an embedded ICC profile to sRGB if ImageCms is available."""
+    """Convert an image with an embedded ICC profile to sRGB if ImageCms supports it."""
     icc_bytes = work.info.get("icc_profile")
     if not icc_bytes:
         return None
@@ -201,14 +232,37 @@ def _convert_icc_to_srgb(work: Any, *, target_mode: str) -> Any | None:
     try:
         src_profile = cms.ImageCmsProfile(io.BytesIO(icc_bytes))
         dst_profile = cms.createProfile("sRGB")
-        # CMYK -> RGBA is unsupported directly by ImageCms; go through RGB then add alpha if needed.
-        cms_mode = "RGB" if work.mode == "CMYK" else target_mode
-        converted = cms.profileToProfile(work, src_profile, dst_profile, outputMode=cms_mode)
+        alpha = work.getchannel("A") if work.mode in {"RGBA", "LA"} else None
+        cms_in = work.convert("RGB") if work.mode == "RGBA" else (work.convert("L") if work.mode == "LA" else work)
+        converted = cms.profileToProfile(cms_in, src_profile, dst_profile, outputMode="RGB")
+        if alpha is not None:
+            converted.putalpha(alpha)
         if converted.mode != target_mode:
             converted = converted.convert(target_mode)
         return converted
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, cms.PyCMSError):
         return None
+
+
+def _normalize_u16_to_l(image_mod: Any, work: Any) -> tuple[Any, Any | None]:
+    """Scale 16-bit grayscale (including big-endian ``I;16B``) to 8-bit ``L`` and preserve ``tRNS``."""
+    raw_u16 = work
+    if work.mode == "I;16B":
+        vals = array("H")
+        vals.frombytes(work.tobytes())
+        vals.byteswap()
+        raw_u16 = image_mod.frombytes("I;16", work.size, vals.tobytes())
+    elif work.mode != "I;16":
+        raw_u16 = work.convert("I;16")
+    trns = work.info.get("transparency")
+    alpha_mask = None
+    if isinstance(trns, int):
+        vals = array("H")
+        vals.frombytes(raw_u16.tobytes())
+        mask_bytes = bytes(0 if v == trns else 255 for v in vals)
+        alpha_mask = image_mod.frombytes("L", raw_u16.size, mask_bytes)
+    scaled = raw_u16.point(lambda v: v * (1.0 / 257.0)).convert("L")
+    return scaled, alpha_mask
 
 
 def _prepare_image(
@@ -226,14 +280,28 @@ def _prepare_image(
         raise ValueError(
             f"Unsupported high-dynamic-range mode {work.mode!r}; convert to 8-bit or 16-bit first."
         )
+    icc_kept = work.info.get("icc_profile")
+    has_alpha = work.mode in _ALPHA_MODES or ("transparency" in work.info)
     if work.mode in _U16_MODES:
-        icc_kept = work.info.get("icc_profile")
-        work = work.point(lambda v: v * (1.0 / 257.0)).convert("L")
+        work, alpha_mask = _normalize_u16_to_l(image_mod, work)
+        if alpha_mask is not None:
+            has_alpha = True
+            work = work.convert("RGBA")
+            work.putalpha(alpha_mask)
         if icc_kept:
             work.info["icc_profile"] = icc_kept
 
-    has_alpha = work.mode in _ALPHA_MODES or ("transparency" in work.info)
     target_mode = "RGBA" if has_alpha else "RGB"
+    # Expand palette/tRNS/1-bit modes before ICC transform so transparency & palette indices survive.
+    if has_alpha and work.mode != "RGBA":
+        work = work.convert("RGBA")
+        if icc_kept:
+            work.info["icc_profile"] = icc_kept
+    elif work.mode in {"P", "1"}:
+        work = work.convert("RGB")
+        if icc_kept:
+            work.info["icc_profile"] = icc_kept
+
     cms_converted = _convert_icc_to_srgb(work, target_mode=target_mode)
     if cms_converted is not None:
         work = cms_converted
@@ -274,7 +342,7 @@ def _cache_matches(
         return False
     return (
         sidecar.get("params_key") == params_key
-        and sidecar.get("source_path") == os.path.normcase(str(src_path.resolve()))
+        and sidecar.get("source_path_sha256") == _source_path_hash(src_path)
         and sidecar.get("source_size") == int(src_stat.st_size)
         and sidecar.get("source_mtime_ns") == int(src_stat.st_mtime_ns)
     )
@@ -298,15 +366,12 @@ def save_pil_webp(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prepared = _prepare_image(im, fit_size=fit_size, max_side=max_side)
 
-    # Invalidate any existing sidecar before replacing pixels so an interruption never leaves stale metadata.
-    with contextlib.suppress(OSError):
-        _params_sidecar_path(out_path).unlink(missing_ok=True)
-
     _atomic_write(
         out_path,
         f".{out_path.stem}.",
         ".webp.tmp",
         lambda tmp_path: prepared.save(tmp_path, format="WEBP", quality=quality, method=method, exact=False),
+        before_replace=lambda: _mark_sidecar_invalid(out_path),
     )
     return out_path
 
@@ -406,6 +471,17 @@ def collect_optimization_jobs(
             )
         else:
             dest = out_path / f"{input_path.stem}.webp"
+        if (
+            out_path is None
+            and input_path.resolve() != dest.resolve()
+            and dest.is_file()
+            and not force
+            and _read_sidecar(dest) is None
+        ):
+            raise ValueError(
+                f"Refusing to overwrite existing {dest} (no optimizer sidecar found); "
+                "specify --out or pass --force."
+            )
         return [(input_path, dest)]
 
     if not input_path.is_dir():
