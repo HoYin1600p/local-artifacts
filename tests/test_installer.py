@@ -316,6 +316,7 @@ def test_packaged_skills_are_portable_and_complete() -> None:
         "onStateChanged",
         "onBeforeReload",
         "openArtifact",
+        "optimize-media",
         "ready",
         "getMeta",
     ):

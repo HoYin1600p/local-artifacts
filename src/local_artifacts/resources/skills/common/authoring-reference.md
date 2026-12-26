@@ -168,6 +168,34 @@ Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact
   - CLI: `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`, or `local-artifacts update <artifact_id> --media <[alias=]path>` (uploads attachments before updating HTML)
 - **Historical version caveat:** deleting an attachment removes its backing file from `<data_dir>/media/`; any historical artifact version that still references that `media_id` will receive `404` for that asset.
 
+### Optimizing Images to WebP (`local-artifacts optimize-media`)
+Before uploading large PNG/JPEG images or multi-image review boards, convert them to lightweight WebP using the built-in CLI subcommand (requires the optional `[media]` extra: `pip install 'local-artifacts[media]'`):
+
+```bash
+# Convert a folder of images to WebP in parallel (default quality=82, method=4)
+local-artifacts optimize-media ./images --out ./images_webp --quality 82 --json
+
+# Convert recursively, preserving subfolder structure
+local-artifacts optimize-media ./images --out ./images_webp -r --json
+
+# Shrink longest edge to at most N px (no upscale)
+local-artifacts optimize-media ./hero.png --out ./hero.webp --max-side 1600 --json
+
+# Center-crop / cover-resize to exact dimensions (e.g. tile size 900x1583)
+local-artifacts optimize-media ./tiles --out ./tiles_webp --fit 900x1583 --quality 82 --json
+```
+
+- **Flags:** `--out <file|dir>`, `-r`/`--recursive`, `--quality 1..100` (`82`), `--method 0..6` (`4`), `--fit WxH`, `--max-side N` (mutually exclusive with `--fit`), `--force`, `--workers N`, `--json`.
+- **Incremental caching & safety:** skips already-converted files when the output `.webp` is newer than the source and its `.meta.json` sidecar matches `(quality, method, fit_size, max_side)`. Refuses single-file in-place `.webp` overwrites unless a different `--out` is supplied (or `allow_in_place=True` in Python). Writes atomically, applies EXIF orientation automatically, and preserves alpha (`RGBA` vs `RGB`).
+- **Python import (for custom publisher scripts):**
+  ```python
+  from local_artifacts.media_optimize import (
+      convert_file_to_webp,
+      optimize_images_to_webp,
+      save_pil_webp,
+  )
+  ```
+
 ### Supported Formats & Codec Caveat
 - **Images:** PNG, JPG, WebP, GIF
 - **Video:** MP4, WebM, MOV

@@ -30,6 +30,10 @@ from local_artifacts.inbox_sync import (
     format_inbox_injection,
     resolve_default_bridge_db_path,
 )
+from local_artifacts.mcp_client.cli_media import (
+    cmd_optimize_media,
+    register_media_subparser,
+)
 from local_artifacts.mcp_client.cli_ops import (
     cmd_doctor,
     cmd_install_bridge,
@@ -342,6 +346,10 @@ def _cmd_template(args: argparse.Namespace) -> int:
     return cmd_template(args, _print_result)
 
 
+def _cmd_optimize_media(args: argparse.Namespace) -> int:
+    return cmd_optimize_media(args, _print_result)
+
+
 def _cmd_wait(args: argparse.Namespace) -> int:
     db_path = Path(args.db) if args.db else resolve_default_bridge_db_path(
         Path(args.config) if args.config else None
@@ -641,6 +649,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # template
     register_template_subparser(sub, _cmd_template)
+
+    # optimize-media
+    register_media_subparser(sub, _cmd_optimize_media)
 
     return parser
 
