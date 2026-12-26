@@ -138,6 +138,14 @@ Verify connectivity, bridge health, and harness discovery:
 local-artifacts doctor
 ```
 
+Convert large PNG/JPEG images or galleries to lightweight WebP before uploading (optional `[media]` extra: `pip install 'local-artifacts[media]'`):
+
+```bash
+local-artifacts optimize-media ./images --out ./images_webp --quality 82 --max-side 1600 --json
+```
+
+Supports single files or directories (`-r`/`--recursive`), `--fit WxH` center-crop resize, `--max-side N` downscale without upscaling, parallel `--workers`, incremental `.meta.json` caching, and `--force`.
+
 ## Artifact Authoring Guide
 
 Artifacts are standalone HTML documents or fragments communicating with the host shell via `window.ArtifactBridge`:

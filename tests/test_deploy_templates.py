@@ -647,6 +647,7 @@ def test_skills_and_docs_media_workflow_contract() -> None:
         "data-lightbox-group",
         "openLightbox",
         "openArtifact",
+        "optimize-media",
         "mediaUrl",
         "getMedia",
         "onMediaChanged",

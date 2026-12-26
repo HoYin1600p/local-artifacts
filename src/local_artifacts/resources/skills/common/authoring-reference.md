@@ -168,6 +168,34 @@ Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact
   - CLI: `local-artifacts upload`, `local-artifacts media-list`, `local-artifacts media-delete`, or `local-artifacts update <artifact_id> --media <[alias=]path>` (uploads attachments before updating HTML)
 - **Historical version caveat:** deleting an attachment removes its backing file from `<data_dir>/media/`; any historical artifact version that still references that `media_id` will receive `404` for that asset.
 
+### Optimizing Images to WebP (`local-artifacts optimize-media`)
+Before uploading large PNG/JPEG images or multi-image review boards, convert them to lightweight WebP using the built-in CLI subcommand (requires the optional `[media]` extra: `pip install 'local-artifacts[media]'`):
+
+```bash
+# Convert a folder of images to WebP in parallel (default quality=82, method=4)
+local-artifacts optimize-media ./images --out ./images_webp --quality 82 --json
+
+# Convert recursively, preserving subfolder structure
+local-artifacts optimize-media ./images --out ./images_webp -r --json
+
+# Shrink longest edge to at most N px (no upscale)
+local-artifacts optimize-media ./hero.png --out ./hero.webp --max-side 1600 --json
+
+# Center-crop / cover-resize to exact dimensions (e.g. tile size 900x1583)
+local-artifacts optimize-media ./tiles --out ./tiles_webp --fit 900x1583 --quality 82 --json
+```
+
+- **Flags:** `--out <file|dir>`, `-r`/`--recursive`, `--quality 1..100` (`82`), `--method 0..6` (`4`), `--fit WxH`, `--max-side N` (mutually exclusive with `--fit`), `--force`, `--workers N`, `--json`.
+- **Incremental caching & safety:** skips already-converted files when the output `.webp` exists and its versioned `.meta.json` sidecar matches `(owner, schema_version, pipeline_version, params_key, source_path_sha256, source_size, source_mtime_ns, dest_size, dest_sha256)` (never stores plaintext local paths, and detects externally altered outputs). Refuses overwriting user-owned same-stem `.webp` files in default directory and single-file modes without `--out`/`--force`, refuses single-file in-place `.webp` overwrites unless a different `--out` is supplied (or `allow_in_place=True` in Python), rejects unsafe recursive input/output overlaps before any writes occur, and skips a nested `--out` directory during `-r` scans. Rejects animated/multi-page images (except `MPO` multi-picture phone JPEGs, which encode their primary frame), out-of-range `I` / raw `F` HDR modes, and outputs exceeding `16383` px per side cleanly; scales 16-bit grayscale (`I;16`, `I;16L`, `I;16B`, `I;16N`, and `I` in `0..65535` with `tRNS`), converts embedded ICC profiles (including Display P3, Adobe RGB, grayscale ICC with alpha, and CMYK, with safe fallback on invalid profiles) to sRGB via source-box cover resizing (`ImageOps.fit`), applies EXIF orientation, preserves alpha (`RGBA`, `LA`, `PA`, `RGBa`, RGBA palettes, and `tRNS`), and writes atomically honoring the active process umask (preserving existing destination mode on overwrites).
+- **Python import (for custom publisher scripts):**
+  ```python
+  from local_artifacts.media_optimize import (
+      convert_file_to_webp,
+      optimize_images_to_webp,
+      save_pil_webp,
+  )
+  ```
+
 ### Supported Formats & Codec Caveat
 - **Images:** PNG, JPG, WebP, GIF
 - **Video:** MP4, WebM, MOV
