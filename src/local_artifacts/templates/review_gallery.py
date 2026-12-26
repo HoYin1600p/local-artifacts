@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from local_artifacts.core.security import escape_script_json
+from local_artifacts.core.security import ARTIFACT_ID_RE, escape_script_json
 
 _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_ASPECT_RE = re.compile(r"^\s*[0-9]+(?:\.[0-9]+)?(?:\s*/\s*[0-9]+(?:\.[0-9]+)?)?\s*$")
@@ -109,6 +109,8 @@ def _validate_safe_link_url(value: str) -> str:
         return ""
     if any(ch.isspace() for ch in cleaned):
         raise ValueError(f"Page link URL must not contain whitespace: {cleaned!r}")
+    if ARTIFACT_ID_RE.fullmatch(cleaned):
+        return f"/a/{cleaned}"
     low = cleaned.lower()
     if low.startswith(("https://", "http://")):
         parsed = urlsplit(cleaned)
@@ -117,7 +119,9 @@ def _validate_safe_link_url(value: str) -> str:
         return cleaned
     if cleaned.startswith("/") and not cleaned.startswith("//"):
         return cleaned
-    raise ValueError(f"Unsupported page link URL {cleaned!r}; must be http(s) or a same-origin path.")
+    raise ValueError(
+        f"Unsupported page link URL {cleaned!r}; must be http(s), a same-origin path, or an artifact ID (art_<hex>)."
+    )
 
 
 def _parse_aspect_ratio_value(value: str) -> float | None:
@@ -278,7 +282,7 @@ class GalleryStat(BaseModel):
 
 
 class GalleryPageLink(BaseModel):
-    """Optional multi-artifact pagination pill (copy-safe inside opaque iframe)."""
+    """Optional multi-artifact pagination pill (1-tap cross-artifact navigation with standalone copy fallback)."""
 
     model_config = ConfigDict(extra="forbid")
 

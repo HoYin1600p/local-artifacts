@@ -1,4 +1,4 @@
-/* local-artifacts ArtifactBridge SDK v1.1.0 (runs inside sandboxed srcdoc iframe) */
+/* local-artifacts ArtifactBridge SDK v1.2.0 (runs inside sandboxed srcdoc iframe) */
 (function () {
   "use strict";
 
@@ -47,7 +47,7 @@
     pushMode: String(rawMeta.pushMode || "explicit_submit"),
     debounceMs: Number(rawMeta.debounceMs || 2000),
     stateSchemaVersion: Number(rawMeta.stateSchemaVersion || 1),
-    sdkVersion: String(rawMeta.sdkVersion || "1.1.0"),
+    sdkVersion: String(rawMeta.sdkVersion || "1.2.0"),
     theme: rawMeta.theme === "light" ? "light" : "dark",
   });
 
@@ -135,6 +135,22 @@
   var reqCounter = 0;
   var pending = new Map();
   var saveChain = Promise.resolve();
+  var pendingWriteCount = 0;
+  var pendingWritePromises = [];
+  function trackWrite(promise) {
+    pendingWriteCount += 1;
+    pendingWritePromises.push(promise);
+    function done() {
+      pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+      var idx = pendingWritePromises.indexOf(promise);
+      if (idx !== -1) pendingWritePromises.splice(idx, 1);
+    }
+    promise.then(done, done);
+    return promise;
+  }
+  function waitForPendingWrites() {
+    return pendingWriteCount > 0 ? Promise.all(pendingWritePromises.slice()) : null;
+  }
 
   var hostMessageHandlers = new Set();
   var stateChangedHandlers = new Set();
@@ -203,6 +219,7 @@
           computeSnapshot: function () {
             return { editing: false, playingMedia: false, lastInteractionAgeMs: null };
           },
+          consumeNavigationActivation: function () { return false; },
           syncReported: function () {},
           dispose: function () {},
         };
@@ -362,6 +379,9 @@
             return false;
           },
         };
+  var navHelper = internals && typeof internals.createNavigationHelper === "function"
+    ? internals.createNavigationHelper({ document: document, parentOrigin: parentOrigin, artifactId: meta.artifactId, isDisposed: isDisposed, consumeNavigationActivation: activityTracker.consumeNavigationActivation, waitForPendingWrites: waitForPendingWrites, requestHost: requestHost })
+    : { openArtifact: function () { return Promise.reject(new Error("Navigation unavailable")); } };
 
   function handleHostResponse(data) {
     var entry = pending.get(data.reqId);
@@ -528,9 +548,6 @@
     }
     rejectAllPending("Frame unloaded");
   });
-  window.addEventListener("beforeunload", function () {
-    rejectAllPending("Frame unloading");
-  });
 
   function subscribe(set, handler) {
     if (typeof handler !== "function") {
@@ -620,7 +637,7 @@
         );
       });
       saveChain = run.catch(function () {});
-      return run;
+      return trackWrite(run);
     },
 
     submit: function submit(action, payload, opts) {
@@ -668,7 +685,7 @@
           submitInFlight = false;
         });
       saveChain = run.catch(function () {});
-      return run;
+      return trackWrite(run);
     },
 
     notify: function notify(message, level) {
@@ -720,6 +737,10 @@
 
     openLightbox: function openLightbox(opts) {
       return lightboxHelper.openLightbox(opts);
+    },
+
+    openArtifact: function openArtifact(target, opts) {
+      return navHelper.openArtifact(target, opts);
     },
   };
 

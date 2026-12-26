@@ -24,7 +24,8 @@ def _run_node_json(script: str) -> Any:
     if not node:
         pytest.skip("node executable not available")
     proc = subprocess.run(
-        [node, "-e", script],
+        [node],
+        input=script,
         capture_output=True,
         text=True,
         check=False,
@@ -664,7 +665,9 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-function makeHarness() {{
+function makeHarness(harnessOpts) {{
+  const hOpts = harnessOpts || {{}};
+  const currentArtifactId = hOpts.artifactId || "art_1";
   let now = 10000;
   let nextTimer = 1;
   const timers = new Map();
@@ -673,6 +676,13 @@ function makeHarness() {{
   const sseCursorCalls = [];
   const apiCalls = [];
   const toasts = [];
+  const navCalls = [];
+  const openCalls = [];
+  const confirmCalls = [];
+  let confirmResult = true;
+  let assignThrows = false;
+  let lightboxOpen = false;
+  let lightboxCloseCount = 0;
   let sseHandlers = null;
   const docListeners = new Map();
   const winListeners = new Map();
@@ -731,7 +741,7 @@ function makeHarness() {{
     CHANNEL: "local-artifacts:v1",
     MAX_MSG_BYTES: 262144,
     MAX_MSG_PER_SEC: 20,
-    cfg: {{ mode: "viewer", artifactId: "art_1", streamCursor: 1, staleHeartbeatMs: 65000 }},
+    cfg: {{ mode: "viewer", artifactId: currentArtifactId, streamCursor: 1, staleHeartbeatMs: 65000 }},
     getTheme: () => "dark",
     setupThemeButton: () => {{}},
     makeUuid: () => "id_" + (uuidSeq++),
@@ -747,16 +757,43 @@ function makeHarness() {{
     }},
   }};
 
+  const locationObj = {{
+    origin: "https://artifacts.example.ts.net",
+    href: "",
+    assign: (url) => {{
+      navCalls.push(url);
+      if (assignThrows) throw new Error("assign boom");
+    }},
+  }};
+  const navigatorObj = hOpts.userActivation === undefined
+    ? undefined
+    : {{ userActivation: hOpts.userActivation }};
   const sandbox = {{
     window: null,
     document,
     LocalArtifactsHost: host,
+    LALightbox: {{
+      create: () => ({{
+        open: () => {{ lightboxOpen = true; }},
+        close: () => {{ lightboxOpen = false; lightboxCloseCount += 1; }},
+        isOpen: () => lightboxOpen,
+        destroy: () => {{ lightboxOpen = false; }},
+      }}),
+    }},
     Date: {{ now: () => now, parse: Date.parse }},
     TextEncoder,
     Promise,
     console,
-    location: {{ origin: "https://artifacts.example", href: "" }},
-    confirm: () => true,
+    location: locationObj,
+    navigator: navigatorObj,
+    open: (url, target, features) => {{
+      openCalls.push({{ url, target, features }});
+      return null;
+    }},
+    confirm: (msg) => {{
+      confirmCalls.push(msg);
+      return confirmResult;
+    }},
     setTimeout: (fn, ms) => {{
       const id = nextTimer++;
       timers.set(id, {{ at: now + ms, fn }});
@@ -813,8 +850,19 @@ function makeHarness() {{
     return {{ promise, resolve, reject }};
   }}
 
+  function emitWin(ev, data) {{
+    for (const fn of (winListeners.get(ev) || [])) fn(data || {{}});
+  }}
   return {{
-    elements, posted, sseCursorCalls, apiCalls, toasts, sandbox, setFetch, boot, emitDoc, emitFrame, advance, flush, okJson, deferred,
+    elements, posted, sseCursorCalls, apiCalls, toasts, navCalls, openCalls, confirmCalls,
+    sandbox, setFetch, boot, emitDoc, emitWin, emitFrame, advance, flush, okJson, deferred,
+    setConfirmResult: (v) => {{ confirmResult = v; }},
+    setAssignThrows: (v) => {{ assignThrows = v; }},
+    setUserActivation: (active) => {{
+      sandbox.navigator = active === undefined ? undefined : {{ userActivation: {{ isActive: active }} }};
+    }},
+    openLightbox: () => {{ lightboxOpen = true; }},
+    lightboxState: () => ({{ open: lightboxOpen, closes: lightboxCloseCount }}),
     sse: () => sseHandlers,
   }};
 }}
@@ -1231,6 +1279,411 @@ function makeHarness() {{
   assert.strictEqual(hMob.elements.get("mobile-menu").hidden, true);
   assert.strictEqual(deleteCalled, true);
   assert.strictEqual(hMob.sandbox.location.href, "/");
+
+  console.log(JSON.stringify({{ ok: true }}));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    assert _run_node_json(script) == {"ok": True}
+
+
+def test_host_viewer_navigation_and_write_settlement() -> None:
+    sync_path = str(STATIC_DIR / "host-viewer-sync.js").replace("\\", "/")
+    ui_path = str(STATIC_DIR / "host-viewer-ui.js").replace("\\", "/")
+    viewer_path = str(STATIC_DIR / "host-viewer.js").replace("\\", "/")
+    cur_id = "art_0123456789abcdef"
+    other_id = "art_fedcba9876543210"
+    third_id = "art_aaaaaaaaaaaaaaaa"
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const CUR = {json.dumps(cur_id)};
+const OTHER = {json.dumps(other_id)};
+const THIRD = {json.dumps(third_id)};
+
+// 1. normalizeArtifactId (exact untrimmed canonical regex)
+const sctx = {{ window: {{}}, Date, TextEncoder, setTimeout, clearTimeout }};
+sctx.window = sctx;
+vm.runInNewContext(fs.readFileSync({json.dumps(sync_path)}, "utf8"), sctx, {{ filename: "host-viewer-sync.js" }});
+const norm = sctx.LAViewerSync.normalizeArtifactId;
+assert.strictEqual(norm(CUR), CUR);
+assert.strictEqual(norm("art_" + "a".repeat(64)), "art_" + "a".repeat(64));
+for (const bad of [
+  "", null, undefined, 123,
+  " " + CUR, CUR + " ", "\\n" + CUR,
+  "art_0123456789abcde", // 15 hex chars
+  "art_" + "a".repeat(65), // 65 hex chars
+  "art_0123456789ABCEDF", // uppercase
+  "art_1",
+  "/a/" + CUR,
+  CUR + "?x=1",
+  CUR + "#frag",
+]) {{
+  assert.strictEqual(norm(bad), "", "expected reject for " + JSON.stringify(bad));
+}}
+
+function makeHarness(hOpts) {{
+  const opts = hOpts || {{}};
+  const currentId = opts.artifactId || CUR;
+  let now = 10000;
+  let nextTimer = 1;
+  const timers = new Map();
+  const elements = new Map();
+  const posted = [];
+  const apiCalls = [];
+  const toasts = [];
+  const navCalls = [];
+  const openCalls = [];
+  const confirmCalls = [];
+  let confirmResult = true;
+  let assignThrows = false;
+  let lightboxOpen = false;
+  let lightboxCloses = 0;
+  let sseHandlers = null;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let nextFetchHandler = null;
+
+  function makeEl(id) {{
+    const listeners = new Map();
+    const el = {{
+      id, hidden: id.includes("banner") || id === "mobile-menu",
+      textContent: "", className: "", dataset: {{}}, checked: false, srcdoc: "",
+      contentWindow: {{ postMessage: (msg) => posted.push(msg) }},
+      setAttribute: () => {{}}, focus: () => {{}}, contains: () => false,
+      addEventListener: (ev, fn) => {{
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      }},
+      dispatch: (ev, data) => {{
+        for (const fn of (listeners.get(ev) || [])) fn(data || {{}});
+      }},
+    }};
+    elements.set(id, el);
+    return el;
+  }}
+
+  [
+    "artifact-frame", "artifact-title", "artifact-status", "artifact-lifecycle",
+    "push-mode-badge", "bridge-badge", "version-badge", "reply-banner", "reply-text",
+    "btn-dismiss-reply", "update-banner", "update-text", "btn-reload-update",
+    "conflict-banner", "btn-conflict-reload", "render-error-banner", "render-error-text",
+    "btn-render-retry", "confirm-banner", "confirm-text", "btn-confirm-send",
+    "btn-confirm-cancel", "auto-confirm-toggle", "retry-banner", "btn-retry-delivery",
+    "btn-archive", "btn-delete", "btn-more-menu", "mobile-menu", "btn-archive-mobile",
+    "btn-delete-mobile", "viewer-conn",
+  ].forEach(makeEl);
+
+  const document = {{
+    title: "", visibilityState: "visible", activeElement: null,
+    getElementById: (id) => elements.get(id) || null,
+    addEventListener: (ev, fn) => {{
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    }},
+  }};
+  let uuidSeq = 1;
+  const host = {{
+    CHANNEL: "local-artifacts:v1", MAX_MSG_BYTES: 262144, MAX_MSG_PER_SEC: 20,
+    cfg: {{ mode: "viewer", artifactId: currentId, streamCursor: 1, staleHeartbeatMs: 65000 }},
+    getTheme: () => "dark", setupThemeButton: () => {{}},
+    makeUuid: () => "id_" + (uuidSeq++),
+    showToast: (msg, level) => toasts.push({{ msg, level }}),
+    badgeClassFor: () => "badge",
+    apiFetch: (url, fetchOpts) => {{ apiCalls.push({{ url, opts: fetchOpts }}); return nextFetchHandler(url, fetchOpts); }},
+    createSseManager: (_url, handlers) => {{ sseHandlers = handlers; return {{ setCursor: () => {{}} }}; }},
+  }};
+  const sandbox = {{
+    window: null, document, LocalArtifactsHost: host,
+    LALightbox: {{
+      create: () => ({{
+        open: () => {{ lightboxOpen = true; }},
+        close: () => {{ lightboxOpen = false; lightboxCloses += 1; }},
+        isOpen: () => lightboxOpen,
+        destroy: () => {{ lightboxOpen = false; }},
+      }}),
+    }},
+    Date: {{ now: () => now, parse: Date.parse }},
+    TextEncoder, Promise, console,
+    location: {{
+      origin: "https://artifacts.example.ts.net", href: "",
+      assign: (url) => {{ navCalls.push(url); if (assignThrows) throw new Error("assign boom"); }},
+    }},
+    navigator: opts.userActivation === undefined ? undefined : {{ userActivation: opts.userActivation }},
+    open: (url, target, features) => {{ openCalls.push({{ url, target, features }}); return null; }},
+    confirm: (msg) => {{ confirmCalls.push(msg); return confirmResult; }},
+    setTimeout: (fn, ms) => {{ const id = nextTimer++; timers.set(id, {{ at: now + ms, fn }}); return id; }},
+    clearTimeout: (id) => timers.delete(id),
+    addEventListener: (ev, fn) => {{
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    }},
+  }};
+  sandbox.window = sandbox;
+  vm.runInNewContext(fs.readFileSync({json.dumps(sync_path)}, "utf8"), sandbox, {{ filename: "host-viewer-sync.js" }});
+  vm.runInNewContext(fs.readFileSync({json.dumps(ui_path)}, "utf8"), sandbox, {{ filename: "host-viewer-ui.js" }});
+
+  function boot() {{
+    vm.runInNewContext(fs.readFileSync({json.dumps(viewer_path)}, "utf8"), sandbox, {{ filename: "host-viewer.js" }});
+  }}
+  function emitFrame(data) {{
+    const frame = elements.get("artifact-frame");
+    const msg = Object.assign({{ channel: "local-artifacts:v1", nonce: frame._nonce }}, data);
+    for (const fn of (winListeners.get("message") || [])) {{
+      fn({{ source: frame.contentWindow, origin: "null", data: msg }});
+    }}
+  }}
+  function emitWin(ev, data) {{
+    for (const fn of (winListeners.get(ev) || [])) fn(data || {{}});
+  }}
+  function advance(ms) {{
+    const target = now + ms;
+    while (true) {{
+      let pick = null;
+      for (const [id, t] of timers.entries()) {{
+        if (t.at <= target && (!pick || t.at < pick.at)) pick = {{ id, at: t.at, fn: t.fn }};
+      }}
+      if (!pick) break;
+      now = pick.at; timers.delete(pick.id); pick.fn();
+    }}
+    now = target;
+  }}
+  async function flush() {{ for (let i = 0; i < 40; i++) await Promise.resolve(); }}
+  function okJson(obj, status) {{
+    return Promise.resolve({{ ok: (status || 200) < 400, status: status || 200, json: () => Promise.resolve(obj) }});
+  }}
+  function deferred() {{
+    let resolve, reject;
+    const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+    return {{ promise, resolve, reject }};
+  }}
+  function responses(reqId) {{
+    return posted.filter((m) => m.type === "host.response" && m.reqId === reqId);
+  }}
+  async function bootAndReady(pushMode) {{
+    nextFetchHandler = (url) => {{
+      if (url.includes("/render")) {{
+        elements.get("artifact-frame")._nonce = "fn_nav";
+        return okJson({{
+          frame_nonce: "fn_nav", host_nonce: "hn_nav", rendered_version: 1, state_revision: 1,
+          artifact: {{ artifact_id: currentId, title: "Nav", version: 1, display_badge: "active", push_mode: pushMode || "explicit_submit" }},
+          media: [], stream_cursor: 2, srcdoc: "<html></html>",
+        }});
+      }}
+      return okJson({{}});
+    }};
+    boot();
+    await flush();
+    elements.get("artifact-frame").dispatch("load");
+    emitFrame({{ type: "bridge.ready" }});
+    await flush();
+  }}
+  return {{
+    elements, posted, apiCalls, toasts, navCalls, openCalls, confirmCalls, sandbox,
+    setFetch: (fn) => {{ nextFetchHandler = fn; }},
+    setConfirmResult: (v) => {{ confirmResult = v; }},
+    setAssignThrows: (v) => {{ assignThrows = v; }},
+    setUserActivation: (a) => {{ sandbox.navigator = a === undefined ? undefined : {{ userActivation: {{ isActive: a }} }}; }},
+    openLightbox: () => {{ lightboxOpen = true; }},
+    lightboxCloses: () => lightboxCloses,
+    boot, bootAndReady, emitFrame, emitWin, advance, flush, okJson, deferred, responses,
+    sse: () => sseHandlers,
+  }};
+}}
+
+(async () => {{
+  // 2. FRAME_NOT_READY, malformed reqId, string newTab, whitespace wire ID, same-artifact no-op
+  const hVal = makeHarness({{ userActivation: {{ isActive: true }} }});
+  hVal.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hVal.elements.get("artifact-frame")._nonce = "fn_v";
+      return hVal.okJson({{
+        frame_nonce: "fn_v", host_nonce: "hn_v", rendered_version: 1, state_revision: 0,
+        artifact: {{ artifact_id: CUR, title: "V", version: 1, display_badge: "active" }},
+        media: [], stream_cursor: 1, srcdoc: "<html></html>",
+      }});
+    }}
+    return hVal.okJson({{}});
+  }});
+  hVal.boot();
+  await hVal.flush();
+  hVal.elements.get("artifact-frame").dispatch("load");
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "pre_ready", artifactId: OTHER }});
+  assert.strictEqual(hVal.responses("pre_ready")[0].code, "FRAME_NOT_READY");
+
+  hVal.emitFrame({{ type: "bridge.ready" }});
+  await hVal.flush();
+
+  const postedBeforeBad = hVal.posted.length;
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "", artifactId: OTHER }});
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: 42, artifactId: OTHER }});
+  assert.strictEqual(hVal.posted.length, postedBeforeBad);
+  assert.strictEqual(hVal.navCalls.length, 0);
+
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "bad_tab", artifactId: OTHER, newTab: "true" }});
+  assert.strictEqual(hVal.responses("bad_tab")[0].code, "INVALID_REQUEST");
+
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "ws_id", artifactId: " " + OTHER }});
+  assert.strictEqual(hVal.responses("ws_id")[0].code, "INVALID_ARTIFACT_ID");
+
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "same", artifactId: CUR }});
+  const sameRes = hVal.responses("same")[0];
+  assert.strictEqual(sameRes.ok, true);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(sameRes.result)), {{
+    artifactId: CUR, requested: false, navigated: false, newTab: false, sameArtifact: true,
+  }});
+  assert.strictEqual(hVal.navCalls.length, 0);
+  assert.strictEqual(hVal.confirmCalls.length, 0);
+
+  // 3. newTab: true with window.open returning null
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "nt_1", artifactId: OTHER, newTab: true }});
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(hVal.openCalls[0])), {{
+    url: "/a/" + OTHER, target: "_blank", features: "noopener,noreferrer",
+  }});
+  const ntRes = hVal.responses("nt_1")[0];
+  assert.strictEqual(ntRes.ok, true);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(ntRes.result)), {{
+    artifactId: OTHER, requested: true, navigated: true, newTab: true, sameArtifact: false,
+  }});
+
+  // 4. Clean navigation: closes lightbox, suppresses toast, unconditional invalidateFrame on iframe load
+  const closesBeforeNav = hVal.lightboxCloses();
+  hVal.openLightbox();
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "nav_clean", artifactId: OTHER }});
+  assert.strictEqual(hVal.lightboxCloses(), closesBeforeNav + 1);
+  assert.strictEqual(hVal.navCalls[0], "/a/" + OTHER);
+  assert.strictEqual(hVal.responses("nav_clean")[0].ok, true);
+  // Second nav while navigationCommitInFlight -> NAVIGATION_IN_PROGRESS
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "nav_dup", artifactId: THIRD }});
+  assert.strictEqual(hVal.responses("nav_dup")[0].code, "NAVIGATION_IN_PROGRESS");
+  // iframe load during hostNavigating suppresses warning toast & STILL invalidates frame
+  const disposeBefore = hVal.posted.filter((m) => m.type === "host.dispose").length;
+  hVal.elements.get("artifact-frame").dispatch("load");
+  assert.strictEqual(hVal.posted.filter((m) => m.type === "host.dispose").length, disposeBefore + 1);
+  assert.strictEqual(hVal.toasts.filter((t) => t.msg.includes("unexpectedly")).length, 0);
+  assert.strictEqual(hVal.elements.get("update-banner").hidden, true);
+  // Bridge disconnected by invalidateFrame: further messages ignored
+  const postedAfterInv = hVal.posted.length;
+  hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "after_inv", artifactId: THIRD }});
+  assert.strictEqual(hVal.posted.length, postedAfterInv);
+
+  // 5. location.assign synchronous throw recovery
+  const hThrow = makeHarness({{ userActivation: {{ isActive: true }} }});
+  await hThrow.bootAndReady();
+  hThrow.setAssignThrows(true);
+  hThrow.emitFrame({{ type: "bridge.open_artifact", reqId: "nav_throw", artifactId: OTHER }});
+  const throwResps = hThrow.responses("nav_throw");
+  assert.ok(throwResps.some((r) => r.ok === false && r.code === "NAVIGATION_FAILED"));
+  hThrow.setAssignThrows(false);
+  hThrow.emitFrame({{ type: "bridge.open_artifact", reqId: "nav_retry", artifactId: THIRD }});
+  assert.strictEqual(hThrow.responses("nav_retry")[0].ok, true);
+  assert.strictEqual(hThrow.navCalls[1], "/a/" + THIRD);
+
+  // 6. pageshow(persisted:true) resets navigationCommitInFlight & clears recovery timer
+  const hBf = makeHarness({{ userActivation: {{ isActive: true }} }});
+  await hBf.bootAndReady();
+  hBf.emitFrame({{ type: "bridge.open_artifact", reqId: "bf_1", artifactId: OTHER }});
+  assert.strictEqual(hBf.responses("bf_1")[0].ok, true);
+  hBf.emitWin("pageshow", {{ persisted: true }});
+  hBf.emitFrame({{ type: "bridge.open_artifact", reqId: "bf_2", artifactId: THIRD }});
+  assert.strictEqual(hBf.responses("bf_2")[0].ok, true);
+  assert.strictEqual(hBf.navCalls[1], "/a/" + THIRD);
+  // 4000ms recovery timer also clears navigationCommitInFlight if navigation is abandoned
+  hBf.emitFrame({{ type: "bridge.open_artifact", reqId: "bf_locked", artifactId: OTHER }});
+  assert.strictEqual(hBf.responses("bf_locked")[0].code, "NAVIGATION_IN_PROGRESS");
+  hBf.advance(4000);
+  hBf.emitFrame({{ type: "bridge.open_artifact", reqId: "bf_after_timer", artifactId: OTHER }});
+  assert.strictEqual(hBf.responses("bf_after_timer")[0].ok, true);
+
+  // 7. Host userActivation.isActive === false requires confirm (and force:true is ignored!)
+  const hAct = makeHarness({{ userActivation: {{ isActive: false }} }});
+  await hAct.bootAndReady();
+  hAct.setConfirmResult(false);
+  hAct.emitFrame({{ type: "bridge.open_artifact", reqId: "act_no", artifactId: OTHER, force: true }});
+  assert.strictEqual(hAct.confirmCalls.length, 1);
+  assert.strictEqual(hAct.responses("act_no")[0].code, "USER_CANCELLED");
+  assert.strictEqual(hAct.navCalls.length, 0);
+  hAct.emitFrame({{ type: "bridge.open_artifact", reqId: "act_nt_no", artifactId: OTHER, newTab: true, force: true }});
+  assert.strictEqual(hAct.confirmCalls.length, 2);
+  assert.strictEqual(hAct.responses("act_nt_no")[0].code, "USER_CANCELLED");
+  assert.strictEqual(hAct.openCalls.length, 0);
+  hAct.setConfirmResult(true);
+  hAct.emitFrame({{ type: "bridge.open_artifact", reqId: "act_yes", artifactId: OTHER }});
+  assert.strictEqual(hAct.responses("act_yes")[0].ok, true);
+  assert.strictEqual(hAct.navCalls.length, 1);
+
+  // 8. Unsaved work: DIRTY, duplicate bridge.ready, overlapping save + intervening edit, failed write + later success
+  const hSave = makeHarness({{ userActivation: {{ isActive: true }} }});
+  await hSave.bootAndReady("debounced_live");
+  const saveQueue = [];
+  let submitDef = null;
+  hSave.setFetch((url) => {{
+    if (url.includes("/events")) {{ submitDef = hSave.deferred(); return submitDef.promise; }}
+    if (url.includes("/state")) {{ const d = hSave.deferred(); saveQueue.push(d); return d.promise; }}
+    return hSave.okJson({{}});
+  }});
+
+  hSave.emitFrame({{ type: "bridge.dirty", dirty: true }});
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  // Duplicate bridge.ready while DIRTY MUST NOT reset to CLEAN
+  hSave.emitFrame({{ type: "bridge.ready" }});
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  // force: true ignored while DIRTY
+  hSave.setConfirmResult(false);
+  hSave.emitFrame({{ type: "bridge.open_artifact", reqId: "dirty_nav", artifactId: OTHER, force: true }});
+  assert.strictEqual(hSave.responses("dirty_nav")[0].code, "USER_CANCELLED");
+  assert.ok(hSave.confirmCalls[hSave.confirmCalls.length - 1].includes("unsaved"));
+
+  // Overlapping save with intervening edit -> stays DIRTY after save succeeds
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s1", merge: true, data: {{ a: 1 }} }});
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "SAVING");
+  hSave.emitFrame({{ type: "bridge.dirty", dirty: true }}); // intervening edit!
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 2 }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  hSave.emitFrame({{ type: "bridge.open_artifact", reqId: "post_ov_nav", artifactId: OTHER }});
+  assert.strictEqual(hSave.responses("post_ov_nav")[0].code, "USER_CANCELLED");
+
+  // Failed write sets writeFailed + DIRTY; later save covering latest dirtySeq clears it
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s2", merge: true, data: {{ a: 2 }} }});
+  saveQueue.shift().resolve({{ ok: false, status: 500, json: () => Promise.resolve({{ error: {{ message: "err" }} }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s3", merge: true, data: {{ a: 3 }} }});
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 3 }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // Standalone submit enters SAVING & blocks navigation without confirm
+  hSave.emitFrame({{ type: "bridge.submit", reqId: "sub_only", action: "send", state: {{ a: 3 }} }});
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "SAVING");
+  const confirmsBeforeSub = hSave.confirmCalls.length;
+  hSave.emitFrame({{ type: "bridge.open_artifact", reqId: "sub_nav", artifactId: OTHER }});
+  assert.strictEqual(hSave.confirmCalls.length, confirmsBeforeSub + 1);
+  assert.strictEqual(hSave.responses("sub_nav")[0].code, "USER_CANCELLED");
+  submitDef.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 4, event_id: "e1" }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // Duplicate bridge.ready while CONFLICT MUST NOT reset to CLEAN
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s_conf", merge: true, data: {{ a: 4 }} }});
+  saveQueue.shift().resolve({{ ok: false, status: 409, json: () => Promise.resolve({{ error: {{ message: "conflict" }} }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CONFLICT");
+  hSave.emitFrame({{ type: "bridge.ready" }});
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CONFLICT");
+
+  // pendingSubmit (confirm banner open) counts as unsaved work even when CLEAN
+  const hPend = makeHarness({{ userActivation: {{ isActive: true }} }});
+  await hPend.bootAndReady("explicit_submit");
+  hPend.setConfirmResult(false);
+  hPend.emitFrame({{ type: "bridge.submit", reqId: "pend_sub", action: "approve", state: {{}} }});
+  assert.strictEqual(hPend.elements.get("artifact-lifecycle").textContent, "CLEAN");
+  assert.strictEqual(hPend.elements.get("confirm-banner").hidden, false);
+  hPend.emitFrame({{ type: "bridge.open_artifact", reqId: "pend_nav", artifactId: OTHER }});
+  assert.strictEqual(hPend.responses("pend_nav")[0].code, "USER_CANCELLED");
+  assert.ok(hPend.confirmCalls[0].includes("unsaved"));
 
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});

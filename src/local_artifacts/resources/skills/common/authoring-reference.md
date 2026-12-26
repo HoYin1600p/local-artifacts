@@ -113,6 +113,42 @@ Resolves a same-artifact media target (`<media_id>`, `<media_id>.<ext>`, `/media
 ### `refreshMediaToken() -> Promise<string>`
 Requests a fresh `?mt=` capability token from the host (`POST /api/v1/browser/artifacts/{artifact_id}/media-token`) for long-lived `bearer_only` tabs, updates the private token used by `mediaUrl(...)`, `getMedia()`, and `openLightbox(...)`, and resolves with the refreshed token string. Token rotation is monotonic — older expiring tokens never overwrite a newer active token, and `mediaToken` is never exposed on `getMeta()`. On token-only rotation (no media list change), the SDK updates its private token cache silently without firing a redundant `onMediaChanged` event or disrupting playing `<video>` elements; read fresh URLs via `getMedia()` or `mediaUrl()` when mounting new elements.
 
+### `openArtifact(idOrUrl, opts?) -> Promise<{ artifactId, requested, navigated, newTab, sameArtifact }>`
+Requests host-mediated navigation to another artifact on the same `local-artifacts` origin.
+- **Accepted `idOrUrl` formats:**
+  - Bare canonical `art_<hex>` (`16..64` lowercase hex characters)
+  - Same-origin path `/a/art_<hex>`
+  - Full URL `http(s)://<parentOrigin>/a/art_<hex>` (e.g. `https://artifacts.example.ts.net/a/art_0123456789abcdef`)
+  - Rejects query strings, fragments, `..`, `%`, `\`, control characters, and cross-origin URLs.
+- **Options:** `opts.newTab` (boolean, optional) requests opening the target in a new browser tab.
+- **Return value:** Promise resolving to `{ artifactId, requested, navigated, newTab, sameArtifact }`.
+  - Same-tab settlement is best-effort as the page unloads.
+  - Because `window.open(..., "noopener,noreferrer")` returns `null` per WHATWG, `requested: true` indicates the open request was issued (not a guarantee against popup blocking).
+- **Error codes:**
+  - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`
+  - *Host:* `INVALID_REQUEST`, `FRAME_NOT_READY`, `NAVIGATION_IN_PROGRESS`, `USER_CANCELLED`, `NAVIGATION_UNAVAILABLE`, `NAVIGATION_FAILED`
+- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` / `submit` calls to succeed before proceeding, aborting with `WRITE_FAILED` if any fails.
+- **Security & user activation:**
+  - Requires a single-use 5s SDK gesture window (`isTrusted === true`; `touchstart`, `wheel`, and `input` do not grant activation) plus a host-side `navigator.userActivation.isActive` check.
+  - The host prompts with a trusted `window.confirm` whenever unsaved work exists or host activation cannot be established — untrusted iframe code cannot bypass this check (`force` is ignored).
+
+### Automatic 1-Tap Artifact Navigation
+The SDK automatically intercepts primary unmodified clicks and delegates them to `openArtifact(...)`:
+- **Matched elements:** `<a href="/a/art_<hex>">`, `<a href="<parentOrigin>/a/art_<hex>">`, and `[data-artifact-id="art_<hex>"]`.
+- **New tab:** add `data-artifact-new-tab` or `target="_blank"`.
+- **Opt-out & modifiers:** `data-no-open-artifact`, `download`, non-standard `target`, modifier clicks, and right/middle-clicks skip interception.
+- **Lightbox precedence:** an explicit `img[data-lightbox]` inside a link opens the fullscreen lightbox and prevents navigation; an ordinary `<img>` inside `[data-artifact-id]` navigates only.
+- **Browser caveats:** real iOS Safari and desktop browser checks remain recommended for popup blocking, transient activation timing, and bfcache Back restoration.
+
+```html
+<!-- Same-tab link -->
+<a href="/a/art_0123456789abcdef">Open Summary</a>
+<!-- New-tab card -->
+<button type="button" data-artifact-id="art_0123456789abcdef" data-artifact-new-tab>Open in New Tab</button>
+<!-- Opt out of interception -->
+<a href="https://artifacts.example.test/a/art_0123456789abcdef" data-no-open-artifact>Raw Link</a>
+```
+
 ### Smart HTML Auto-Reload Guard
 When a newer HTML version is published while an artifact is open, the host automatically checks whether it is safe to reload without disrupting the user:
 - Auto-reload proceeds **only** when the artifact is `CLEAN` (no unsaved edits, not saving, not in conflict), viewing `"latest"`, no submit confirmation or submit request is in flight, the lightbox is closed, no editable host or iframe input is focused, no `<video>`/`<audio>` element is actively playing, and both host and iframe have been idle for at least `1500ms`.

@@ -31,7 +31,7 @@ If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${H
 ## Authoring Rules (Summary)
 
 - No external CDN links. Request vendored libraries via `libraries: ["chartjs", "marked", "mermaid", "lucide"]`.
-- No `fetch()`, `XMLHttpRequest`, or `WebSocket` inside artifact HTML. Use `window.ArtifactBridge.getState()`, `saveState()`, `submit()`, `onHostMessage()`, `onStateChanged()`, `getMedia()`, `onMediaChanged()`, `setDirty()`, `ready()`, `openLightbox()`, and `mediaUrl()`.
+- No `fetch()`, `XMLHttpRequest`, or `WebSocket` inside artifact HTML. Use `window.ArtifactBridge.getState()`, `saveState()`, `submit()`, `onHostMessage()`, `onStateChanged()`, `getMedia()`, `onMediaChanged()`, `setDirty()`, `ready()`, `openLightbox()`, `mediaUrl()`, and `openArtifact()`.
 - Mobile-first layout (`min-height: 100dvh`, `16px` input font size floor, `env(safe-area-inset-bottom)` padding).
 - Default to `push_mode: "explicit_submit"` unless continuous debounced updates are explicitly requested.
 
@@ -43,6 +43,14 @@ If an MCP `publish_artifact` call rejects `session_id` or reports a literal `${H
 - **Supported formats:** PNG, JPG, WebP, GIF, MP4, WebM, MOV, MP3, WAV, OGG (never SVG, HTML, or JS attachments). Header validation does not guarantee browser codec support across all devices.
 - **Mobile video & host lightbox:** render videos with `<video controls playsinline>`. `<img>` tags auto-open the built-in host fullscreen lightbox on tap/click; opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or call `ArtifactBridge.openLightbox({ items, index })` / `ArtifactBridge.mediaUrl(...)`.
 - **Live galleries & smart auto-reload:** new uploads/deletes stream over SSE to `getMedia()` / `onMediaChanged()` without reloading the iframe — reconcile DOM nodes by `media_id` to preserve playing `<video>` and scroll position (persist `media_id`/`src`, never resolved `url` with `?mt=`). Smart auto-reload defers HTML updates to a banner when the user is editing, viewing the lightbox, or playing media.
+
+## Artifact Navigation (`openArtifact`)
+
+- **SDK method:** `ArtifactBridge.openArtifact(idOrUrl, { newTab? })` accepts bare canonical `art_<hex>` (`16..64` lowercase hex chars), `/a/art_<hex>`, or `http(s)://<parentOrigin>/a/art_<hex>`; rejects query strings, fragments, `..`, `%`, `\`, control chars, and cross-origin URLs.
+- **Return & errors:** resolves to `{ artifactId, requested, navigated, newTab, sameArtifact }` (same-tab settlement is best-effort on unload; `window.open(..., "noopener,noreferrer")` returns `null` per WHATWG so `requested: true` means issued). Errors: SDK pre-flight `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`; host `INVALID_REQUEST`, `FRAME_NOT_READY`, `NAVIGATION_IN_PROGRESS`, `USER_CANCELLED`, `NAVIGATION_UNAVAILABLE`, `NAVIGATION_FAILED`.
+- **Write barrier & security:** same-tab navigation to a different artifact waits for pending `saveState`/`submit` calls (aborting with `WRITE_FAILED` on failure). Protected by a single-use 5s SDK gesture window (`isTrusted === true`; `touchstart`/wheel/input do not grant activation) plus host `navigator.userActivation.isActive`; host prompts with trusted `window.confirm` whenever unsaved work exists or host activation cannot be established (`force` is ignored).
+- **Auto 1-tap click interception:** primary unmodified clicks on `<a href="/a/art_<hex>">`, `<a href="<parentOrigin>/a/art_<hex>">`, and `[data-artifact-id="art_<hex>"]` delegate to `openArtifact`. Opt out / bypass with `data-no-open-artifact`, `download`, non-standard `target`, modifier clicks, or right/middle-click; open in a new tab with `data-artifact-new-tab` or `target="_blank"`. Explicit `img[data-lightbox]` inside a link opens lightbox and prevents navigation; ordinary `<img>` inside `[data-artifact-id]` navigates only.
+- **Browser caveats:** real iOS Safari / desktop browser checks remain recommended for popup blocking, transient activation, and bfcache Back restoration.
 
 ## Handling `<artifact_event>` Wake Messages & Deferred Pickup
 

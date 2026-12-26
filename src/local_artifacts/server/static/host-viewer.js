@@ -74,6 +74,8 @@
   var pendingSubmit = null;
   var submitInFlight = false;
   var savesInFlight = 0;
+  var dirtySeq = 0, cleanCoveredSeq = 0, writeFailed = false, frameReadyReceived = false;
+  var hostNavigating = false, navigationCommitInFlight = false, navRecoveryTimer = null;
   var deferredDuringSubmitVersion = null;
   var submitExemptActive = false;
   var submitStartedAt = 0;
@@ -233,28 +235,26 @@
     cur.resolve();
   }
 
+  function clearNavState() {
+    if (navRecoveryTimer !== null) { clearTimeout(navRecoveryTimer); navRecoveryTimer = null; }
+    hostNavigating = false; navigationCommitInFlight = false;
+  }
+
   function invalidateFrame(reason) {
     if (lightbox) lightbox.close();
     cancelPendingActivityQuery();
+    clearNavState();
     postToFrame("host.dispose", { reason: reason || "reload" });
     resolvePendingBeforeReload();
-    frameNonce = "";
-    hostNonce = "";
-    frameBootstrapped = false;
-    frameEditing = false;
-    framePlayingMedia = false;
-    frameLastInteractionAt = 0;
-    submitInFlight = false;
-    savesInFlight = 0;
+    frameNonce = ""; hostNonce = "";
+    frameBootstrapped = false; frameReadyReceived = false;
+    frameEditing = false; framePlayingMedia = false; frameLastInteractionAt = 0;
+    submitInFlight = false; savesInFlight = 0;
+    dirtySeq = 0; cleanCoveredSeq = 0; writeFailed = false;
     deferredDuringSubmitVersion = null;
-    submitExemptActive = false;
-    submitStartedAt = 0;
-    deferredStateUpdate = false;
+    submitExemptActive = false; submitStartedAt = 0; deferredStateUpdate = false;
     sync.resetRateState(rateState);
-    if (pendingSubmit) {
-      pendingSubmit = null;
-      chrome.hideConfirmBanner();
-    }
+    if (pendingSubmit) { pendingSubmit = null; chrome.hideConfirmBanner(); }
   }
 
   function notifyBeforeReload(newVersion) {
@@ -321,6 +321,8 @@
     var seq = ++loadSeq;
     var explicit = Boolean(opts && opts.explicit);
     cancelPendingActivityQuery();
+    clearNavState();
+    frameReadyReceived = false;
     syncController.onNewGeneration(seq);
     pendingBootUpdateVersion = null;
     deferredStateUpdate = false;
@@ -351,7 +353,9 @@
   if (els.iframe) {
     els.iframe.addEventListener("load", function () {
       if (!frameBootstrapped) { frameBootstrapped = true; return; }
-      invalidateFrame("unexpected_iframe_load");
+      var suppressToast = hostNavigating;
+      invalidateFrame(suppressToast ? "host_navigation" : "unexpected_iframe_load");
+      if (suppressToast) return;
       host.showToast("Frame reloaded unexpectedly; bridge disconnected for safety.", "warn");
       setManualReloadRequired(pendingUpdateVersion, "Frame navigated unexpectedly — reload artifact safely.");
     });
@@ -450,32 +454,57 @@
     queryFrameActivityAndMaybeReload(targetVer, fromSettled);
   }
 
-  function handleWriteError(res, reqId, fallbackCode, fallbackMsg, toast, remainingSaves) {
+  function handleWriteError(res, reqId, fallbackCode, fallbackMsg, toast) {
     if (res.networkError) {
-      if (remainingSaves === 0 && lifecycleState !== "CONFLICT") setHostState("DIRTY");
       var netMsg = String((res.networkError && res.networkError.message) || fallbackMsg);
       respondToFrame(reqId, false, { code: "NETWORK_ERROR", error: netMsg });
       if (toast) host.showToast(netMsg, "error");
-      return true;
+      return "error";
     }
     if (res.status === 409) {
       setHostState("CONFLICT");
       chrome.setConflictVisible(true);
       respondToFrame(reqId, false, ui.errDetails(res, "STATE_CONFLICT", "State conflict"));
-      return true;
+      return "conflict";
     }
     if (!res.ok) {
-      if (remainingSaves === 0 && lifecycleState !== "CONFLICT") setHostState("DIRTY");
       var info = ui.errDetails(res, fallbackCode, fallbackMsg);
       respondToFrame(reqId, false, info);
       if (toast) host.showToast(info.error, "error");
-      return true;
+      return "error";
     }
-    return false;
+    return "";
+  }
+
+  function hasUnsavedWork() {
+    return (lifecycleState === "DIRTY" || lifecycleState === "SAVING" || lifecycleState === "CONFLICT" ||
+      cleanCoveredSeq < dirtySeq || writeFailed || savesInFlight > 0 || submitInFlight || Boolean(pendingSubmit));
+  }
+
+  function settleWrite(opLoadSeq, kind, outcome, opDirtySeq) {
+    if (opLoadSeq !== loadSeq) return;
+    if (kind === "save") savesInFlight = Math.max(0, savesInFlight - 1);
+    else submitInFlight = false;
+    if (lifecycleState !== "CONFLICT") {
+      if (outcome === "error") { writeFailed = true; setHostState("DIRTY"); }
+      else if (outcome === "ok") {
+        cleanCoveredSeq = Math.max(cleanCoveredSeq, opDirtySeq);
+        if (cleanCoveredSeq >= dirtySeq) writeFailed = false;
+      }
+      if (savesInFlight === 0 && !submitInFlight) {
+        setHostState((writeFailed || cleanCoveredSeq < dirtySeq) ? "DIRTY" : (manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN"));
+      }
+    }
+    if (kind === "submit" && deferredDuringSubmitVersion !== null) {
+      var deferred = deferredDuringSubmitVersion;
+      deferredDuringSubmitVersion = null;
+      handleVersionUpdate(deferred, { fromSettledSubmit: true });
+    }
   }
 
   function executeSaveState(reqId, msg) {
     var opLoadSeq = loadSeq;
+    var opDirtySeq = dirtySeq;
     savesInFlight += 1;
     setHostState("SAVING");
     var isMerge = msg.merge !== false;
@@ -491,28 +520,20 @@
 
     return api.json("/state", { method: isMerge ? "PATCH" : "PUT", body: JSON.stringify(body) }).then(function (res) {
       if (opLoadSeq !== loadSeq) return;
-      savesInFlight = Math.max(0, savesInFlight - 1);
-      if (handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false, savesInFlight)) return;
-
+      var errKind = handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false);
+      if (errKind) { settleWrite(opLoadSeq, "save", errKind, opDirtySeq); return; }
       var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
       currentRevision = Math.max(currentRevision, serverRev);
-      if (savesInFlight === 0 && lifecycleState === "SAVING") setHostState("CLEAN");
+      settleWrite(opLoadSeq, "save", "ok", opDirtySeq);
       var authState = res.data && res.data.state && typeof res.data.state === "object" ? res.data.state
         : (res.data && res.data.draft_state && typeof res.data.draft_state === "object" ? res.data.draft_state : undefined);
       respondToFrame(reqId, true, { stateRevision: currentRevision, state: authState, result: { stateRevision: currentRevision } });
     });
   }
 
-  function settleSubmit(opLoadSeq) {
-    if (opLoadSeq !== loadSeq) return;
-    submitInFlight = false;
-    var deferred = deferredDuringSubmitVersion;
-    deferredDuringSubmitVersion = null;
-    if (deferred !== null) handleVersionUpdate(deferred, { fromSettledSubmit: true });
-  }
-
   function executeSubmitEvent(reqId, msg) {
     var opLoadSeq = loadSeq;
+    var opDirtySeq = dirtySeq;
     submitInFlight = true;
     submitExemptActive = false;
     submitStartedAt = Date.now();
@@ -532,14 +553,10 @@
     };
     return api.json("/events", { method: "POST", body: JSON.stringify(body) }).then(function (res) {
       if (opLoadSeq !== loadSeq) return;
-      if (handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true, savesInFlight)) {
-        submitExemptActive = false;
-        settleSubmit(opLoadSeq);
-        return;
-      }
+      var errKind = handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true);
+      if (errKind) { submitExemptActive = false; settleWrite(opLoadSeq, "submit", errKind, opDirtySeq); return; }
       var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
       currentRevision = Math.max(currentRevision, serverRev);
-      if (savesInFlight === 0 && lifecycleState === "SAVING") setHostState("CLEAN");
       submitExemptActive = (hostInteractionGen === submitHostInteractionGen && frameInteractionGen === submitFrameInteractionGen);
       host.showToast("Sent to agent.", "success");
       respondToFrame(reqId, true, {
@@ -552,7 +569,7 @@
           workflowStatus: res.data && res.data.workflow_status,
         },
       });
-      settleSubmit(opLoadSeq);
+      settleWrite(opLoadSeq, "submit", "ok", opDirtySeq);
       refreshMetadata();
     });
   }
@@ -659,8 +676,11 @@
   });
 
   function onBridgeReady() {
+    if (frameReadyReceived) return;
+    frameReadyReceived = true;
     setHostState("READY");
-    setHostState("CLEAN");
+    if (writeFailed || cleanCoveredSeq < dirtySeq) setHostState("DIRTY");
+    else setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
     postToFrame("host.theme", { theme: host.getTheme() });
     syncController.markFrameReady(loadSeq, initialMedia, initialTokenInfo, {
       startReqSeq: renderStartReqSeq,
@@ -680,10 +700,60 @@
   }
 
   function handleBridgeDirty(data) {
-    if (data.dirty && (lifecycleState === "CLEAN" || lifecycleState === "DIRTY" || lifecycleState === "UPDATE_AVAILABLE")) {
-      setHostState("DIRTY");
-    } else if (!data.dirty && lifecycleState === "DIRTY") {
+    if (data.dirty) {
+      dirtySeq += 1;
+      if (lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT") setHostState("DIRTY");
+      return;
+    }
+    cleanCoveredSeq = dirtySeq;
+    writeFailed = false;
+    if (savesInFlight === 0 && !submitInFlight && lifecycleState !== "CONFLICT") {
       setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
+    }
+  }
+
+  function navErr(reqId, code, error) { respondToFrame(reqId, false, { code: code, error: error }); }
+  function navOk(reqId, id, reqd, newTab, same) {
+    respondToFrame(reqId, true, { result: { artifactId: id, requested: reqd, navigated: reqd, newTab: newTab, sameArtifact: same } });
+  }
+
+  function handleOpenArtifact(data) {
+    var reqId = data && typeof data.reqId === "string" ? data.reqId : "";
+    if (!reqId) return;
+    if (!frameReadyReceived) { navErr(reqId, "FRAME_NOT_READY", "Frame is not ready"); return; }
+    if (navigationCommitInFlight) { navErr(reqId, "NAVIGATION_IN_PROGRESS", "Navigation in progress"); return; }
+    if (data.newTab !== undefined && typeof data.newTab !== "boolean") { navErr(reqId, "INVALID_REQUEST", "newTab must be boolean"); return; }
+    var newTab = Boolean(data.newTab);
+    var targetId = sync.normalizeArtifactId(data.artifactId);
+    if (!targetId) { navErr(reqId, "INVALID_ARTIFACT_ID", "Invalid artifact ID"); return; }
+    var sameArtifact = targetId === artifactId;
+    if (sameArtifact && !newTab) { navOk(reqId, targetId, false, false, true); return; }
+    var hostAct = window.navigator && window.navigator.userActivation;
+    var hostActivated = !hostAct || hostAct.isActive === true;
+    var safePath = "/a/" + encodeURIComponent(targetId);
+    if (newTab) {
+      if (!hostActivated && !window.confirm("Open artifact " + targetId + " in a new tab?")) { navErr(reqId, "USER_CANCELLED", "Navigation cancelled"); return; }
+      if (typeof window.open !== "function") { navErr(reqId, "NAVIGATION_UNAVAILABLE", "New-tab navigation unavailable"); return; }
+      window.open(safePath, "_blank", "noopener,noreferrer");
+      navOk(reqId, targetId, true, true, sameArtifact);
+      return;
+    }
+    if (hasUnsavedWork()) {
+      if (!window.confirm("You have unsaved changes. Leave this artifact?")) { navErr(reqId, "USER_CANCELLED", "Navigation cancelled"); return; }
+    } else if (!hostActivated && !window.confirm("Open artifact " + targetId + "?")) {
+      navErr(reqId, "USER_CANCELLED", "Navigation cancelled"); return;
+    }
+    if (lightbox) lightbox.close();
+    cancelPendingActivityQuery();
+    hostNavigating = true; navigationCommitInFlight = true;
+    navRecoveryTimer = setTimeout(clearNavState, 4000);
+    navOk(reqId, targetId, true, false, false);
+    try {
+      if (typeof window.location.assign === "function") window.location.assign(safePath);
+      else window.location.href = safePath;
+    } catch (_navErr) {
+      clearNavState();
+      navErr(reqId, "NAVIGATION_FAILED", "Failed to navigate to artifact");
     }
   }
 
@@ -713,6 +783,7 @@
   bridgeHandlers["bridge.open_lightbox"] = function (data) {
     if (lightbox) lightbox.open({ items: data.items, index: data.index });
   };
+  bridgeHandlers["bridge.open_artifact"] = handleOpenArtifact;
   bridgeHandlers["media.refresh_token"] = function (data) { executeRefreshMediaToken(data.reqId); };
   bridgeHandlers["bridge.before_reload_ack"] = handleBeforeReloadAck;
 
@@ -862,7 +933,7 @@
     if (document.visibilityState === "visible") syncController.scheduleWakeCatchUp();
   });
   window.addEventListener("pageshow", function (ev) {
-    if (ev && ev.persisted) syncController.scheduleWakeCatchUp();
+    if (ev && ev.persisted) { clearNavState(); syncController.scheduleWakeCatchUp(); }
   });
   window.addEventListener("pagehide", function (ev) {
     if (ev && ev.persisted) return;

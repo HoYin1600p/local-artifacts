@@ -541,7 +541,8 @@ def test_static_js_files_pass_node_syntax_check_and_sdk_hardening() -> None:
     assert "Object.create(null)" in sdk_text
     assert "event.persisted" in sdk_text
     assert "title: String(rawMeta.title" in sdk_text
-    assert '"1.1.0"' in sdk_text
+    assert '"1.2.0"' in sdk_text
+    assert '"1.1.0"' not in sdk_text
     assert '"1.0.0"' not in sdk_text
 
 
@@ -819,7 +820,7 @@ assert.ok(prevFocusEl.calls.some((c) => c[0] === "focus"));
 assert.deepEqual(scrollCalls[0], [0, 120]);
 lb.destroy();
 
-// --- Test 2: ArtifactBridge SDK v1.1.0 (mediaUrl, mediaToken secrecy, openLightbox, click delegation) ---
+// --- Test 2: ArtifactBridge SDK v1.2.0 (mediaUrl, mediaToken secrecy, openLightbox, click delegation) ---
 const posted = [];
 const bootData = {
   frameNonce: "fn_1",
@@ -843,7 +844,7 @@ const bootEl = {
   textContent: JSON.stringify(bootData),
   parentNode: { removeChild() { bootRemoved = true; } },
 };
-const sdkDocListeners = new Map();
+const sdkDocListeners = { capture: new Map(), bubble: new Map() };
 const sdkWinListeners = new Map();
 let groupImgs = [];
 const sdkDoc = {
@@ -857,9 +858,10 @@ const sdkDoc = {
     if (sel === "img[data-lightbox-group]") return groupImgs;
     return [];
   },
-  addEventListener(ev, fn) {
-    if (!sdkDocListeners.has(ev)) sdkDocListeners.set(ev, []);
-    sdkDocListeners.get(ev).push(fn);
+  addEventListener(ev, fn, useCapture) {
+    const bucket = useCapture ? sdkDocListeners.capture : sdkDocListeners.bubble;
+    if (!bucket.has(ev)) bucket.set(ev, []);
+    bucket.get(ev).push(fn);
   },
 };
 const sdkWin = {
@@ -901,7 +903,7 @@ vm.runInNewContext(sdkActivityCode + "\n" + sdkCode, {
 assert.equal("__laBridgeInternals" in sdkWin, false);
 const bridge = sdkWin.ArtifactBridge;
 assert.equal(bootRemoved, true);
-assert.equal(bridge.getMeta().sdkVersion, "1.1.0");
+assert.equal(bridge.getMeta().sdkVersion, "1.2.0");
 assert.equal("mediaToken" in bridge.getMeta(), false);
 
 // mediaUrl handles bare ID, relative path, absolute path, query, and #t=0.5
@@ -961,9 +963,18 @@ function makeImg(attrs, opts) {
     },
   };
 }
-const clickHandlers = sdkDocListeners.get("click");
 const fireClick = (target, defaultPrevented) => {
-  for (const fn of clickHandlers) fn({ target, defaultPrevented: Boolean(defaultPrevented) });
+  const ev = {
+    type: "click",
+    target,
+    button: 0,
+    isTrusted: true,
+    defaultPrevented: Boolean(defaultPrevented),
+    preventDefault() { this.defaultPrevented = true; },
+  };
+  for (const fn of sdkDocListeners.capture.get("click") || []) fn(ev);
+  for (const fn of sdkDocListeners.bubble.get("click") || []) fn(ev);
+  return ev;
 };
 
 // Skipped cases (data-no-lightbox, link, defaultPrevented, onclick, role="button", tabindex, label/input/etc.)
@@ -1646,6 +1657,428 @@ assert.equal(bridge.getMedia()[0].url, `${origin}/media/${aid}/${mid1}?mt=3000.n
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "ALL_SDK_V1_1_EXT_TESTS_OK" in proc.stdout
+
+
+def test_node_vm_sdk_open_artifact_navigation_matrix() -> None:
+    node = shutil.which("node")
+    assert node, "node is required for SDK navigation VM tests"
+    static_dir = Path(__file__).resolve().parent.parent / "src" / "local_artifacts" / "server" / "static"
+    sdk_activity_path = (static_dir / "sdk" / "artifact-bridge-activity.js").as_posix()
+    sdk_path = (static_dir / "sdk" / "artifact-bridge.js").as_posix()
+
+    js_harness = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const sdkActivityCode = fs.readFileSync(process.env.LA_SDK_ACTIVITY_JS, "utf8");
+const sdkCode = fs.readFileSync(process.env.LA_SDK_JS, "utf8");
+const origin = "https://artifacts.example.ts.net";
+const curAid = "art_0000000000000001";
+const dstAid = "art_abcdef0123456789";
+const dstAid2 = "art_fedcba9876543210";
+
+function createHarness(navOpts) {
+  let nowMs = 50000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  function FakeDate() {}
+  FakeDate.now = () => nowMs;
+  function fakeSetTimeout(fn, delay) {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, at: nowMs + Math.max(0, Number(delay || 0)) });
+    return id;
+  }
+  function fakeClearTimeout(id) { timers.delete(id); }
+
+  const posted = [];
+  const docListeners = { capture: new Map(), bubble: new Map() };
+  const winListeners = new Map();
+  const bootData = {
+    frameNonce: "fn_nav",
+    hostNonce: "hn_nav",
+    parentOrigin: origin,
+    meta: {
+      artifactId: curAid,
+      version: 1,
+      title: "Nav Test",
+      pushMode: "explicit_submit",
+      debounceMs: 2000,
+      stateSchemaVersion: 1,
+      stateRevision: 1,
+      theme: "dark",
+    },
+    state: {},
+  };
+  const bootEl = { textContent: JSON.stringify(bootData), parentNode: { removeChild() {} } };
+  const fakeDoc = {
+    readyState: "complete",
+    documentElement: { setAttribute() {} },
+    hasFocus() { return true; },
+    querySelector(sel) { return sel.includes("la-bootstrap") ? bootEl : null; },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn, useCapture) {
+      const bucket = useCapture ? docListeners.capture : docListeners.bubble;
+      if (!bucket.has(ev)) bucket.set(ev, []);
+      bucket.get(ev).push(fn);
+    },
+  };
+  const fakeWin = {
+    navigator: (navOpts && navOpts.navigator) || {},
+    parent: { postMessage(msg, targetOrigin) { posted.push({ msg, targetOrigin }); } },
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {}, clear() {} },
+  };
+  fakeWin.window = fakeWin;
+
+  const unhandled = [];
+  function runCode(code) {
+    vm.runInNewContext(code, {
+      window: fakeWin,
+      document: fakeDoc,
+      TextEncoder,
+      console,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      Promise,
+      Map,
+      Set,
+      Object,
+      JSON,
+      Date: FakeDate,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Error,
+      TypeError,
+    });
+  }
+
+  // Test internals directly in an isolated pass before main SDK consumes/deletes it.
+  runCode(sdkActivityCode);
+  const internals = fakeWin.__laBridgeInternals;
+  runCode(sdkCode);
+
+  function dispatchHost(data) {
+    for (const fn of winListeners.get("message") || []) {
+      fn({ source: fakeWin.parent, origin, data: { channel: "local-artifacts:v1", hostNonce: "hn_nav", ...data } });
+    }
+  }
+  function dispatchCapture(evName, eventObj) {
+    const ev = { type: evName, isTrusted: true, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...eventObj };
+    for (const fn of docListeners.capture.get(evName) || []) fn(ev);
+    return ev;
+  }
+  function dispatchClick(eventObj) {
+    const ev = {
+      type: "click",
+      button: 0,
+      isTrusted: true,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      ...eventObj,
+    };
+    for (const fn of docListeners.capture.get("click") || []) fn(ev);
+    for (const fn of docListeners.bubble.get("click") || []) fn(ev);
+    return ev;
+  }
+  function dispatchWin(evName, eventObj) {
+    const ev = { type: evName, ...(eventObj || {}) };
+    for (const fn of winListeners.get(evName) || []) fn(ev);
+  }
+  return {
+    bridge: fakeWin.ArtifactBridge,
+    parseArtifactTarget: internals.parseArtifactTarget,
+    posted,
+    unhandled,
+    fakeWin,
+    advance(ms) { nowMs += ms; },
+    dispatchHost,
+    dispatchCapture,
+    dispatchClick,
+    dispatchWin,
+  };
+}
+
+function makeEl(tag, attrs, opts) {
+  const map = attrs || {};
+  const parent = (opts && opts.parent) || null;
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    parentNode: parent,
+    disabled: Boolean(opts && opts.disabled),
+    href: (opts && opts.idlHref) || undefined,
+    src: map.src || "",
+    currentSrc: (opts && opts.currentSrc) || "",
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(map, k); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; },
+    matches(sel) {
+      return sel.split(",").some((part) => {
+        const s = part.trim();
+        if (s === "a[href]") return el.tagName === "A" && el.hasAttribute("href");
+        if (s === "a") return el.tagName === "A";
+        if (s === "[data-artifact-id]") return el.hasAttribute("data-artifact-id");
+        if (s === "[data-no-open-artifact]") return el.hasAttribute("data-no-open-artifact");
+        if (s === "[data-no-lightbox]") return el.hasAttribute("data-no-lightbox");
+        if (s === "[onclick]") return el.hasAttribute("onclick");
+        if (s === '[role="button"]') return el.getAttribute("role") === "button";
+        if (s === '[tabindex]:not([tabindex="-1"])') return el.hasAttribute("tabindex") && el.getAttribute("tabindex") !== "-1";
+        return el.tagName === s.toUpperCase();
+      });
+    },
+    closest(sel) {
+      let cur = el.nodeType === 3 ? el.parentNode : el;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches && cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+  };
+  return el;
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+(async () => {
+  // 1. parseArtifactTarget strictness
+  const h = createHarness();
+  const p = h.parseArtifactTarget;
+  assert.equal(p(dstAid, origin, true), dstAid);
+  assert.equal(p(dstAid, origin, false), "");
+  assert.equal(p(`/a/${dstAid}`, origin, false), dstAid);
+  assert.equal(p(`${origin}/a/${dstAid}`, origin, false), dstAid);
+  assert.equal(p(`${origin.toUpperCase()}/a/${dstAid}`, origin, false), dstAid);
+  for (const bad of [
+    null, undefined, 123, {}, "", "   ",
+    "art_short",
+    "art_" + "A".repeat(16),
+    `/a/${dstAid}?q=1`,
+    `/a/${dstAid}#frag`,
+    `/a/../a/${dstAid}`,
+    `/a/%2e%2e/${dstAid}`,
+    `/a/${dstAid}%20`,
+    `\\a\\${dstAid}`,
+    `${dstAid}\n`,
+    "javascript:alert(1)",
+    `https://evil.example/a/${dstAid}`,
+    `//evil.example/a/${dstAid}`,
+    `${origin}.evil.example/a/${dstAid}`,
+    `${origin}`,
+    `${origin}/a/${dstAid}/extra`,
+  ]) {
+    assert.equal(p(bad, origin, true), "", `Expected reject for ${String(bad)}`);
+  }
+
+  // 2. Single-use user activation gating (no navigator.userActivation, iOS mode)
+  h.posted.length = 0;
+  await assert.rejects(() => h.bridge.openArtifact(dstAid), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  await assert.rejects(() => h.bridge.openArtifact("bad_id"), (e) => e.code === "INVALID_ARTIFACT_ID");
+
+  // Non-activating gestures: touchstart, wheel, input, pointerdown(touch), synthetic isTrusted:false
+  h.dispatchCapture("touchstart", { isTrusted: true });
+  h.dispatchCapture("wheel", { isTrusted: true });
+  h.dispatchCapture("input", { isTrusted: true });
+  h.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "touch" });
+  h.dispatchCapture("pointerup", { isTrusted: false });
+  h.dispatchCapture("keydown", { isTrusted: false });
+  h.dispatchCapture("click", { isTrusted: false });
+  await assert.rejects(() => h.bridge.openArtifact(dstAid), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+
+  // Expired activation (5001ms) fails; exact 5000ms succeeds once and consumes activation
+  h.dispatchCapture("pointerup", { isTrusted: true, pointerType: "touch" });
+  h.advance(5001);
+  await assert.rejects(() => h.bridge.openArtifact(dstAid), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+
+  h.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  h.advance(5000);
+  h.posted.length = 0;
+  const openP1 = h.bridge.openArtifact(dstAid, { newTab: false, force: true });
+  const req1 = h.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(req1);
+  assert.equal(req1.msg.artifactId, dstAid);
+  assert.equal(req1.msg.newTab, false);
+  assert.equal("force" in req1.msg, false);
+  h.dispatchHost({ type: "host.response", reqId: req1.msg.reqId, ok: true, result: { opened: true } });
+  assert.deepEqual(await openP1, { opened: true });
+
+  // Single-use: second call immediately fails without a new gesture
+  await assert.rejects(() => h.bridge.openArtifact(dstAid), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+
+  // Click capture records activation ONLY (does NOT emit bridge.activity)
+  h.posted.length = 0;
+  h.dispatchCapture("click", { isTrusted: true, target: makeEl("DIV") });
+  assert.equal(h.posted.filter((x) => x.msg.type === "bridge.activity").length, 0);
+  const openP2 = h.bridge.openArtifact(`/a/${dstAid2}`, { newTab: true });
+  const req2 = h.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(req2 && req2.msg.artifactId === dstAid2 && req2.msg.newTab === true);
+  h.dispatchHost({ type: "host.response", reqId: req2.msg.reqId, ok: true, result: { opened: true } });
+  await openP2;
+
+  // navigator.userActivation.isActive fallback
+  const hNative = createHarness({ navigator: { userActivation: { isActive: true } } });
+  const openNative = hNative.bridge.openArtifact(dstAid);
+  const reqNative = hNative.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(reqNative);
+  hNative.dispatchHost({ type: "host.response", reqId: reqNative.msg.reqId, ok: true, result: {} });
+  await openNative;
+
+  // 3. Queued saveState/submit barrier + failed-write WRITE_FAILED abort
+  const hW = createHarness();
+  hW.posted.length = 0;
+  const saveP = hW.bridge.saveState({ a: 1 });
+  const submitP = hW.bridge.submit("go", { b: 2 });
+  await flush();
+  const saveReq = hW.posted.find((x) => x.msg.type === "bridge.save_state");
+  assert.ok(saveReq);
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const navWaiting = hW.bridge.openArtifact(dstAid);
+  await flush();
+  // Still blocked on queued writes!
+  assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact"), false);
+  // newTab: true does NOT wait on pending writes
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const navNewTab = hW.bridge.openArtifact(dstAid2, { newTab: true });
+  const newTabReq = hW.posted.find((x) => x.msg.type === "bridge.open_artifact" && x.msg.newTab === true);
+  assert.ok(newTabReq);
+  hW.dispatchHost({ type: "host.response", reqId: newTabReq.msg.reqId, ok: true, result: {} });
+  await navNewTab;
+  // Complete save -> submit starts -> nav still waiting
+  hW.dispatchHost({ type: "host.response", reqId: saveReq.msg.reqId, ok: true, stateRevision: 2, result: { stateRevision: 2 } });
+  await saveP;
+  await flush();
+  const submitReq = hW.posted.find((x) => x.msg.type === "bridge.submit");
+  assert.ok(submitReq);
+  assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact" && x.msg.newTab === false), false);
+  hW.dispatchHost({ type: "host.response", reqId: submitReq.msg.reqId, ok: true, stateRevision: 3, result: { stateRevision: 3 } });
+  await submitP;
+  await flush();
+  const openAfterWrites = hW.posted.find((x) => x.msg.type === "bridge.open_artifact" && x.msg.newTab === false);
+  assert.ok(openAfterWrites);
+  hW.dispatchHost({ type: "host.response", reqId: openAfterWrites.msg.reqId, ok: true, result: {} });
+  await navWaiting;
+
+  // Failed saveState aborts navigation with WRITE_FAILED and never sends open_artifact
+  hW.posted.length = 0;
+  const badSave = hW.bridge.saveState({ fail: true });
+  await flush();
+  const badSaveReq = hW.posted.find((x) => x.msg.type === "bridge.save_state");
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const abortedNav = hW.bridge.openArtifact(dstAid);
+  hW.dispatchHost({ type: "host.response", reqId: badSaveReq.msg.reqId, ok: false, error: "disk full" });
+  await assert.rejects(badSave, /disk full/);
+  await assert.rejects(abortedNav, (e) => e.code === "WRITE_FAILED");
+  assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact"), false);
+
+  // Failed submit aborts navigation with WRITE_FAILED
+  hW.advance(400);
+  hW.posted.length = 0;
+  const badSub = hW.bridge.submit("bad", {});
+  await flush();
+  const badSubReq = hW.posted.find((x) => x.msg.type === "bridge.submit");
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const abortedNav2 = hW.bridge.openArtifact(dstAid);
+  hW.dispatchHost({ type: "host.response", reqId: badSubReq.msg.reqId, ok: false, error: "boom" });
+  await assert.rejects(badSub, /boom/);
+  await assert.rejects(abortedNav2, (e) => e.code === "WRITE_FAILED");
+  assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact"), false);
+
+  // 4. Lightbox vs navigation precedence
+  const hP = createHarness();
+  const anchor = makeEl("A", { href: `/a/${dstAid}` });
+  const lbImg = makeEl("IMG", { "data-lightbox": "", src: `/media/${curAid}/med_0123456789abcdef.png` }, { parent: anchor });
+  hP.posted.length = 0;
+  const lbEv = hP.dispatchClick({ target: lbImg });
+  assert.equal(lbEv.defaultPrevented, true);
+  assert.equal(hP.posted.filter((x) => x.msg.type === "bridge.open_lightbox").length, 1);
+  assert.equal(hP.posted.filter((x) => x.msg.type === "bridge.open_artifact").length, 0);
+
+  const card = makeEl("DIV", { "data-artifact-id": dstAid });
+  const plainImg = makeEl("IMG", { src: `/media/${curAid}/med_0123456789abcdef.png` }, { parent: card });
+  hP.posted.length = 0;
+  const cardEv = hP.dispatchClick({ target: plainImg });
+  assert.equal(cardEv.defaultPrevented, true);
+  assert.equal(hP.posted.filter((x) => x.msg.type === "bridge.open_lightbox").length, 0);
+  const cardNav = hP.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(cardNav && cardNav.msg.artifactId === dstAid && cardNav.msg.newTab === false);
+
+  // 5. Click interception & opt-out matrix (text node, blank, opt-out, modifiers, button, download, target, disabled, IDL spoof, USER_CANCELLED)
+  const hC = createHarness();
+  const link = makeEl("A", { href: `/a/${dstAid}`, target: "_blank" }, { idlHref: "https://evil.example/a/art_0000000000000000" });
+  const txt = { nodeType: 3, parentNode: link };
+  hC.posted.length = 0;
+  const txtEv = hC.dispatchClick({ target: txt });
+  assert.equal(txtEv.defaultPrevented, true);
+  const blankReq = hC.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(blankReq && blankReq.msg.artifactId === dstAid && blankReq.msg.newTab === true);
+  // USER_CANCELLED from click delegation is swallowed cleanly
+  hC.dispatchHost({ type: "host.response", reqId: blankReq.msg.reqId, ok: false, code: "USER_CANCELLED", error: "cancelled" });
+  await flush();
+
+  // IDL spoofed href when raw attribute has query string must NOT intercept
+  const spoofLink = makeEl("A", { href: `/a/${dstAid}?x=1` }, { idlHref: `${origin}/a/${dstAid}` });
+  const noOpenWrap = makeEl("DIV", { "data-no-open-artifact": "" });
+  const insideNoOpen = makeEl("A", { href: `/a/${dstAid}` }, { parent: noOpenWrap });
+  const dlLink = makeEl("A", { href: `/a/${dstAid}`, download: "" });
+  const popupLink = makeEl("A", { href: `/a/${dstAid}`, target: "popup" });
+  const disabledBtn = makeEl("BUTTON", { "data-artifact-id": dstAid }, { disabled: true });
+  const ariaDisabled = makeEl("DIV", { "data-artifact-id": dstAid, "aria-disabled": "true" });
+  const okCard = makeEl("DIV", { "data-artifact-id": dstAid });
+  hC.posted.length = 0;
+  assert.equal(hC.dispatchClick({ target: spoofLink }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: insideNoOpen }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: dlLink }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: popupLink }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: disabledBtn }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: ariaDisabled }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: okCard, button: 2 }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: okCard, metaKey: true }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: okCard, ctrlKey: true }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: okCard, shiftKey: true }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: okCard, altKey: true }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: okCard, isTrusted: false }).defaultPrevented, false);
+  assert.equal(hC.posted.filter((x) => x.msg.type === "bridge.open_artifact").length, 0);
+
+  // 6. bfcache safety: beforeunload and pagehide(persisted:true) keep bridge alive; pagehide(persisted:false) disposes
+  const hB = createHarness();
+  hB.dispatchWin("beforeunload");
+  hB.dispatchWin("pagehide", { persisted: true });
+  hB.dispatchCapture("keydown", { isTrusted: true });
+  const aliveP = hB.bridge.openArtifact(dstAid);
+  const aliveReq = hB.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(aliveReq);
+  hB.dispatchHost({ type: "host.response", reqId: aliveReq.msg.reqId, ok: true, result: { ok: true } });
+  await aliveP;
+
+  hB.dispatchWin("pagehide", { persisted: false });
+  await assert.rejects(() => hB.bridge.openArtifact(dstAid), (e) => e.code === "BRIDGE_DISPOSED");
+
+  console.log("ALL_SDK_NAV_MATRIX_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        [node, "-e", js_harness],
+        env={
+            **dict(__import__("os").environ),
+            "LA_SDK_ACTIVITY_JS": sdk_activity_path,
+            "LA_SDK_JS": sdk_path,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ALL_SDK_NAV_MATRIX_OK" in proc.stdout
 
 
 def test_sandbox_csp_exact_strings_empty_attrs_and_foreign_stack() -> None:
