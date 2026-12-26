@@ -11,6 +11,8 @@
   var NON_EDITABLE_INPUT_TYPES = { button: true, submit: true, reset: true, checkbox: true, radio: true, image: true, hidden: true };
   var INTERACTIVE_LIGHTBOX_SKIP_SELECTOR =
     '[onclick], [role="button"], [tabindex]:not([tabindex="-1"]), [data-artifact-id], a[href], a, button, summary, label, input, select, textarea';
+  var NESTED_INTERACTIVE_SELECTOR =
+    'button, input, select, textarea, label, summary, [role="button"], [contenteditable]';
 
   function parseArtifactTarget(rawTarget, parentOrigin, allowBareId) {
     if (typeof rawTarget !== "string" || /[\x00-\x1f\x7f]/.test(rawTarget) || rawTarget.indexOf("\\") !== -1) {
@@ -189,6 +191,7 @@
     var mediaObserver = null;
     var lastInteractionAt = 0;
     var lastActivationAt = 0;
+    var activationConsumed = false;
     var lastActivityEmitAt = 0;
     var activityThrottleTimer = null;
     var activityTrailingPending = false;
@@ -342,16 +345,20 @@
     }
 
     function recordActivation(event) {
-      if (!isDisposed() && event && event.isTrusted === true) lastActivationAt = Date.now();
+      if (!isDisposed() && event && event.isTrusted === true) {
+        lastActivationAt = Date.now();
+        activationConsumed = false;
+      }
     }
 
     function consumeNavigationActivation() {
-      if (isDisposed()) return false;
+      if (isDisposed() || activationConsumed) return false;
       var now = Date.now();
       var timerOk = lastActivationAt > 0 && now - lastActivationAt >= 0 && now - lastActivationAt <= USER_ACTIVATION_WINDOW_MS;
       var nativeOk = Boolean(win && win.navigator && win.navigator.userActivation && win.navigator.userActivation.isActive === true);
-      if (timerOk || nativeOk) {
+      if (timerOk || (nativeOk && lastActivationAt === 0)) {
         lastActivationAt = 0;
+        activationConsumed = true;
         return true;
       }
       return false;
@@ -452,6 +459,7 @@
       },
       dispose: function dispose() {
         lastActivationAt = 0;
+        activationConsumed = false;
         stopMediaObserver();
         if (activityThrottleTimer !== null) {
           clearTimeout(activityThrottleTimer);
@@ -676,21 +684,31 @@
     return err;
   }
 
+  function hasInteractiveBetween(el, trigger) {
+    var cur = el;
+    while (cur && cur !== trigger && cur.nodeType === 1) {
+      if (typeof cur.matches === "function" && cur.matches(NESTED_INTERACTIVE_SELECTOR)) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   function resolveTriggerNavigation(trigger, parentOrigin) {
     var hasAttr = typeof trigger.hasAttribute === "function";
     var getAttr = typeof trigger.getAttribute === "function";
+    var isAnchor = String(trigger.tagName || "").toUpperCase() === "A";
     var rawTarget = getAttr ? String(trigger.getAttribute("target") || "").trim().toLowerCase() : "";
-    if (hasAttr && trigger.hasAttribute("data-artifact-id")) {
-      var rawId = getAttr ? trigger.getAttribute("data-artifact-id") : "";
-      var cleanId = typeof rawId === "string" ? rawId.trim() : "";
-      if (!ARTIFACT_ID_RE.test(cleanId)) return null;
-      return { artifactId: cleanId, newTab: Boolean(trigger.hasAttribute("data-artifact-new-tab") || rawTarget === "_blank") };
+    if (isAnchor && ((hasAttr && trigger.hasAttribute("download")) || !Object.prototype.hasOwnProperty.call(NAV_ALLOWED_TARGETS, rawTarget))) {
+      return null;
     }
-    if (String(trigger.tagName || "").toUpperCase() !== "A" || !getAttr) return null;
-    if ((hasAttr && trigger.hasAttribute("download")) || !Object.prototype.hasOwnProperty.call(NAV_ALLOWED_TARGETS, rawTarget)) return null;
+    var newTab = Boolean((hasAttr && trigger.hasAttribute("data-artifact-new-tab")) || rawTarget === "_blank");
+    if (hasAttr && trigger.hasAttribute("data-artifact-id")) {
+      var cleanId = getAttr ? String(trigger.getAttribute("data-artifact-id") || "").trim() : "";
+      return ARTIFACT_ID_RE.test(cleanId) ? { artifactId: cleanId, newTab: newTab } : null;
+    }
+    if (!isAnchor || !getAttr) return null;
     var parsedId = parseArtifactTarget(trigger.getAttribute("href"), parentOrigin, false);
-    if (!parsedId) return null;
-    return { artifactId: parsedId, newTab: Boolean((hasAttr && trigger.hasAttribute("data-artifact-new-tab")) || rawTarget === "_blank") };
+    return parsedId ? { artifactId: parsedId, newTab: newTab } : null;
   }
 
   function createNavigationHelper(opts) {
@@ -701,6 +719,7 @@
     var consumeNavigationActivation = opts.consumeNavigationActivation;
     var waitForPendingWrites = opts.waitForPendingWrites;
     var requestHost = opts.requestHost;
+    var notifyFn = opts.notify;
 
     function openArtifact(target, navOpts) {
       if (isDisposed()) return Promise.reject(makeBridgeError("BRIDGE_DISPOSED", "ArtifactBridge disposed"));
@@ -708,19 +727,18 @@
       if (!targetId) return Promise.reject(makeBridgeError("INVALID_ARTIFACT_ID", "Invalid artifact target"));
       if (!consumeNavigationActivation()) return Promise.reject(makeBridgeError("USER_ACTIVATION_REQUIRED", "User activation required"));
       var newTab = Boolean(navOpts && navOpts.newTab);
-      function sendOpen() {
+      function drainAndSend(remaining) {
         if (isDisposed()) return Promise.reject(makeBridgeError("BRIDGE_DISPOSED", "ArtifactBridge disposed"));
+        var pending = remaining > 0 && typeof waitForPendingWrites === "function" ? waitForPendingWrites() : null;
+        if (pending) {
+          return pending.then(
+            function () { return drainAndSend(remaining - 1); },
+            function () { return Promise.reject(makeBridgeError("WRITE_FAILED", "Pending write failed before navigation")); }
+          );
+        }
         return requestHost("bridge.open_artifact", { artifactId: targetId, newTab: newTab }, 60000);
       }
-      if (!newTab && targetId !== currentArtifactId && typeof waitForPendingWrites === "function") {
-        var pending = waitForPendingWrites();
-        if (pending) {
-          return pending.then(sendOpen, function () {
-            return Promise.reject(makeBridgeError("WRITE_FAILED", "Pending write failed before navigation"));
-          });
-        }
-      }
-      return sendOpen();
+      return !newTab && targetId !== currentArtifactId ? drainAndSend(8) : drainAndSend(0);
     }
 
     function handleClick(event) {
@@ -729,11 +747,17 @@
       var el = event.target && event.target.nodeType === 3 ? event.target.parentNode : event.target;
       if (!el || closestMatching(el, "[data-no-open-artifact]") || isExplicitLightboxImg(el)) return;
       var trigger = closestMatching(el, "[data-artifact-id], a[href]");
-      if (!trigger || trigger.disabled === true || (trigger.getAttribute && trigger.getAttribute("aria-disabled") === "true")) return;
+      if (!trigger || hasInteractiveBetween(el, trigger)) return;
+      if (trigger.disabled === true || (trigger.getAttribute && trigger.getAttribute("aria-disabled") === "true")) return;
       var nav = resolveTriggerNavigation(trigger, parentOrigin);
       if (!nav) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
-      openArtifact(nav.artifactId, { newTab: nav.newTab }).catch(function () {});
+      openArtifact(nav.artifactId, { newTab: nav.newTab }).catch(function (err) {
+        if (err && err.code === "USER_CANCELLED") return;
+        if (typeof notifyFn === "function") {
+          notifyFn("Could not open artifact: " + (err && err.message ? err.message : "navigation failed"), "warning");
+        }
+      });
     }
 
     if (doc && typeof doc.addEventListener === "function") doc.addEventListener("click", handleClick, false);

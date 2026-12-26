@@ -127,10 +127,10 @@ Requests host-mediated navigation to another artifact on the same `local-artifac
 - **Error codes:**
   - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`
   - *Host:* `INVALID_REQUEST`, `FRAME_NOT_READY`, `NAVIGATION_IN_PROGRESS`, `USER_CANCELLED`, `NAVIGATION_UNAVAILABLE`, `NAVIGATION_FAILED`
-- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` / `submit` calls to succeed before proceeding, aborting with `WRITE_FAILED` if any fails.
+- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` calls to succeed before proceeding (not unconfirmed `submit` confirmations, which trigger the host unsaved-work prompt), aborting with `WRITE_FAILED` if any fails.
 - **Security & user activation:**
-  - Requires a single-use 5s SDK gesture window (`isTrusted === true`; `touchstart`, `wheel`, and `input` do not grant activation) plus a host-side `navigator.userActivation.isActive` check.
-  - The host prompts with a trusted `window.confirm` whenever unsaved work exists or host activation cannot be established — untrusted iframe code cannot bypass this check (`force` is ignored).
+  - Requires a single-use 5s SDK gesture grant (`activationConsumed` latched per trusted gesture, even where `navigator.userActivation` exists; `isTrusted === true`, and `touchstart`, `wheel`, and `input` do not grant activation) plus a host-side `navigator.userActivation.isActive` check when available.
+  - The host prompts with a trusted `window.confirm` whenever unsaved work exists or when `navigator.userActivation` is present and `isActive` is `false` — untrusted iframe code cannot bypass this check (`force` is ignored).
 
 ### Automatic 1-Tap Artifact Navigation
 The SDK automatically intercepts primary unmodified clicks and delegates them to `openArtifact(...)`:
@@ -176,7 +176,7 @@ Avoid embedding images, video, or audio as `data:...;base64,...` inside artifact
 ### Mobile Playback & Built-In Host Lightbox
 - Always include `controls playsinline` on `<video controls playsinline>` so iOS Safari allows inline playback instead of forcing fullscreen takeover.
 - Eligible `<img>` elements automatically open the built-in host fullscreen lightbox when clicked or tapped (`<img>` auto-lightbox).
-  - Auto-lightbox automatically skips images with `data-no-lightbox`, `onclick`, `role="button"`, or `tabindex` (other than `tabindex="-1"`), as well as images inside `[onclick]`, `[role="button"]`, `[tabindex]:not([tabindex="-1"])`, `a[href]`, `button`, `summary`, `label`, `input`, `select`, or `textarea` — unless `data-lightbox` is explicitly set.
+  - Auto-lightbox automatically skips images with `data-no-lightbox`, `onclick`, `role="button"`, or `tabindex` (other than `tabindex="-1"`), as well as images inside `[onclick]`, `[role="button"]`, `[tabindex]:not([tabindex="-1"])`, `[data-artifact-id]`, `a[href]`, `button`, `summary`, `label`, `input`, `select`, or `textarea` — unless `data-lightbox` is explicitly set.
   - Add `data-lightbox-group="<group-name>"` to group related images into a navigable gallery.
   - Call `ArtifactBridge.openLightbox({ items, index })` to launch the lightbox programmatically.
 

@@ -1224,6 +1224,36 @@
     }
   }
 
+  function hasPendingDrafts() {
+    var nKeys = Object.keys(draftNotes);
+    for (var i = 0; i < nKeys.length; i++) {
+      var nk = nKeys[i];
+      var nVal = String(draftNotes[nk] || "").trim().slice(0, NOTES_MAX);
+      if (!nVal) continue;
+      var decN = hasOwn(decisions, nk) ? decisions[nk] : null;
+      if (!decN || !decN.decision || nVal !== String(decN.note || "")) return true;
+    }
+    var vKeys = Object.keys(draftViews);
+    for (var j = 0; j < vKeys.length; j++) {
+      var vk = vKeys[j];
+      var vArr = Array.isArray(draftViews[vk]) ? draftViews[vk] : [];
+      if (!vArr.length) continue;
+      var decV = hasOwn(decisions, vk) ? decisions[vk] : null;
+      if (!decV || !decV.decision || !deepJsonEqual(vArr, Array.isArray(decV.views) ? decV.views : [])) return true;
+    }
+    return false;
+  }
+
+  function syncDraftDirtyState() {
+    if (!ENABLE_REVIEW || !bridge || typeof bridge.setDirty !== "function") return;
+    if (hasPendingDrafts()) {
+      saveSeq += 1;
+      bridge.setDirty(true);
+    } else if (noteSaveTimer === null && inFlightSavePromise === null) {
+      bridge.setDirty(false);
+    }
+  }
+
   function persistDecisionsNow() {
     cancelNoteSaveTimer();
     refreshPickUI();
@@ -1234,7 +1264,9 @@
     var mySeq = saveSeq;
     var nextFull = buildNextFullState(decisions);
     var p = bridge.saveState(nextFull, { merge: false }).then(function () {
-      if (mySeq === saveSeq && noteSaveTimer === null && typeof bridge.setDirty === "function") bridge.setDirty(false);
+      if (mySeq === saveSeq && noteSaveTimer === null && typeof bridge.setDirty === "function") {
+        bridge.setDirty(hasPendingDrafts());
+      }
     }).catch(function (err) {
       var msg = (err && err.message) ? err.message : String(err || "Unknown error");
       var isConflict = err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT");
@@ -1717,9 +1749,8 @@
       if (hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision) {
         decisions[idStr].note = val.trim();
         scheduleNoteSave();
-      } else if (ENABLE_REVIEW && bridge && typeof bridge.setDirty === "function") {
-        saveSeq += 1;
-        bridge.setDirty(true);
+      } else {
+        syncDraftDirtyState();
       }
     });
     noteIn.addEventListener("blur", function () { flushPendingNoteSave(); });
@@ -1765,9 +1796,8 @@
             updateStatusText();
             persistDecisionsNow();
           }
-        } else if (ENABLE_REVIEW && bridge && typeof bridge.setDirty === "function") {
-          saveSeq += 1;
-          bridge.setDirty(true);
+        } else {
+          syncDraftDirtyState();
         }
       });
       checkMap[vk] = cb;

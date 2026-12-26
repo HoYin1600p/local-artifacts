@@ -678,9 +678,11 @@
   function onBridgeReady() {
     if (frameReadyReceived) return;
     frameReadyReceived = true;
-    setHostState("READY");
-    if (writeFailed || cleanCoveredSeq < dirtySeq) setHostState("DIRTY");
-    else setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
+    if (lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT" && savesInFlight === 0 && !submitInFlight) {
+      setHostState("READY");
+      if (writeFailed || cleanCoveredSeq < dirtySeq) setHostState("DIRTY");
+      else setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
+    }
     postToFrame("host.theme", { theme: host.getTheme() });
     syncController.markFrameReady(loadSeq, initialMedia, initialTokenInfo, {
       startReqSeq: renderStartReqSeq,
@@ -702,12 +704,12 @@
   function handleBridgeDirty(data) {
     if (data.dirty) {
       dirtySeq += 1;
-      if (lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT") setHostState("DIRTY");
+      if (lifecycleState !== "BOOTING" && lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT") setHostState("DIRTY");
       return;
     }
     cleanCoveredSeq = dirtySeq;
     writeFailed = false;
-    if (savesInFlight === 0 && !submitInFlight && lifecycleState !== "CONFLICT") {
+    if (savesInFlight === 0 && !submitInFlight && lifecycleState !== "BOOTING" && lifecycleState !== "CONFLICT") {
       setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
     }
   }
@@ -734,7 +736,8 @@
     if (newTab) {
       if (!hostActivated && !window.confirm("Open artifact " + targetId + " in a new tab?")) { navErr(reqId, "USER_CANCELLED", "Navigation cancelled"); return; }
       if (typeof window.open !== "function") { navErr(reqId, "NAVIGATION_UNAVAILABLE", "New-tab navigation unavailable"); return; }
-      window.open(safePath, "_blank", "noopener,noreferrer");
+      try { window.open(safePath, "_blank", "noopener,noreferrer"); }
+      catch (_openErr) { navErr(reqId, "NAVIGATION_FAILED", "Failed to open artifact"); return; }
       navOk(reqId, targetId, true, true, sameArtifact);
       return;
     }
@@ -747,10 +750,10 @@
     cancelPendingActivityQuery();
     hostNavigating = true; navigationCommitInFlight = true;
     navRecoveryTimer = setTimeout(clearNavState, 4000);
-    navOk(reqId, targetId, true, false, false);
     try {
       if (typeof window.location.assign === "function") window.location.assign(safePath);
       else window.location.href = safePath;
+      navOk(reqId, targetId, true, false, false);
     } catch (_navErr) {
       clearNavState();
       navErr(reqId, "NAVIGATION_FAILED", "Failed to navigate to artifact");

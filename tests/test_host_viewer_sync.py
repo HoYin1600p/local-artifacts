@@ -1338,6 +1338,7 @@ function makeHarness(hOpts) {{
   const confirmCalls = [];
   let confirmResult = true;
   let assignThrows = false;
+  let openThrows = false;
   let lightboxOpen = false;
   let lightboxCloses = 0;
   let sseHandlers = null;
@@ -1411,7 +1412,11 @@ function makeHarness(hOpts) {{
       assign: (url) => {{ navCalls.push(url); if (assignThrows) throw new Error("assign boom"); }},
     }},
     navigator: opts.userActivation === undefined ? undefined : {{ userActivation: opts.userActivation }},
-    open: (url, target, features) => {{ openCalls.push({{ url, target, features }}); return null; }},
+    open: (url, target, features) => {{
+      openCalls.push({{ url, target, features }});
+      if (openThrows) throw new Error("open boom");
+      return null;
+    }},
     confirm: (msg) => {{ confirmCalls.push(msg); return confirmResult; }},
     setTimeout: (fn, ms) => {{ const id = nextTimer++; timers.set(id, {{ at: now + ms, fn }}); return id; }},
     clearTimeout: (id) => timers.delete(id),
@@ -1484,6 +1489,7 @@ function makeHarness(hOpts) {{
     setFetch: (fn) => {{ nextFetchHandler = fn; }},
     setConfirmResult: (v) => {{ confirmResult = v; }},
     setAssignThrows: (v) => {{ assignThrows = v; }},
+    setOpenThrows: (v) => {{ openThrows = v; }},
     setUserActivation: (a) => {{ sandbox.navigator = a === undefined ? undefined : {{ userActivation: {{ isActive: a }} }}; }},
     openLightbox: () => {{ lightboxOpen = true; }},
     lightboxCloses: () => lightboxCloses,
@@ -1568,13 +1574,22 @@ function makeHarness(hOpts) {{
   hVal.emitFrame({{ type: "bridge.open_artifact", reqId: "after_inv", artifactId: THIRD }});
   assert.strictEqual(hVal.posted.length, postedAfterInv);
 
-  // 5. location.assign synchronous throw recovery
+  // 5. location.assign and window.open synchronous throw recovery (single NAVIGATION_FAILED response)
   const hThrow = makeHarness({{ userActivation: {{ isActive: true }} }});
   await hThrow.bootAndReady();
+  hThrow.setOpenThrows(true);
+  hThrow.emitFrame({{ type: "bridge.open_artifact", reqId: "open_throw", artifactId: OTHER, newTab: true }});
+  const openThrowResps = hThrow.responses("open_throw");
+  assert.strictEqual(openThrowResps.length, 1);
+  assert.strictEqual(openThrowResps[0].ok, false);
+  assert.strictEqual(openThrowResps[0].code, "NAVIGATION_FAILED");
+  hThrow.setOpenThrows(false);
   hThrow.setAssignThrows(true);
   hThrow.emitFrame({{ type: "bridge.open_artifact", reqId: "nav_throw", artifactId: OTHER }});
   const throwResps = hThrow.responses("nav_throw");
-  assert.ok(throwResps.some((r) => r.ok === false && r.code === "NAVIGATION_FAILED"));
+  assert.strictEqual(throwResps.length, 1);
+  assert.strictEqual(throwResps[0].ok, false);
+  assert.strictEqual(throwResps[0].code, "NAVIGATION_FAILED");
   hThrow.setAssignThrows(false);
   hThrow.emitFrame({{ type: "bridge.open_artifact", reqId: "nav_retry", artifactId: THIRD }});
   assert.strictEqual(hThrow.responses("nav_retry")[0].ok, true);
@@ -1684,6 +1699,108 @@ function makeHarness(hOpts) {{
   hPend.emitFrame({{ type: "bridge.open_artifact", reqId: "pend_nav", artifactId: OTHER }});
   assert.strictEqual(hPend.responses("pend_nav")[0].code, "USER_CANCELLED");
   assert.ok(hPend.confirmCalls[0].includes("unsaved"));
+
+  // 9. Pre-ready BOOTING dirty counters, SAVING preservation, and CONFLICT preservation
+  const hBoot = makeHarness({{ userActivation: {{ isActive: true }} }});
+  const bootSaveQueue = [];
+  hBoot.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hBoot.elements.get("artifact-frame")._nonce = "fn_b";
+      return hBoot.okJson({{
+        frame_nonce: "fn_b", host_nonce: "hn_b", rendered_version: 1, state_revision: 1,
+        artifact: {{ artifact_id: CUR, title: "B", version: 1, display_badge: "active" }},
+        media: [], stream_cursor: 1, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/state")) {{ const d = hBoot.deferred(); bootSaveQueue.push(d); return d.promise; }}
+    return hBoot.okJson({{}});
+  }});
+  hBoot.boot();
+  await hBoot.flush();
+  hBoot.elements.get("artifact-frame").dispatch("load");
+  assert.strictEqual(hBoot.elements.get("artifact-lifecycle").textContent, "BOOTING");
+  hBoot.emitFrame({{ type: "bridge.dirty", dirty: true }});
+  assert.strictEqual(hBoot.elements.get("artifact-lifecycle").textContent, "BOOTING");
+  hBoot.emitFrame({{ type: "bridge.dirty", dirty: false }});
+  assert.strictEqual(hBoot.elements.get("artifact-lifecycle").textContent, "BOOTING");
+  hBoot.emitFrame({{ type: "bridge.ready" }});
+  await hBoot.flush();
+  assert.strictEqual(hBoot.elements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // Dirty left true during BOOTING resolves to DIRTY on bridge.ready
+  const hBootDirty = makeHarness({{ userActivation: {{ isActive: true }} }});
+  hBootDirty.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hBootDirty.elements.get("artifact-frame")._nonce = "fn_bd";
+      return hBootDirty.okJson({{
+        frame_nonce: "fn_bd", host_nonce: "hn_bd", rendered_version: 1, state_revision: 1,
+        artifact: {{ artifact_id: CUR, title: "BD", version: 1, display_badge: "active" }},
+        media: [], stream_cursor: 1, srcdoc: "<html></html>",
+      }});
+    }}
+    return hBootDirty.okJson({{}});
+  }});
+  hBootDirty.boot();
+  await hBootDirty.flush();
+  hBootDirty.elements.get("artifact-frame").dispatch("load");
+  hBootDirty.emitFrame({{ type: "bridge.dirty", dirty: true }});
+  assert.strictEqual(hBootDirty.elements.get("artifact-lifecycle").textContent, "BOOTING");
+  hBootDirty.emitFrame({{ type: "bridge.ready" }});
+  await hBootDirty.flush();
+  assert.strictEqual(hBootDirty.elements.get("artifact-lifecycle").textContent, "DIRTY");
+
+  // saveState started before first bridge.ready -> SAVING preserved across bridge.ready
+  const hPreSave = makeHarness({{ userActivation: {{ isActive: true }} }});
+  const preSaveQueue = [];
+  hPreSave.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hPreSave.elements.get("artifact-frame")._nonce = "fn_ps";
+      return hPreSave.okJson({{
+        frame_nonce: "fn_ps", host_nonce: "hn_ps", rendered_version: 1, state_revision: 1,
+        artifact: {{ artifact_id: CUR, title: "PS", version: 1, display_badge: "active" }},
+        media: [], stream_cursor: 1, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/state")) {{ const d = hPreSave.deferred(); preSaveQueue.push(d); return d.promise; }}
+    return hPreSave.okJson({{}});
+  }});
+  hPreSave.boot();
+  await hPreSave.flush();
+  hPreSave.elements.get("artifact-frame").dispatch("load");
+  hPreSave.emitFrame({{ type: "bridge.save_state", reqId: "pre_s1", merge: true, data: {{ x: 1 }} }});
+  assert.strictEqual(hPreSave.elements.get("artifact-lifecycle").textContent, "SAVING");
+  hPreSave.emitFrame({{ type: "bridge.ready" }});
+  await hPreSave.flush();
+  assert.strictEqual(hPreSave.elements.get("artifact-lifecycle").textContent, "SAVING");
+  preSaveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 2 }}) }});
+  await hPreSave.flush();
+  assert.strictEqual(hPreSave.elements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // CONFLICT hit before first bridge.ready -> CONFLICT preserved across bridge.ready
+  const hPreConf = makeHarness({{ userActivation: {{ isActive: true }} }});
+  hPreConf.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      hPreConf.elements.get("artifact-frame")._nonce = "fn_pc";
+      return hPreConf.okJson({{
+        frame_nonce: "fn_pc", host_nonce: "hn_pc", rendered_version: 1, state_revision: 1,
+        artifact: {{ artifact_id: CUR, title: "PC", version: 1, display_badge: "active" }},
+        media: [], stream_cursor: 1, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/state")) {{
+      return hPreConf.okJson({{ error: {{ message: "conflict" }} }}, 409);
+    }}
+    return hPreConf.okJson({{}});
+  }});
+  hPreConf.boot();
+  await hPreConf.flush();
+  hPreConf.elements.get("artifact-frame").dispatch("load");
+  hPreConf.emitFrame({{ type: "bridge.save_state", reqId: "pre_c1", merge: true, data: {{ x: 1 }} }});
+  await hPreConf.flush();
+  assert.strictEqual(hPreConf.elements.get("artifact-lifecycle").textContent, "CONFLICT");
+  hPreConf.emitFrame({{ type: "bridge.ready" }});
+  await hPreConf.flush();
+  assert.strictEqual(hPreConf.elements.get("artifact-lifecycle").textContent, "CONFLICT");
 
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});

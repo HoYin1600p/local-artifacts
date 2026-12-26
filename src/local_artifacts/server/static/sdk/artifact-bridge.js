@@ -379,8 +379,11 @@
             return false;
           },
         };
+  function sendNotify(message, level) {
+    postToHost("bridge.notify", { message: String(message || ""), level: String(level || "info") });
+  }
   var navHelper = internals && typeof internals.createNavigationHelper === "function"
-    ? internals.createNavigationHelper({ document: document, parentOrigin: parentOrigin, artifactId: meta.artifactId, isDisposed: isDisposed, consumeNavigationActivation: activityTracker.consumeNavigationActivation, waitForPendingWrites: waitForPendingWrites, requestHost: requestHost })
+    ? internals.createNavigationHelper({ document: document, parentOrigin: parentOrigin, artifactId: meta.artifactId, isDisposed: isDisposed, consumeNavigationActivation: activityTracker.consumeNavigationActivation, waitForPendingWrites: waitForPendingWrites, requestHost: requestHost, notify: sendNotify })
     : { openArtifact: function () { return Promise.reject(new Error("Navigation unavailable")); } };
 
   function handleHostResponse(data) {
@@ -685,15 +688,10 @@
           submitInFlight = false;
         });
       saveChain = run.catch(function () {});
-      return trackWrite(run);
+      return run;
     },
 
-    notify: function notify(message, level) {
-      postToHost("bridge.notify", {
-        message: String(message || ""),
-        level: String(level || "info"),
-      });
-    },
+    notify: sendNotify,
 
     setDirty: function setDirty(flag) {
       postToHost("bridge.dirty", { dirty: Boolean(flag) });

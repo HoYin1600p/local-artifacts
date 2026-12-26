@@ -928,6 +928,27 @@ viewCb.checked = true;
 await viewCb.dispatchEvent("change");
 const dirtyAfterDraftView = currentDirty;
 
+// Clear draft note and checkbox -> clears dirty cleanly when no drafts or saves remain
+noteEl.value = "";
+await noteEl.dispatchEvent("input");
+const dirtyAfterClearNoteOnly = currentDirty;
+viewCb.checked = false;
+await viewCb.dispatchEvent("change");
+const dirtyAfterClearAllDrafts = currentDirty;
+
+// 8. Opus #3 regression: type draft note on item A (no decision), approve item B ->
+//    save B completes -> dirty MUST remain true (do NOT clear to false)!
+noteEl.value = "unsaved draft on A";
+await noteEl.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+
+await card2.click();
+const approveBtn2Again = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
+await approveBtn2Again.click();
+pendingSaves[pendingSaves.length - 1]({ stateRevision: 4 });
+await new Promise(r => setTimeout(r, 10));
+const dirtyAfterSaveBWithDraftA = currentDirty;
+
 return {
   modPrevented,
   openCountAfterMod,
@@ -943,6 +964,9 @@ return {
   dirtyAfterSaveB,
   dirtyAfterDraftNote,
   dirtyAfterDraftView,
+  dirtyAfterClearNoteOnly,
+  dirtyAfterClearAllDrafts,
+  dirtyAfterSaveBWithDraftA,
 };
 """
     res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
@@ -960,6 +984,9 @@ return {
     assert res["dirtyAfterSaveB"] is False
     assert res["dirtyAfterDraftNote"] is True
     assert res["dirtyAfterDraftView"] is True
+    assert res["dirtyAfterClearNoteOnly"] is True
+    assert res["dirtyAfterClearAllDrafts"] is False
+    assert res["dirtyAfterSaveBWithDraftA"] is True
 
     # 8. Standalone preview without bridge.openArtifact and without clipboard API shows visible URL fallback
     standalone_harness = """
