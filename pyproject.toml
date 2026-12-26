@@ -70,6 +70,7 @@ include = [
     "src/local_artifacts",
     "scripts",
     "README.md",
+    "PRIVACY.md",
     "LICENSE",
     "pyproject.toml",
     ".env.example",

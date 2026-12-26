@@ -1148,6 +1148,27 @@ await __ids["rg-modal-close"].click();
 const dirtyEventsAfterFail = dirtyEvents.slice(eventsBeforeFail);
 const dirtyAfterFailAndErase = currentDirty;
 
+// 5. Remote onStateChanged clears lastSaveFailed so dirty reconciles cleanly
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "remote resolved" }
+    }
+  }
+});
+const dirtyAfterRemoteClearsFailure = currentDirty;
+
+// 6. Unsaved view checkbox toggled on a non-view-action decided item counts as pending draft
+await card2.click();
+const viewChk = __ids["rg-modal-content"].querySelector("input[type=checkbox]");
+let dirtyAfterNonViewDecidedCheckbox = null;
+if (viewChk) {
+  viewChk.checked = true;
+  await viewChk.dispatchEvent("change");
+  dirtyAfterNonViewDecidedCheckbox = currentDirty;
+}
+await __ids["rg-modal-close"].click();
+
 return {
   dirtyEventsAfterSubmit,
   dirtyAfterSubmit,
@@ -1157,6 +1178,8 @@ return {
   dirtyAfterRemoteEditAndClearA,
   dirtyEventsAfterFail,
   dirtyAfterFailAndErase,
+  dirtyAfterRemoteClearsFailure,
+  dirtyAfterNonViewDecidedCheckbox,
 };
 """
     res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
@@ -1169,6 +1192,9 @@ return {
     assert res["dirtyAfterRemoteEditAndClearA"] is False
     assert res["dirtyAfterFailAndErase"] is True
     assert False not in res["dirtyEventsAfterFail"]
+    assert res["dirtyAfterRemoteClearsFailure"] is False
+    if res["dirtyAfterNonViewDecidedCheckbox"] is not None:
+        assert res["dirtyAfterNonViewDecidedCheckbox"] is True
 
 
 def test_rendered_javascript_parses_cleanly_with_node(tmp_path: Path) -> None:

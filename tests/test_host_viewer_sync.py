@@ -1665,8 +1665,39 @@ function makeHarness(hOpts) {{
   saveQueue.shift().resolve({{ ok: false, status: 500, json: () => Promise.resolve({{ error: {{ message: "err" }} }}) }});
   await hSave.flush();
   assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
-  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s3", merge: true, data: {{ a: 3 }} }});
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s3", merge: false, data: {{ a: 3 }} }});
   saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 3 }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // Explicit dirty persists across partial merge:true save; full merge:false or dirty:false clears it
+  hSave.emitFrame({{ type: "bridge.dirty", dirty: true, dirtySeq: 10 }});
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s_part", merge: true, data: {{ note: "partial" }}, dirtySeq: 10 }});
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 4 }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  hSave.emitFrame({{ type: "bridge.open_artifact", reqId: "part_nav", artifactId: OTHER }});
+  assert.strictEqual(hSave.responses("part_nav")[0].code, "USER_CANCELLED");
+  // Full save with stale dirtySeq=10 after intervening dirtySeq=11 stays DIRTY
+  hSave.emitFrame({{ type: "bridge.dirty", dirty: true, dirtySeq: 11 }});
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s_stale_full", merge: false, data: {{ a: 3 }}, dirtySeq: 10 }});
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 5 }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  // Full save matching dirtySeq=11 clears explicitDirty -> CLEAN
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s_full_ok", merge: false, data: {{ a: 3 }}, dirtySeq: 11 }});
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 6 }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // Failed merge:true save when explicitDirty is false sets DIRTY; retry merge:true success clears to CLEAN
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s_mf", merge: true, data: {{ b: 1 }} }});
+  saveQueue.shift().resolve({{ ok: false, status: 500, json: () => Promise.resolve({{ error: {{ message: "boom" }} }}) }});
+  await hSave.flush();
+  assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  hSave.emitFrame({{ type: "bridge.save_state", reqId: "s_m_ok", merge: true, data: {{ b: 1 }} }});
+  saveQueue.shift().resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 7 }}) }});
   await hSave.flush();
   assert.strictEqual(hSave.elements.get("artifact-lifecycle").textContent, "CLEAN");
 
@@ -1881,6 +1912,21 @@ function makeHarness(hOpts) {{
   hRldB.emitFrame({{ type: "bridge.open_artifact", reqId: "rb_nav", artifactId: OTHER }});
   assert.strictEqual(hRldB.confirmCalls.length, 0);
   assert.strictEqual(hRldB.responses("rb_nav")[0].ok, true);
+
+  // Unexpected iframe load during in-flight submit resets out of SAVING and still shows submit error toast
+  const hUnexp = makeHarness({{ userActivation: {{ isActive: true }} }});
+  await hUnexp.bootAndReady("debounced_live");
+  const unexpSubDef = hUnexp.deferred();
+  hUnexp.setFetch((url) => url.includes("/events") ? unexpSubDef.promise : hUnexp.okJson({{}}));
+  hUnexp.emitFrame({{ type: "bridge.submit", reqId: "u_sub", action: "send", state: {{}} }});
+  assert.strictEqual(hUnexp.elements.get("artifact-lifecycle").textContent, "SAVING");
+  hUnexp.elements.get("artifact-frame").dispatch("load");
+  assert.strictEqual(hUnexp.elements.get("artifact-lifecycle").textContent, "DIRTY");
+  const toastsBeforeErr = hUnexp.toasts.length;
+  unexpSubDef.resolve({{ ok: false, status: 500, json: () => Promise.resolve({{ error: {{ message: "server failed" }} }}) }});
+  await hUnexp.flush();
+  assert.ok(hUnexp.toasts.length > toastsBeforeErr);
+  assert.ok(hUnexp.toasts.some((t) => String(t.msg || t.message || t).includes("server failed")));
 
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});

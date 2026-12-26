@@ -160,7 +160,9 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 
     notes.addEventListener("input", () => {
       bridge.setDirty(true);
-      bridge.saveState({ notes: notes.value }); // merge PATCH by default
+      bridge.saveState({ notes: notes.value }) // merge PATCH by default
+        .then(() => bridge.setDirty(false))
+        .catch(() => {});
     });
 
     document.getElementById("approve").addEventListener("click", () => {
@@ -209,9 +211,9 @@ Artifacts can link directly to other artifacts on the same server without leavin
 - **Accepted inputs:** bare canonical `art_<hex>` (`16..64` lowercase hex chars), same-origin `/a/art_<hex>`, or full `http(s)://<parentOrigin>/a/art_<hex>` (for example `https://artifacts.example.ts.net/a/art_0123456789abcdef`). Query strings, fragments, `..`, `%`, `\`, control chars, and cross-origin URLs are rejected.
 - **Return value:** returns a Promise resolving to `{ artifactId, requested, navigated, newTab, sameArtifact }`. Same-tab settlement is best-effort as the page unloads; for new-tab requests, `window.open(..., "noopener,noreferrer")` returns `null` per WHATWG, so `requested: true` indicates the open request was issued.
 - **Error codes:**
-  - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`
+  - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`, `WRITE_DRAIN_LIMIT`
   - *Host:* `INVALID_REQUEST`, `FRAME_NOT_READY`, `NAVIGATION_IN_PROGRESS`, `USER_CANCELLED`, `NAVIGATION_UNAVAILABLE`, `NAVIGATION_FAILED`
-- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` calls to succeed before navigating (not unconfirmed `submit` confirmations, which trigger the host unsaved-work prompt), aborting with `WRITE_FAILED` if any fails.
+- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` calls (including saves queued behind a submit once that submit settles) to succeed before navigating, aborting with `WRITE_FAILED` if any fails or `WRITE_DRAIN_LIMIT` if writes keep arriving past the 32-wave drain cap. Explicit `setDirty(true)` persists across partial `merge: true` saves until cleared by a full `merge: false` save, `submit()`, or `setDirty(false)`.
 - **Security & activation:** guarded by a single-use 5s SDK gesture grant (`activationConsumed` latched per trusted gesture, even where `navigator.userActivation` exists; requires `isTrusted === true`, and `touchstart`, `wheel`, and `input` do not grant activation) plus a host-side `navigator.userActivation.isActive` check when available. The host prompts with a trusted `window.confirm` whenever unsaved work exists or when `navigator.userActivation` is present and `isActive` is `false` — untrusted iframe code cannot bypass it (`force` is ignored).
 - **Automatic 1-tap click interception:** primary unmodified clicks on `<a href="/a/art_<hex>">`, `<a href="<parentOrigin>/a/art_<hex>">`, and `[data-artifact-id="art_<hex>"]` delegate to `openArtifact` automatically.
   - *Opt-out & modifiers:* `data-no-open-artifact`, `download`, non-standard `target`, modifier clicks, and right/middle-click bypass interception. Use `data-artifact-new-tab` or `target="_blank"` to open in a new tab.
@@ -331,7 +333,9 @@ This disables and removes `local-artifacts-server.service` while **preserving** 
 local-artifacts install-bridge --uninstall
 ```
 
-## License
+## Privacy & License
+
+All data stays strictly on your own host and tailnet — see [PRIVACY.md](PRIVACY.md).
 
 Released under the [MIT License](LICENSE).
 
