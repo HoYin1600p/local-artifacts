@@ -356,8 +356,10 @@
     els.iframe.addEventListener("load", function () {
       if (!frameBootstrapped) { frameBootstrapped = true; return; }
       var suppressToast = hostNavigating;
+      var hadInFlightWrite = savesInFlight > 0 || submitInFlight;
       invalidateFrame(suppressToast ? "host_navigation" : "unexpected_iframe_load");
       if (suppressToast) return;
+      setHostState(hadInFlightWrite ? "DIRTY" : "UPDATE_AVAILABLE");
       host.showToast("Frame reloaded unexpectedly; bridge disconnected for safety.", "warn");
       setManualReloadRequired(pendingUpdateVersion, "Frame navigated unexpectedly — reload artifact safely.");
     });
@@ -483,13 +485,13 @@
       cleanCoveredSeq < dirtySeq || writeFailed || savesInFlight > 0 || submitInFlight || Boolean(pendingSubmit));
   }
 
-  function settleWrite(opLoadSeq, opWriteGen, kind, outcome, opDirtySeq) {
+  function settleWrite(opLoadSeq, opWriteGen, kind, outcome, opDirtySeq, coversDirty) {
     if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) return;
     if (kind === "save") savesInFlight = Math.max(0, savesInFlight - 1);
     else submitInFlight = false;
     if (lifecycleState !== "CONFLICT") {
       if (outcome === "error") { writeFailed = true; setHostState("DIRTY"); }
-      else if (outcome === "ok") {
+      else if (outcome === "ok" && coversDirty) {
         cleanCoveredSeq = Math.max(cleanCoveredSeq, opDirtySeq);
         if (cleanCoveredSeq >= dirtySeq) writeFailed = false;
       }
@@ -504,8 +506,12 @@
     }
   }
 
+  function resolveOpDirtySeq(msg) {
+    return (msg && typeof msg.dirtySeq === "number" && isFinite(msg.dirtySeq) && msg.dirtySeq >= 0) ? Math.min(dirtySeq, msg.dirtySeq) : dirtySeq;
+  }
+
   function executeSaveState(reqId, msg) {
-    var opLoadSeq = loadSeq, opWriteGen = writeGen, opDirtySeq = dirtySeq;
+    var opLoadSeq = loadSeq, opWriteGen = writeGen, opDirtySeq = resolveOpDirtySeq(msg);
     savesInFlight += 1;
     setHostState("SAVING");
     var isMerge = msg.merge !== false;
@@ -522,10 +528,10 @@
     return api.json("/state", { method: isMerge ? "PATCH" : "PUT", body: JSON.stringify(body) }).then(function (res) {
       if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) return;
       var errKind = handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false);
-      if (errKind) { settleWrite(opLoadSeq, opWriteGen, "save", errKind, opDirtySeq); return; }
+      if (errKind) { settleWrite(opLoadSeq, opWriteGen, "save", errKind, opDirtySeq, false); return; }
       var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
       currentRevision = Math.max(currentRevision, serverRev);
-      settleWrite(opLoadSeq, opWriteGen, "save", "ok", opDirtySeq);
+      settleWrite(opLoadSeq, opWriteGen, "save", "ok", opDirtySeq, !isMerge);
       var authState = res.data && res.data.state && typeof res.data.state === "object" ? res.data.state
         : (res.data && res.data.draft_state && typeof res.data.draft_state === "object" ? res.data.draft_state : undefined);
       respondToFrame(reqId, true, { stateRevision: currentRevision, state: authState, result: { stateRevision: currentRevision } });
@@ -533,7 +539,7 @@
   }
 
   function executeSubmitEvent(reqId, msg) {
-    var opLoadSeq = loadSeq, opWriteGen = writeGen, opDirtySeq = dirtySeq;
+    var opLoadSeq = loadSeq, opWriteGen = writeGen, opDirtySeq = resolveOpDirtySeq(msg);
     submitInFlight = true;
     submitExemptActive = false;
     submitStartedAt = Date.now();
@@ -552,9 +558,14 @@
       client_event_id: clientEventId,
     };
     return api.json("/events", { method: "POST", body: JSON.stringify(body) }).then(function (res) {
-      if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) return;
+      if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) {
+        if (res.networkError) host.showToast(String((res.networkError && res.networkError.message) || "Submission failed"), "error");
+        else if (!res.ok) host.showToast(ui.errDetails(res, "SUBMIT_FAILED", "Submission failed").error, "error");
+        else { host.showToast("Sent to agent.", "success"); refreshMetadata(); }
+        return;
+      }
       var errKind = handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true);
-      if (errKind) { submitExemptActive = false; settleWrite(opLoadSeq, opWriteGen, "submit", errKind, opDirtySeq); return; }
+      if (errKind) { submitExemptActive = false; settleWrite(opLoadSeq, opWriteGen, "submit", errKind, opDirtySeq, false); return; }
       var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
       currentRevision = Math.max(currentRevision, serverRev);
       submitExemptActive = (hostInteractionGen === submitHostInteractionGen && frameInteractionGen === submitFrameInteractionGen);
@@ -569,7 +580,7 @@
           workflowStatus: res.data && res.data.workflow_status,
         },
       });
-      settleWrite(opLoadSeq, opWriteGen, "submit", "ok", opDirtySeq);
+      settleWrite(opLoadSeq, opWriteGen, "submit", "ok", opDirtySeq, true);
       refreshMetadata();
     });
   }
@@ -703,7 +714,7 @@
 
   function handleBridgeDirty(data) {
     if (data.dirty) {
-      dirtySeq += 1;
+      dirtySeq = (typeof data.dirtySeq === "number" && isFinite(data.dirtySeq) && data.dirtySeq > dirtySeq) ? data.dirtySeq : dirtySeq + 1;
       if (lifecycleState !== "BOOTING" && lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT") setHostState("DIRTY");
       return;
     }

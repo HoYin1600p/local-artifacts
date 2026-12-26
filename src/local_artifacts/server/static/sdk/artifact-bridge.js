@@ -129,6 +129,8 @@
   var disposed = false;
   var readySent = false;
   var activeSubmits = 0;
+  var postedSubmitCount = 0;
+  var dirtySeq = 0;
   var lastSubmitAtMs = 0;
   var conflictAborted = false;
   var conflictError = null;
@@ -138,20 +140,27 @@
   var pendingWriteCount = 0;
   var pendingWritePromises = [];
   var pendingSubmitPostPromises = [];
-  function trackWrite(promise) {
+  function trackWrite(promise, behindSubmit) {
     pendingWriteCount += 1;
-    pendingWritePromises.push(promise);
+    var entry = { promise: promise, behindSubmit: Boolean(behindSubmit) };
+    pendingWritePromises.push(entry);
     function done() {
       pendingWriteCount = Math.max(0, pendingWriteCount - 1);
-      var idx = pendingWritePromises.indexOf(promise);
+      var idx = pendingWritePromises.indexOf(entry);
       if (idx !== -1) pendingWritePromises.splice(idx, 1);
     }
     promise.then(done, done);
     return promise;
   }
   function waitForPendingWrites() {
-    if (pendingWriteCount > 0) return Promise.all(pendingWritePromises.slice());
-    if (pendingSubmitPostPromises.length > 0) return Promise.all(pendingSubmitPostPromises.slice());
+    if (postedSubmitCount > 0) return null;
+    var waitList = [];
+    for (var i = 0; i < pendingWritePromises.length; i += 1) {
+      var entry = pendingWritePromises[i];
+      if (!entry.behindSubmit || activeSubmits === 0) waitList.push(entry.promise);
+    }
+    if (waitList.length > 0) return Promise.all(waitList);
+    if (pendingSubmitPostPromises.length > 0) return pendingSubmitPostPromises[0];
     return null;
   }
 
@@ -606,6 +615,8 @@
       var options = opts && typeof opts === "object" ? opts : {};
       var merge = options.merge !== false;
       var body = patchOrState && typeof patchOrState === "object" ? deepClone(patchOrState) : {};
+      var queuedDirtySeq = dirtySeq;
+      var behindSubmit = activeSubmits > 0;
       var run = saveChain.then(function () {
         if (conflictAborted) {
           return Promise.reject(
@@ -619,6 +630,7 @@
           merge: merge,
           data: body,
           expectedRevision: sentRevision,
+          dirtySeq: queuedDirtySeq,
         }).then(
           function (res) {
             var rev =
@@ -643,7 +655,7 @@
         );
       });
       saveChain = run.catch(function () {});
-      return activeSubmits === 0 ? trackWrite(run) : run;
+      return trackWrite(run, behindSubmit);
     },
 
     submit: function submit(action, payload, opts) {
@@ -657,6 +669,7 @@
         options.state && typeof options.state === "object" ? deepClone(options.state) : null;
       var submitPayload = payload && typeof payload === "object" ? deepClone(payload) : {};
       var actionStr = String(action || "submit");
+      var queuedDirtySeq = dirtySeq;
       activeSubmits += 1;
       lastSubmitAtMs = now;
       var markPosted;
@@ -679,17 +692,23 @@
               );
             }
             var nextState = explicitState !== null ? explicitState : deepClone(currentState);
-            return requestHost(
+            var reqP = requestHost(
               "bridge.submit",
-              { action: actionStr, payload: submitPayload, state: nextState, expectedRevision: stateRevision },
+              { action: actionStr, payload: submitPayload, state: nextState, expectedRevision: stateRevision, dirtySeq: queuedDirtySeq },
               300000
-            ).catch(function (err) {
-              if (isConflictError(err)) {
-                conflictAborted = true;
-                conflictError = err;
-              }
-              throw err;
-            });
+            );
+            postedSubmitCount += 1;
+            return reqP
+              .catch(function (err) {
+                if (isConflictError(err)) {
+                  conflictAborted = true;
+                  conflictError = err;
+                }
+                throw err;
+              })
+              .finally(function () {
+                postedSubmitCount = Math.max(0, postedSubmitCount - 1);
+              });
           } finally {
             finishSubmitPost();
           }
@@ -704,7 +723,9 @@
     notify: sendNotify,
 
     setDirty: function setDirty(flag) {
-      postToHost("bridge.dirty", { dirty: Boolean(flag) });
+      var isDirty = Boolean(flag);
+      if (isDirty) dirtySeq += 1;
+      postToHost("bridge.dirty", { dirty: isDirty, dirtySeq: dirtySeq });
     },
 
     onHostMessage: function onHostMessage(handler) {

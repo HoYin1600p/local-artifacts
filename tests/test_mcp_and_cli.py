@@ -495,17 +495,33 @@ async def test_mcp_server_tools_and_annotations(monkeypatch: pytest.MonkeyPatch,
             dumped = ann.model_dump(by_alias=True)
             assert dumped["readOnlyHint"] is True
             assert dumped["destructiveHint"] is False
+            assert dumped["idempotentHint"] is True
+            assert dumped["openWorldHint"] is False
 
-        for safe_name in ("upload_media",):
+        for safe_idem_name in ("ack_event",):
+            ann = by_name[safe_idem_name].annotations
+            assert ann is not None
+            dumped = ann.model_dump(by_alias=True)
+            assert dumped["readOnlyHint"] is False
+            assert dumped["destructiveHint"] is False
+            assert dumped["idempotentHint"] is True
+            assert dumped["openWorldHint"] is False
+
+        for safe_name in ("publish_artifact", "reply_to_artifact", "upload_media"):
             ann = by_name[safe_name].annotations
             assert ann is not None
             dumped = ann.model_dump(by_alias=True)
             assert dumped["readOnlyHint"] is False
             assert dumped["destructiveHint"] is False
+            assert dumped["idempotentHint"] is False
+            assert dumped["openWorldHint"] is False
 
-        for dest_name in ("close_artifact", "delete_media"):
-            ann = by_name[dest_name].annotations.model_dump(by_alias=True)
-            assert ann["destructiveHint"] is True
+        for dest_name in ("update_artifact", "close_artifact", "delete_media"):
+            dumped = by_name[dest_name].annotations.model_dump(by_alias=True)
+            assert dumped["readOnlyHint"] is False
+            assert dumped["destructiveHint"] is True
+            assert dumped["idempotentHint"] is False
+            assert dumped["openWorldHint"] is False
 
         # Invoke publish_artifact through MCP dispatch; notify_only omits cwd.
         pub_res = await server.call_tool(

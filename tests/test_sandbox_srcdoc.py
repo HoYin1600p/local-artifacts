@@ -1920,13 +1920,14 @@ const flush = () => new Promise((r) => setImmediate(r));
   await assert.rejects(() => h.bridge.openArtifact(dstAid), (e) => e.code === "USER_ACTIVATION_REQUIRED");
 
   // Click capture records activation ONLY (does NOT emit bridge.activity)
-  h.posted.length = 0;
-  h.dispatchCapture("click", { isTrusted: true, target: makeEl("DIV") });
-  assert.equal(h.posted.filter((x) => x.msg.type === "bridge.activity").length, 0);
-  const openP2 = h.bridge.openArtifact(`/a/${dstAid2}`, { newTab: true });
-  const req2 = h.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  const hClick = createHarness();
+  hClick.posted.length = 0;
+  hClick.dispatchCapture("click", { isTrusted: true, target: makeEl("DIV") });
+  assert.equal(hClick.posted.filter((x) => x.msg.type === "bridge.activity").length, 0);
+  const openP2 = hClick.bridge.openArtifact(`/a/${dstAid2}`, { newTab: true });
+  const req2 = hClick.posted.find((x) => x.msg.type === "bridge.open_artifact");
   assert.ok(req2 && req2.msg.artifactId === dstAid2 && req2.msg.newTab === true);
-  h.dispatchHost({ type: "host.response", reqId: req2.msg.reqId, ok: true, result: { opened: true } });
+  hClick.dispatchHost({ type: "host.response", reqId: req2.msg.reqId, ok: true, result: { opened: true } });
   await openP2;
 
   // navigator.userActivation.isActive fallback is SINGLE-USE (latched per gesture)
@@ -2045,6 +2046,198 @@ const flush = () => new Promise((r) => setImmediate(r));
   assert.ok(qSaveReq);
   hW.dispatchHost({ type: "host.response", reqId: qSaveReq.msg.reqId, ok: true, stateRevision: 4, result: { stateRevision: 4 } });
   await qSave;
+
+  // submit() + saveState() -> submit settles FIRST -> openArtifact() MUST wait for deferred saveState()
+  hW.advance(400);
+  hW.posted.length = 0;
+  const seqSub = hW.bridge.submit("seq_sub", {});
+  const seqSave = hW.bridge.saveState({ after_sub: true });
+  await flush();
+  const seqSubReq = hW.posted.find((x) => x.msg.type === "bridge.submit");
+  assert.ok(seqSubReq);
+  hW.dispatchHost({ type: "host.response", reqId: seqSubReq.msg.reqId, ok: true, stateRevision: 5, result: { stateRevision: 5 } });
+  await seqSub;
+  await flush();
+  const seqSaveReq = hW.posted.find((x) => x.msg.type === "bridge.save_state");
+  assert.ok(seqSaveReq);
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const seqNav = hW.bridge.openArtifact(dstAid);
+  await flush();
+  assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact"), false);
+  hW.dispatchHost({ type: "host.response", reqId: seqSaveReq.msg.reqId, ok: true, stateRevision: 6, result: { stateRevision: 6 } });
+  await seqSave;
+  await flush();
+  const seqNavReq = hW.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(seqNavReq);
+  hW.dispatchHost({ type: "host.response", reqId: seqNavReq.msg.reqId, ok: true, result: {} });
+  await seqNav;
+
+  // Concurrent submit(1) + submit(2, { allowConcurrent: true }) + openArtifact() does NOT stall behind submit #2
+  hW.advance(400);
+  hW.posted.length = 0;
+  const concSub1 = hW.bridge.submit("c1", {});
+  const concSub2 = hW.bridge.submit("c2", {}, { allowConcurrent: true });
+  await flush();
+  assert.equal(hW.posted.filter((x) => x.msg.type === "bridge.submit").length, 1);
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const concNav = hW.bridge.openArtifact(dstAid);
+  await flush();
+  const concNavReq = hW.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(concNavReq, "openArtifact must not stall on queued concurrent submit #2");
+  hW.dispatchHost({ type: "host.response", reqId: concNavReq.msg.reqId, ok: true, result: {} });
+  await concNav;
+  const conc1Req = hW.posted.find((x) => x.msg.type === "bridge.submit");
+  hW.dispatchHost({ type: "host.response", reqId: conc1Req.msg.reqId, ok: false, error: "done1" });
+  await assert.rejects(concSub1, /done1/);
+  await flush();
+  const conc2Req = hW.posted.filter((x) => x.msg.type === "bridge.submit")[1];
+  assert.ok(conc2Req);
+  hW.dispatchHost({ type: "host.response", reqId: conc2Req.msg.reqId, ok: false, error: "done2" });
+  await assert.rejects(concSub2, /done2/);
+
+  // dirtySeq captured synchronously at saveState()/submit() call time (before intervening setDirty(true))
+  hW.advance(400);
+  hW.posted.length = 0;
+  hW.bridge.setDirty(true);
+  const d1 = hW.posted.find((x) => x.msg.type === "bridge.dirty");
+  assert.ok(d1 && d1.msg.dirty === true && typeof d1.msg.dirtySeq === "number");
+  const dsSave = hW.bridge.saveState({ v: 1 }, { merge: false });
+  hW.bridge.setDirty(true);
+  const d2 = hW.posted.filter((x) => x.msg.type === "bridge.dirty")[1];
+  assert.ok(d2 && d2.msg.dirtySeq > d1.msg.dirtySeq);
+  await flush();
+  const dsSaveReq = hW.posted.find((x) => x.msg.type === "bridge.save_state");
+  assert.equal(dsSaveReq.msg.dirtySeq, d1.msg.dirtySeq);
+  hW.dispatchHost({ type: "host.response", reqId: dsSaveReq.msg.reqId, ok: true, stateRevision: 7, result: { stateRevision: 7 } });
+  await dsSave;
+
+  // >8 successive chained writes (10 waves) drain cleanly and THEN navigate
+  hW.posted.length = 0;
+  let curChainSave = hW.bridge.saveState({ wave: 1 });
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const chainNav10 = hW.bridge.openArtifact(dstAid);
+  for (let w = 1; w <= 10; w++) {
+    await flush();
+    const wReqs = hW.posted.filter((x) => x.msg.type === "bridge.save_state");
+    assert.equal(wReqs.length, w);
+    assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact"), false);
+    const nextSave = w < 10 ? hW.bridge.saveState({ wave: w + 1 }) : null;
+    hW.dispatchHost({ type: "host.response", reqId: wReqs[w - 1].msg.reqId, ok: true, stateRevision: 7 + w, result: { stateRevision: 7 + w } });
+    await curChainSave;
+    curChainSave = nextSave;
+  }
+  await flush();
+  const chainNav10Req = hW.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(chainNav10Req);
+  hW.dispatchHost({ type: "host.response", reqId: chainNav10Req.msg.reqId, ok: true, result: {} });
+  await chainNav10;
+
+  // Unbounded write storm exceeding 32 waves rejects with WRITE_DRAIN_LIMIT and never posts open_artifact
+  hW.posted.length = 0;
+  let stormSave = hW.bridge.saveState({ storm: 0 });
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  let stormNavErr = null;
+  const stormNav = hW.bridge.openArtifact(dstAid);
+  stormNav.catch((e) => { stormNavErr = e; });
+  for (let w = 1; w <= 36; w++) {
+    await flush();
+    if (stormNavErr) break;
+    const sReqs = hW.posted.filter((x) => x.msg.type === "bridge.save_state");
+    if (sReqs.length < w) break;
+    const nextStorm = hW.bridge.saveState({ storm: w });
+    hW.dispatchHost({ type: "host.response", reqId: sReqs[w - 1].msg.reqId, ok: true, stateRevision: 20 + w, result: { stateRevision: 20 + w } });
+    await stormSave;
+    stormSave = nextStorm;
+  }
+  await stormNav.catch(() => {});
+  assert.ok(stormNavErr && stormNavErr.code === "WRITE_DRAIN_LIMIT");
+  assert.equal(hW.posted.some((x) => x.msg.type === "bridge.open_artifact"), false);
+  const lastStormReqs = hW.posted.filter((x) => x.msg.type === "bridge.save_state");
+  hW.dispatchHost({ type: "host.response", reqId: lastStormReqs[lastStormReqs.length - 1].msg.reqId, ok: true, stateRevision: 99, result: { stateRevision: 99 } });
+  await stormSave;
+
+  // Single physical tap sequence: pointerdown -> pointerup -> click is ONE single-use activation
+  const hTap = createHarness();
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const tapA = hTap.bridge.openArtifact(dstAid);
+  const tapAReq = hTap.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(tapAReq);
+  hTap.dispatchHost({ type: "host.response", reqId: tapAReq.msg.reqId, ok: true, result: {} });
+  await tapA;
+  hTap.dispatchCapture("pointerup", { isTrusted: true, pointerType: "mouse" });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Second distinct tap succeeds
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  hTap.dispatchCapture("pointerup", { isTrusted: true, pointerType: "mouse" });
+  const tap2 = hTap.bridge.openArtifact(dstAid2);
+  const tap2Req = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[1];
+  assert.ok(tap2Req);
+  hTap.dispatchHost({ type: "host.response", reqId: tap2Req.msg.reqId, ok: true, result: {} });
+  await tap2;
+  // keydown -> click is ONE single-use activation
+  hTap.dispatchCapture("keydown", { isTrusted: true });
+  const keyNav = hTap.bridge.openArtifact(dstAid);
+  const keyReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[2];
+  assert.ok(keyReq);
+  hTap.dispatchHost({ type: "host.response", reqId: keyReq.msg.reqId, ok: true, result: {} });
+  await keyNav;
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Synthetic pointercancel & synthetic keydown MUST NOT reset consumed gesture latch
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const synTap = hTap.bridge.openArtifact(dstAid);
+  const synReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[3];
+  assert.ok(synReq);
+  hTap.dispatchHost({ type: "host.response", reqId: synReq.msg.reqId, ok: true, result: {} });
+  await synTap;
+  hTap.dispatchCapture("pointercancel", { isTrusted: false });
+  hTap.dispatchCapture("pointerup", { isTrusted: true, pointerType: "mouse" });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  hTap.dispatchCapture("keydown", { isTrusted: false });
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Long press (>1000ms) still consumes only ONCE across pointerdown -> click
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const longTap = hTap.bridge.openArtifact(dstAid);
+  const longReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[4];
+  assert.ok(longReq);
+  hTap.dispatchHost({ type: "host.response", reqId: longReq.msg.reqId, ok: true, result: {} });
+  await longTap;
+  hTap.advance(1200);
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Auto-repeated keydown (repeat: true) does NOT grant activation — even when paired with trusted click
+  hTap.dispatchCapture("keydown", { isTrusted: true, repeat: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Normal keydown + click followed by repeat keydown + click only grants ONCE
+  hTap.dispatchCapture("keydown", { isTrusted: true });
+  const enterNav = hTap.bridge.openArtifact(dstAid);
+  const enterReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[5];
+  assert.ok(enterReq);
+  hTap.dispatchHost({ type: "host.response", reqId: enterReq.msg.reqId, ok: true, result: {} });
+  await enterNav;
+  hTap.dispatchCapture("click", { isTrusted: true });
+  hTap.dispatchCapture("keydown", { isTrusted: true, repeat: true });
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Trusted pointercancel resets pointer gesture so a subsequent trusted click grants activation
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const cancelTap = hTap.bridge.openArtifact(dstAid);
+  const cancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[6];
+  assert.ok(cancelReq);
+  hTap.dispatchHost({ type: "host.response", reqId: cancelReq.msg.reqId, ok: true, result: {} });
+  await cancelTap;
+  hTap.dispatchCapture("pointercancel", { isTrusted: true });
+  hTap.dispatchCapture("click", { isTrusted: true });
+  const afterCancelTap = hTap.bridge.openArtifact(dstAid2);
+  const afterCancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[7];
+  assert.ok(afterCancelReq);
+  hTap.dispatchHost({ type: "host.response", reqId: afterCancelReq.msg.reqId, ok: true, result: {} });
+  await afterCancelTap;
 
   // 4. Lightbox vs navigation precedence
   const hP = createHarness();

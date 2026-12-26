@@ -66,6 +66,7 @@ Displays a non-blocking host toast message.
 
 ### `setDirty(isDirty) -> void`
 Updates the host chrome unsaved-changes indicator (`CLEAN` vs `DIRTY`). When dirty, incoming HTML version updates show a non-destructive **"Update available — Reload"** banner instead of auto-reloading over the user's input.
+- **Compatibility note:** explicit `setDirty(true)` persists across partial `merge: true` (`PATCH`) saves and failed-save recovery so an unrelated partial save cannot hide unsaved edits. Call `setDirty(false)` once a `merge: true` save succeeds (or persist via a full `merge: false` `PUT` save covering the same dirty sequence or a successful `submit()`). After any failed save, call `setDirty(false)` once a merge retry succeeds, even if you never called `setDirty(true)`.
 
 ### `onHostMessage(handler) -> unsubscribeFn`
 Subscribes to live replies sent by the agent via `reply_to_artifact` (or `update_artifact` with `reply_message`) without reloading the iframe HTML.
@@ -125,9 +126,10 @@ Requests host-mediated navigation to another artifact on the same `local-artifac
   - Same-tab settlement is best-effort as the page unloads.
   - Because `window.open(..., "noopener,noreferrer")` returns `null` per WHATWG, `requested: true` indicates the open request was issued (not a guarantee against popup blocking).
 - **Error codes:**
-  - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`
+  - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`, `WRITE_DRAIN_LIMIT`
   - *Host:* `INVALID_REQUEST`, `FRAME_NOT_READY`, `NAVIGATION_IN_PROGRESS`, `USER_CANCELLED`, `NAVIGATION_UNAVAILABLE`, `NAVIGATION_FAILED`
-- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` calls to succeed before proceeding (not unconfirmed `submit` confirmations, which trigger the host unsaved-work prompt), aborting with `WRITE_FAILED` if any fails.
+- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` calls (including saves queued behind a submit once that submit settles) to succeed before proceeding, aborting with `WRITE_FAILED` if any fails or `WRITE_DRAIN_LIMIT` if writes keep arriving past the 32-wave drain cap. Unconfirmed `submit` confirmations do not stall navigation and instead trigger the host unsaved-work prompt.
+- **Explicit dirty state:** calling `setDirty(true)` persists across partial `merge: true` (`PATCH`) saves until cleared by a full `merge: false` (`PUT`) save covering the same dirty sequence, a successful `submit()`, or `setDirty(false)`.
 - **Security & user activation:**
   - Requires a single-use 5s SDK gesture grant (`activationConsumed` latched per trusted gesture, even where `navigator.userActivation` exists; `isTrusted === true`, and `touchstart`, `wheel`, and `input` do not grant activation) plus a host-side `navigator.userActivation.isActive` check when available.
   - The host prompts with a trusted `window.confirm` whenever unsaved work exists or when `navigator.userActivation` is present and `isActive` is `false` — untrusted iframe code cannot bypass this check (`force` is ignored).

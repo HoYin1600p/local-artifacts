@@ -344,34 +344,65 @@
       }
     }
 
-    function recordActivation(event) {
-      if (!isDisposed() && event && event.isTrusted === true) {
-        lastActivationAt = Date.now();
-        activationConsumed = false;
-      }
+    var pointerGestureActive = false, pointerGestureConsumed = false;
+    var keyGestureActive = false, keyGestureConsumed = false;
+    function clearPointerGesture() { pointerGestureActive = false; pointerGestureConsumed = false; }
+    function handlePointerCancel(event) {
+      if (event && event.isTrusted === true) clearPointerGesture();
     }
-
+    function recordActivation(event) {
+      if (!isDisposed() && event && event.isTrusted === true) { lastActivationAt = Date.now(); activationConsumed = false; }
+    }
     function consumeNavigationActivation() {
       if (isDisposed() || activationConsumed) return false;
       var now = Date.now();
       var timerOk = lastActivationAt > 0 && now - lastActivationAt >= 0 && now - lastActivationAt <= USER_ACTIVATION_WINDOW_MS;
       var nativeOk = Boolean(win && win.navigator && win.navigator.userActivation && win.navigator.userActivation.isActive === true);
       if (timerOk || (nativeOk && lastActivationAt === 0)) {
-        lastActivationAt = 0;
-        activationConsumed = true;
+        lastActivationAt = 0; activationConsumed = true;
+        if (pointerGestureActive) pointerGestureConsumed = true;
+        if (keyGestureActive) keyGestureConsumed = true;
         return true;
       }
       return false;
     }
-
     function handlePointerDown(event) {
       recordInteraction();
-      if (event && event.pointerType !== "touch") recordActivation(event);
+      if (isDisposed() || !event || event.isTrusted !== true) return;
+      keyGestureActive = false; keyGestureConsumed = false;
+      pointerGestureActive = true; pointerGestureConsumed = false;
+      if (event.pointerType !== "touch") recordActivation(event);
     }
-
-    function handleActivationInteraction(event) {
-      recordActivation(event);
+    function handlePointerUp(event) {
       recordInteraction();
+      if (isDisposed() || !event || event.isTrusted !== true || (pointerGestureActive && pointerGestureConsumed)) return;
+      recordActivation(event);
+    }
+    function handleKeyDown(event) {
+      recordInteraction();
+      if (isDisposed() || !event || event.isTrusted !== true) return;
+      if (event.repeat === true) {
+        if (!keyGestureActive) { keyGestureActive = true; keyGestureConsumed = true; }
+        return;
+      }
+      clearPointerGesture();
+      keyGestureActive = true; keyGestureConsumed = false;
+      recordActivation(event);
+    }
+    function handleClickActivation(event) {
+      if (isDisposed() || !event || event.isTrusted !== true) return;
+      if (pointerGestureActive) {
+        var wasConsumed = pointerGestureConsumed;
+        clearPointerGesture();
+        if (!wasConsumed) recordActivation(event);
+        return;
+      }
+      if (keyGestureActive) {
+        var keyUsed = keyGestureConsumed;
+        keyGestureActive = false; keyGestureConsumed = false;
+        if (keyUsed) return;
+      }
+      recordActivation(event);
     }
 
     function handleFocusIn() {
@@ -431,44 +462,28 @@
       doc.addEventListener("emptied", handleMediaPlaybackStop, true);
       doc.addEventListener("error", handleMediaPlaybackStop, true);
       doc.addEventListener("pointerdown", handlePointerDown, true);
-      doc.addEventListener("pointerup", handleActivationInteraction, true);
-      doc.addEventListener("keydown", handleActivationInteraction, true);
-      doc.addEventListener("click", recordActivation, true);
+      doc.addEventListener("pointerup", handlePointerUp, true);
+      doc.addEventListener("pointercancel", handlePointerCancel, true);
+      doc.addEventListener("keydown", handleKeyDown, true);
+      doc.addEventListener("click", handleClickActivation, true);
       doc.addEventListener("input", recordInteraction, true);
       doc.addEventListener("touchstart", recordInteraction, true);
       doc.addEventListener("wheel", recordInteraction, true);
     }
-
     if (win && typeof win.addEventListener === "function") {
-      win.addEventListener("focus", function () {
-        windowFocused = true;
-        checkTransitions();
-      });
-      win.addEventListener("blur", function () {
-        windowFocused = false;
-        checkTransitions();
-      });
+      win.addEventListener("focus", function () { windowFocused = true; checkTransitions(); });
+      win.addEventListener("blur", function () { windowFocused = false; checkTransitions(); });
     }
-
     return {
       computeSnapshot: computeSnapshot,
       consumeNavigationActivation: consumeNavigationActivation,
-      syncReported: function syncReported(snap) {
-        lastReportedEditing = snap.editing;
-        lastReportedPlaying = snap.playingMedia;
-      },
+      syncReported: function syncReported(snap) { lastReportedEditing = snap.editing; lastReportedPlaying = snap.playingMedia; },
       dispose: function dispose() {
-        lastActivationAt = 0;
-        activationConsumed = false;
+        lastActivationAt = 0; activationConsumed = false;
+        clearPointerGesture(); keyGestureActive = false; keyGestureConsumed = false;
         stopMediaObserver();
-        if (activityThrottleTimer !== null) {
-          clearTimeout(activityThrottleTimer);
-          activityThrottleTimer = null;
-        }
-        if (focusoutTimer !== null) {
-          clearTimeout(focusoutTimer);
-          focusoutTimer = null;
-        }
+        if (activityThrottleTimer !== null) { clearTimeout(activityThrottleTimer); activityThrottleTimer = null; }
+        if (focusoutTimer !== null) { clearTimeout(focusoutTimer); focusoutTimer = null; }
         activityTrailingPending = false;
       },
     };
@@ -727,18 +742,19 @@
       if (!targetId) return Promise.reject(makeBridgeError("INVALID_ARTIFACT_ID", "Invalid artifact target"));
       if (!consumeNavigationActivation()) return Promise.reject(makeBridgeError("USER_ACTIVATION_REQUIRED", "User activation required"));
       var newTab = Boolean(navOpts && navOpts.newTab);
-      function drainAndSend(remaining) {
+      function drainAndSend(remaining, shouldDrain) {
         if (isDisposed()) return Promise.reject(makeBridgeError("BRIDGE_DISPOSED", "ArtifactBridge disposed"));
-        var pending = remaining > 0 && typeof waitForPendingWrites === "function" ? waitForPendingWrites() : null;
+        var pending = shouldDrain && typeof waitForPendingWrites === "function" ? waitForPendingWrites() : null;
         if (pending) {
+          if (remaining <= 0) return Promise.reject(makeBridgeError("WRITE_DRAIN_LIMIT", "Pending writes did not settle before navigation"));
           return pending.then(
-            function () { return drainAndSend(remaining - 1); },
+            function () { return drainAndSend(remaining - 1, true); },
             function () { return Promise.reject(makeBridgeError("WRITE_FAILED", "Pending write failed before navigation")); }
           );
         }
         return requestHost("bridge.open_artifact", { artifactId: targetId, newTab: newTab }, 60000);
       }
-      return !newTab && targetId !== currentArtifactId ? drainAndSend(8) : drainAndSend(0);
+      return drainAndSend(32, !newTab && targetId !== currentArtifactId);
     }
 
     function handleClick(event) {

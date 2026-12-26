@@ -1148,6 +1148,66 @@ await __ids["rg-modal-close"].click();
 const dirtyEventsAfterFail = dirtyEvents.slice(eventsBeforeFail);
 const dirtyAfterFailAndErase = currentDirty;
 
+// 5. Remote onStateChanged with NO decision change does NOT clear lastSaveFailed
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "remote edited note" }
+    },
+    other_meta: 1
+  }
+});
+const dirtyAfterUnrelatedRemote = currentDirty;
+
+// 5b. Authoritative remote decision update clears lastSaveFailed when no pending drafts remain
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "remote resolved" }
+    }
+  }
+});
+const dirtyAfterRemoteClearsFailure = currentDirty;
+
+// 6. Unsaved view checkbox toggled on a non-view-action decided item counts as pending draft,
+//    persists when reopening, and survives an unrelated remote update + cancelled submit
+await card2.click();
+const viewChk = __ids["rg-modal-content"].querySelector('input[type="checkbox"]');
+if (!viewChk) throw new Error("expected view checkbox in modal");
+viewChk.checked = true;
+await viewChk.dispatchEvent("change");
+const dirtyAfterNonViewDecidedCheckbox = currentDirty;
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "remote resolved" }
+    }
+  }
+});
+const dirtyAfterSameRemotePreservesViews = currentDirty;
+await __ids["rg-modal-close"].click();
+await card2.click();
+const viewChkReopened = __ids["rg-modal-content"].querySelector('input[type="checkbox"]');
+const checkboxPersistedOnReopen = Boolean(viewChkReopened && viewChkReopened.checked);
+await __ids["rg-modal-close"].click();
+
+// 7. Remote decision change from a requires_views action to non-view APPROVED clears stale draftViews -> CLEAN
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "REDO_VIEW", views: ["front"], note: "" }
+    }
+  }
+});
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "" }
+    }
+  }
+});
+const dirtyAfterRemoteClearsStaleViews = currentDirty;
+
 return {
   dirtyEventsAfterSubmit,
   dirtyAfterSubmit,
@@ -1157,6 +1217,12 @@ return {
   dirtyAfterRemoteEditAndClearA,
   dirtyEventsAfterFail,
   dirtyAfterFailAndErase,
+  dirtyAfterUnrelatedRemote,
+  dirtyAfterRemoteClearsFailure,
+  dirtyAfterNonViewDecidedCheckbox,
+  dirtyAfterSameRemotePreservesViews,
+  checkboxPersistedOnReopen,
+  dirtyAfterRemoteClearsStaleViews,
 };
 """
     res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
@@ -1169,6 +1235,12 @@ return {
     assert res["dirtyAfterRemoteEditAndClearA"] is False
     assert res["dirtyAfterFailAndErase"] is True
     assert False not in res["dirtyEventsAfterFail"]
+    assert res["dirtyAfterUnrelatedRemote"] is True
+    assert res["dirtyAfterRemoteClearsFailure"] is False
+    assert res["dirtyAfterNonViewDecidedCheckbox"] is True
+    assert res["dirtyAfterSameRemotePreservesViews"] is True
+    assert res["checkboxPersistedOnReopen"] is True
+    assert res["dirtyAfterRemoteClearsStaleViews"] is False
 
 
 def test_rendered_javascript_parses_cleanly_with_node(tmp_path: Path) -> None:
