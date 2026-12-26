@@ -74,7 +74,7 @@
   var pendingSubmit = null;
   var submitInFlight = false;
   var savesInFlight = 0;
-  var dirtySeq = 0, cleanCoveredSeq = 0, explicitDirty = false, writeFailed = false, frameReadyReceived = false, lastInvalidationReason = "";
+  var dirtySeq = 0, cleanCoveredSeq = 0, writeFailed = false, frameReadyReceived = false, lastInvalidationReason = "";
   var hostNavigating = false, navigationCommitInFlight = false, navRecoveryTimer = null;
   var deferredDuringSubmitVersion = null;
   var submitExemptActive = false;
@@ -250,7 +250,7 @@
     frameBootstrapped = false; frameReadyReceived = false;
     frameEditing = false; framePlayingMedia = false; frameLastInteractionAt = 0;
     submitInFlight = false; savesInFlight = 0; writeGen += 1;
-    dirtySeq = 0; cleanCoveredSeq = 0; explicitDirty = false; writeFailed = false;
+    dirtySeq = 0; cleanCoveredSeq = 0; writeFailed = false;
     lastInvalidationReason = reason || "reload";
     deferredDuringSubmitVersion = null;
     submitExemptActive = false; submitStartedAt = 0; deferredStateUpdate = false;
@@ -483,7 +483,7 @@
 
   function hasUnsavedWork() {
     return (lifecycleState === "DIRTY" || lifecycleState === "SAVING" || lifecycleState === "CONFLICT" ||
-      explicitDirty || cleanCoveredSeq < dirtySeq || writeFailed || savesInFlight > 0 || submitInFlight || Boolean(pendingSubmit));
+      cleanCoveredSeq < dirtySeq || writeFailed || savesInFlight > 0 || submitInFlight || Boolean(pendingSubmit));
   }
 
   function settleWrite(opLoadSeq, opWriteGen, kind, outcome, opDirtySeq, coversDirty) {
@@ -492,16 +492,12 @@
     else submitInFlight = false;
     if (lifecycleState !== "CONFLICT") {
       if (outcome === "error") { writeFailed = true; setHostState("DIRTY"); }
-      else if (outcome === "ok") {
-        if (coversDirty) {
-          cleanCoveredSeq = Math.max(cleanCoveredSeq, opDirtySeq);
-          if (cleanCoveredSeq >= dirtySeq) { explicitDirty = false; writeFailed = false; }
-        } else if (!explicitDirty && cleanCoveredSeq >= dirtySeq) {
-          writeFailed = false;
-        }
+      else if (outcome === "ok" && coversDirty) {
+        cleanCoveredSeq = Math.max(cleanCoveredSeq, opDirtySeq);
+        if (cleanCoveredSeq >= dirtySeq) writeFailed = false;
       }
       if (savesInFlight === 0 && !submitInFlight) {
-        setHostState((writeFailed || explicitDirty || cleanCoveredSeq < dirtySeq) ? "DIRTY" : (manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN"));
+        setHostState((writeFailed || cleanCoveredSeq < dirtySeq) ? "DIRTY" : (manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN"));
       }
     }
     if (kind === "submit" && deferredDuringSubmitVersion !== null) {
@@ -567,6 +563,7 @@
         if (opLoadSeq === loadSeq && lastInvalidationReason === "unexpected_iframe_load") {
           if (res.networkError) host.showToast(String((res.networkError && res.networkError.message) || "Submission failed"), "error");
           else if (!res.ok) host.showToast(ui.errDetails(res, "SUBMIT_FAILED", "Submission failed").error, "error");
+          else { host.showToast("Sent to agent.", "success"); refreshMetadata(); }
         }
         return;
       }
@@ -697,7 +694,7 @@
     frameReadyReceived = true;
     if (lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT" && savesInFlight === 0 && !submitInFlight) {
       setHostState("READY");
-      if (writeFailed || explicitDirty || cleanCoveredSeq < dirtySeq) setHostState("DIRTY");
+      if (writeFailed || cleanCoveredSeq < dirtySeq) setHostState("DIRTY");
       else setHostState(manualReloadRequired ? "UPDATE_AVAILABLE" : "CLEAN");
     }
     postToFrame("host.theme", { theme: host.getTheme() });
@@ -721,11 +718,9 @@
   function handleBridgeDirty(data) {
     if (data.dirty) {
       dirtySeq = (typeof data.dirtySeq === "number" && isFinite(data.dirtySeq) && data.dirtySeq > dirtySeq) ? data.dirtySeq : dirtySeq + 1;
-      explicitDirty = true;
       if (lifecycleState !== "BOOTING" && lifecycleState !== "SAVING" && lifecycleState !== "CONFLICT") setHostState("DIRTY");
       return;
     }
-    explicitDirty = false;
     cleanCoveredSeq = dirtySeq;
     writeFailed = false;
     if (savesInFlight === 0 && !submitInFlight && lifecycleState !== "BOOTING" && lifecycleState !== "CONFLICT") {

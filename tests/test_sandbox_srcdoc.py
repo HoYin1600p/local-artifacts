@@ -1920,13 +1920,14 @@ const flush = () => new Promise((r) => setImmediate(r));
   await assert.rejects(() => h.bridge.openArtifact(dstAid), (e) => e.code === "USER_ACTIVATION_REQUIRED");
 
   // Click capture records activation ONLY (does NOT emit bridge.activity)
-  h.posted.length = 0;
-  h.dispatchCapture("click", { isTrusted: true, target: makeEl("DIV") });
-  assert.equal(h.posted.filter((x) => x.msg.type === "bridge.activity").length, 0);
-  const openP2 = h.bridge.openArtifact(`/a/${dstAid2}`, { newTab: true });
-  const req2 = h.posted.find((x) => x.msg.type === "bridge.open_artifact");
+  const hClick = createHarness();
+  hClick.posted.length = 0;
+  hClick.dispatchCapture("click", { isTrusted: true, target: makeEl("DIV") });
+  assert.equal(hClick.posted.filter((x) => x.msg.type === "bridge.activity").length, 0);
+  const openP2 = hClick.bridge.openArtifact(`/a/${dstAid2}`, { newTab: true });
+  const req2 = hClick.posted.find((x) => x.msg.type === "bridge.open_artifact");
   assert.ok(req2 && req2.msg.artifactId === dstAid2 && req2.msg.newTab === true);
-  h.dispatchHost({ type: "host.response", reqId: req2.msg.reqId, ok: true, result: { opened: true } });
+  hClick.dispatchHost({ type: "host.response", reqId: req2.msg.reqId, ok: true, result: { opened: true } });
   await openP2;
 
   // navigator.userActivation.isActive fallback is SINGLE-USE (latched per gesture)
@@ -2184,6 +2185,46 @@ const flush = () => new Promise((r) => setImmediate(r));
   await keyNav;
   hTap.dispatchCapture("click", { isTrusted: true });
   await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Synthetic pointercancel & synthetic keydown MUST NOT reset consumed gesture latch
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const synTap = hTap.bridge.openArtifact(dstAid);
+  const synReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[3];
+  assert.ok(synReq);
+  hTap.dispatchHost({ type: "host.response", reqId: synReq.msg.reqId, ok: true, result: {} });
+  await synTap;
+  hTap.dispatchCapture("pointercancel", { isTrusted: false });
+  hTap.dispatchCapture("pointerup", { isTrusted: true, pointerType: "mouse" });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  hTap.dispatchCapture("keydown", { isTrusted: false });
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Long press (>1000ms) still consumes only ONCE across pointerdown -> click
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const longTap = hTap.bridge.openArtifact(dstAid);
+  const longReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[4];
+  assert.ok(longReq);
+  hTap.dispatchHost({ type: "host.response", reqId: longReq.msg.reqId, ok: true, result: {} });
+  await longTap;
+  hTap.advance(1200);
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Auto-repeated keydown (repeat: true) does NOT grant activation
+  hTap.dispatchCapture("keydown", { isTrusted: true, repeat: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Trusted pointercancel resets pointer gesture so a subsequent trusted click grants activation
+  hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
+  const cancelTap = hTap.bridge.openArtifact(dstAid);
+  const cancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[5];
+  assert.ok(cancelReq);
+  hTap.dispatchHost({ type: "host.response", reqId: cancelReq.msg.reqId, ok: true, result: {} });
+  await cancelTap;
+  hTap.dispatchCapture("pointercancel", { isTrusted: true });
+  hTap.dispatchCapture("click", { isTrusted: true });
+  const afterCancelTap = hTap.bridge.openArtifact(dstAid2);
+  const afterCancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[6];
+  assert.ok(afterCancelReq);
+  hTap.dispatchHost({ type: "host.response", reqId: afterCancelReq.msg.reqId, ok: true, result: {} });
+  await afterCancelTap;
 
   // 4. Lightbox vs navigation precedence
   const hP = createHarness();

@@ -344,10 +344,12 @@
       }
     }
 
-    var lastActivationAt = 0, activationConsumed = false;
-    var pointerGestureActive = false, pointerGestureConsumed = false, pointerGestureAt = 0;
+    var pointerGestureActive = false, pointerGestureConsumed = false;
     var keyGestureActive = false, keyGestureConsumed = false;
-    function clearPointerGesture() { pointerGestureActive = false; pointerGestureConsumed = false; pointerGestureAt = 0; }
+    function clearPointerGesture() { pointerGestureActive = false; pointerGestureConsumed = false; }
+    function handlePointerCancel(event) {
+      if (event && event.isTrusted === true) clearPointerGesture();
+    }
     function recordActivation(event) {
       if (!isDisposed() && event && event.isTrusted === true) { lastActivationAt = Date.now(); activationConsumed = false; }
     }
@@ -368,7 +370,7 @@
       recordInteraction();
       if (isDisposed() || !event || event.isTrusted !== true) return;
       keyGestureActive = false; keyGestureConsumed = false;
-      pointerGestureActive = true; pointerGestureConsumed = false; pointerGestureAt = Date.now();
+      pointerGestureActive = true; pointerGestureConsumed = false;
       if (event.pointerType !== "touch") recordActivation(event);
     }
     function handlePointerUp(event) {
@@ -377,14 +379,16 @@
       recordActivation(event);
     }
     function handleKeyDown(event) {
-      clearPointerGesture();
-      if (!isDisposed() && event && event.isTrusted === true) { keyGestureActive = true; keyGestureConsumed = false; recordActivation(event); }
       recordInteraction();
+      if (isDisposed() || !event || event.isTrusted !== true || event.repeat === true) return;
+      clearPointerGesture();
+      keyGestureActive = true; keyGestureConsumed = false;
+      recordActivation(event);
     }
     function handleClickActivation(event) {
       if (isDisposed() || !event || event.isTrusted !== true) return;
       if (pointerGestureActive) {
-        var wasConsumed = pointerGestureConsumed && Date.now() - pointerGestureAt <= 1000;
+        var wasConsumed = pointerGestureConsumed;
         clearPointerGesture();
         if (!wasConsumed) recordActivation(event);
         return;
@@ -455,7 +459,7 @@
       doc.addEventListener("error", handleMediaPlaybackStop, true);
       doc.addEventListener("pointerdown", handlePointerDown, true);
       doc.addEventListener("pointerup", handlePointerUp, true);
-      doc.addEventListener("pointercancel", clearPointerGesture, true);
+      doc.addEventListener("pointercancel", handlePointerCancel, true);
       doc.addEventListener("keydown", handleKeyDown, true);
       doc.addEventListener("click", handleClickActivation, true);
       doc.addEventListener("input", recordInteraction, true);

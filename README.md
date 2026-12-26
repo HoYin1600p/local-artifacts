@@ -187,7 +187,7 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 - `saveState(patchOrState, { merge: true })` — Saves draft state (`PATCH` RFC 7396 when `merge: true`, full `PUT` replace when `merge: false`).
 - `submit(action, payload?, { state?, allowConcurrent? })` — Sends an interactive event back to the bound agent session.
 - `notify(message, level?)` — Displays a toast inside the host chrome.
-- `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input.
+- `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input. Partial `merge: true` saves do not clear an explicit `setDirty(true)` marker — call `setDirty(false)` after a merge save succeeds (or use a full `merge: false` save / `submit()`).
 - `onHostMessage(fn)` / `onStateChanged(fn)` / `onMediaChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
 - `getMedia()` / `openLightbox({ items, index })` / `mediaUrl(...)` — Returns the current media list (canonical tokenless `src` + ephemeral capability `url`), opens the built-in host fullscreen lightbox, and resolves artifact media capability URLs.
 - `openArtifact(idOrUrl, { newTab? })` — Requests host-mediated navigation to another artifact (`art_<hex>`, `/a/art_<hex>`, or `http(s)://<parentOrigin>/a/art_<hex>`) with gesture activation checks and queued-write flushing.
@@ -335,7 +335,7 @@ local-artifacts install-bridge --uninstall
 
 ## Privacy & License
 
-All data stays strictly on your own host and tailnet — see [PRIVACY.md](PRIVACY.md).
+Hosted storage stays on your own host and tailnet; interactive submissions forwarded to a connected agent harness are subject to that harness/model provider's policy — see [PRIVACY.md](PRIVACY.md).
 
 Released under the [MIT License](LICENSE).
 

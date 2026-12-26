@@ -1772,9 +1772,9 @@
     var idStr = String(item.id);
     var vChecks = el("div", "rg-v-checks");
     vChecks.appendChild(el("span", "rg-sub", "Select view(s):"));
-    var initialViews = existing && Array.isArray(existing.views)
-      ? existing.views
-      : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
+    var initialViews = hasOwn(draftViews, idStr)
+      ? draftViews[idStr]
+      : (existing && Array.isArray(existing.views) ? existing.views : []);
 
     views.forEach(function (vw, idx) {
       var vk = resolvedViewKey(vw, idx);
@@ -2110,6 +2110,9 @@
           delete draftNotes[k];
           delete draftViews[k];
         }
+      });
+      Object.keys(decisions).forEach(function (k) {
+        draftViews[k] = Array.isArray(decisions[k].views) ? decisions[k].views.slice() : [];
       });
       refreshPickUI();
       applyFilters();

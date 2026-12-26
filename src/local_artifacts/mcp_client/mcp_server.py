@@ -232,7 +232,7 @@ def create_mcp_server(
     @mcp.tool(
         annotations=ToolAnnotations(
             readOnlyHint=False,
-            destructiveHint=False,
+            destructiveHint=True,
             idempotentHint=False,
             openWorldHint=False,
         )
