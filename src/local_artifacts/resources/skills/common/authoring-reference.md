@@ -186,7 +186,7 @@ local-artifacts optimize-media ./tiles --out ./tiles_webp --fit 900x1583 --quali
 ```
 
 - **Flags:** `--out <file|dir>`, `-r`/`--recursive`, `--quality 1..100` (`82`), `--method 0..6` (`4`), `--fit WxH`, `--max-side N` (mutually exclusive with `--fit`), `--force`, `--workers N`, `--json`.
-- **Incremental caching & safety:** skips already-converted files when the output `.webp` is newer than the source and its `.meta.json` sidecar matches `(quality, method, fit_size, max_side)`. Refuses single-file in-place `.webp` overwrites unless a different `--out` is supplied (or `allow_in_place=True` in Python). Writes atomically, applies EXIF orientation automatically, and preserves alpha (`RGBA` vs `RGB`).
+- **Incremental caching & safety:** skips already-converted files when the output `.webp` exists and its `.meta.json` sidecar matches `(params_key, source_path, source_size, source_mtime_ns)`. Refuses overwriting user-owned same-stem `.webp` files in default directory mode without `--out`/`--force`, refuses single-file in-place `.webp` overwrites unless a different `--out` is supplied (or `allow_in_place=True` in Python), and skips a nested `--out` directory during `-r` scans. Rejects animated/multi-page images and raw `I`/`F` HDR modes cleanly as per-file errors; scales 16-bit grayscale (`I;16*`), converts embedded ICC profiles (including Display P3, Adobe RGB, and CMYK) to sRGB, applies EXIF orientation, preserves alpha (`RGBA`, `LA`, `PA`, `La`, `RGBa`, and `tRNS`), and writes atomically with safe POSIX permissions (`0644` or existing file mode).
 - **Python import (for custom publisher scripts):**
   ```python
   from local_artifacts.media_optimize import (
