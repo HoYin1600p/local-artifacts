@@ -1010,6 +1010,167 @@ return {
     assert standalone_res["bannerDisplay"] == "block"
 
 
+def test_runtime_dirty_reconciliation_round3(tmp_path: Path) -> None:
+    """Cover Round 3 dirty-state reconciliation invariants:
+    - submit with undecided draft note on item A keeps dirty true
+    - draft typed on undecided item A while decision save is in flight stays dirty after save resolves
+    - failed decision save followed by typing & erasing a draft note never calls setDirty(false)
+    - remote edit updating a decided item's note does not stay falsely dirty once undecided drafts clear
+    """
+    sample = get_sample_data("review-gallery")
+    rendered = render_review_gallery(sample)
+    assembled = assemble_srcdoc(
+        rendered,
+        public_origin="https://artifacts.example.test",
+        artifact_id="art_0123456789abcdef01234567",
+        version=1,
+        frame_nonce="f" * 64,
+        host_nonce="h" * 64,
+    )
+
+    harness = """
+let dirtyEvents = [];
+let currentDirty = false;
+let pendingSaves = [];
+let failNextSave = false;
+let serverState = {};
+let onStateCb = null;
+
+window.ArtifactBridge = {
+  getState: () => JSON.parse(JSON.stringify(serverState)),
+  saveState: (st) => {
+    const snap = JSON.parse(JSON.stringify(st));
+    if (failNextSave) {
+      failNextSave = false;
+      return Promise.reject(new Error("save boom"));
+    }
+    return new Promise((res) => {
+      pendingSaves.push(() => {
+        serverState = snap;
+        res({ stateRevision: pendingSaves.length });
+      });
+    });
+  },
+  submit: async (action, payload, opts) => {
+    serverState = opts && opts.state ? JSON.parse(JSON.stringify(opts.state)) : {};
+    return { ok: true };
+  },
+  setDirty: (d) => { currentDirty = Boolean(d); dirtyEvents.push(currentDirty); },
+  notify: () => {},
+  ready: () => {},
+  onStateChanged: (fn) => { onStateCb = fn; },
+  onHostMessage: () => {},
+  onMediaChanged: () => {},
+  onBeforeReload: () => {},
+};
+eval(window.__gallerySource);
+
+const card1 = __ids["rg-grid"].children[0];
+const card2 = __ids["rg-grid"].children[1];
+
+// 1. Draft note on undecided item A, approve item B, submit -> dirty stays true AFTER submit
+await card1.click();
+let note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "undecided draft on A";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+
+await card2.click();
+await __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0].click();
+pendingSaves.shift()();
+await new Promise(r => setTimeout(r, 10));
+await __ids["rg-modal-close"].click();
+
+const eventsBeforeSubmit = dirtyEvents.length;
+await __ids["rg-sb-go"].click();
+await new Promise(r => setTimeout(r, 10));
+const dirtyEventsAfterSubmit = dirtyEvents.slice(eventsBeforeSubmit);
+const dirtyAfterSubmit = currentDirty;
+
+// Clear draft on A so state becomes clean again
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+const dirtyAfterClearingA = currentDirty;
+
+// 2. Start decision save on B, type draft note on undecided A while save is in flight,
+//    then resolve save B -> setDirty(true) emitted AFTER save B resolves
+await card2.click();
+await __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0].click();
+await __ids["rg-modal-close"].click();
+
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "draft while save B in flight";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+
+const eventsBeforeSaveBResolve = dirtyEvents.length;
+pendingSaves.shift()();
+await new Promise(r => setTimeout(r, 10));
+const dirtyEventsOnSaveBResolve = dirtyEvents.slice(eventsBeforeSaveBResolve);
+const dirtyAfterSaveBResolve = currentDirty;
+
+// 3. Remote edit via onStateChanged updates decided item B's note ->
+//    clearing undecided draft on A results in setDirty(false) (no false-dirty from B)
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "remote edited note" }
+    }
+  }
+});
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+const dirtyAfterRemoteEditAndClearA = currentDirty;
+
+// 4. Failed decision save, then type & erase draft note on undecided A ->
+//    setDirty(false) is NEVER called (host stays dirty)
+failNextSave = true;
+const eventsBeforeFail = dirtyEvents.length;
+await card2.click();
+await __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0].click();
+await new Promise(r => setTimeout(r, 10));
+await __ids["rg-modal-close"].click();
+
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "temp draft after fail";
+await note1.dispatchEvent("input");
+note1.value = "";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+const dirtyEventsAfterFail = dirtyEvents.slice(eventsBeforeFail);
+const dirtyAfterFailAndErase = currentDirty;
+
+return {
+  dirtyEventsAfterSubmit,
+  dirtyAfterSubmit,
+  dirtyAfterClearingA,
+  dirtyEventsOnSaveBResolve,
+  dirtyAfterSaveBResolve,
+  dirtyAfterRemoteEditAndClearA,
+  dirtyEventsAfterFail,
+  dirtyAfterFailAndErase,
+};
+"""
+    res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
+    assert res["dirtyAfterSubmit"] is True
+    assert res["dirtyEventsAfterSubmit"][-1] is True
+    assert False not in res["dirtyEventsAfterSubmit"]
+    assert res["dirtyAfterClearingA"] is False
+    assert res["dirtyAfterSaveBResolve"] is True
+    assert res["dirtyEventsOnSaveBResolve"] == [True]
+    assert res["dirtyAfterRemoteEditAndClearA"] is False
+    assert res["dirtyAfterFailAndErase"] is True
+    assert False not in res["dirtyEventsAfterFail"]
+
+
 def test_rendered_javascript_parses_cleanly_with_node(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:

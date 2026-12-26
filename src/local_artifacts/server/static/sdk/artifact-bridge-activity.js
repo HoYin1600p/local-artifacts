@@ -12,7 +12,7 @@
   var INTERACTIVE_LIGHTBOX_SKIP_SELECTOR =
     '[onclick], [role="button"], [tabindex]:not([tabindex="-1"]), [data-artifact-id], a[href], a, button, summary, label, input, select, textarea';
   var NESTED_INTERACTIVE_SELECTOR =
-    'button, input, select, textarea, label, summary, [role="button"], [contenteditable]';
+    'button, input, select, textarea, label, summary, video[controls], audio[controls], [role="button"], [role="link"], [role="checkbox"], [role="switch"], [contenteditable]';
 
   function parseArtifactTarget(rawTarget, parentOrigin, allowBareId) {
     if (typeof rawTarget !== "string" || /[\x00-\x1f\x7f]/.test(rawTarget) || rawTarget.indexOf("\\") !== -1) {

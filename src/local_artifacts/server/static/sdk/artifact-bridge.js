@@ -128,7 +128,7 @@
   var stateRevision = Number(rawMeta.stateRevision || 0);
   var disposed = false;
   var readySent = false;
-  var submitInFlight = false;
+  var activeSubmits = 0;
   var lastSubmitAtMs = 0;
   var conflictAborted = false;
   var conflictError = null;
@@ -137,6 +137,7 @@
   var saveChain = Promise.resolve();
   var pendingWriteCount = 0;
   var pendingWritePromises = [];
+  var pendingSubmitPostPromises = [];
   function trackWrite(promise) {
     pendingWriteCount += 1;
     pendingWritePromises.push(promise);
@@ -149,7 +150,9 @@
     return promise;
   }
   function waitForPendingWrites() {
-    return pendingWriteCount > 0 ? Promise.all(pendingWritePromises.slice()) : null;
+    if (pendingWriteCount > 0) return Promise.all(pendingWritePromises.slice());
+    if (pendingSubmitPostPromises.length > 0) return Promise.all(pendingSubmitPostPromises.slice());
+    return null;
   }
 
   var hostMessageHandlers = new Set();
@@ -640,52 +643,59 @@
         );
       });
       saveChain = run.catch(function () {});
-      return trackWrite(run);
+      return activeSubmits === 0 ? trackWrite(run) : run;
     },
 
     submit: function submit(action, payload, opts) {
       var options = opts && typeof opts === "object" ? opts : {};
       var allowConcurrent = Boolean(options.allowConcurrent);
       var now = Date.now();
-      if (!allowConcurrent && (submitInFlight || now - lastSubmitAtMs < 350)) {
+      if (!allowConcurrent && (activeSubmits > 0 || now - lastSubmitAtMs < 350)) {
         return Promise.reject(new Error("Submission already in progress"));
       }
       var explicitState =
         options.state && typeof options.state === "object" ? deepClone(options.state) : null;
       var submitPayload = payload && typeof payload === "object" ? deepClone(payload) : {};
       var actionStr = String(action || "submit");
-      submitInFlight = true;
+      activeSubmits += 1;
       lastSubmitAtMs = now;
+      var markPosted;
+      var postedPromise = new Promise(function (resolve) { markPosted = resolve; });
+      pendingSubmitPostPromises.push(postedPromise);
+      function finishSubmitPost() {
+        var idx = pendingSubmitPostPromises.indexOf(postedPromise);
+        if (idx !== -1) pendingSubmitPostPromises.splice(idx, 1);
+        markPosted();
+      }
 
       // Chain onto saveChain so all queued saves flush and stateRevision is fresh.
       var run = saveChain
         .then(function () {
-          if (conflictAborted) {
-            return Promise.reject(
-              conflictError ||
-                new Error("State conflict detected; reload required before submitting.")
-            );
-          }
-          var nextState = explicitState !== null ? explicitState : deepClone(currentState);
-          return requestHost(
-            "bridge.submit",
-            {
-              action: actionStr,
-              payload: submitPayload,
-              state: nextState,
-              expectedRevision: stateRevision,
-            },
-            300000
-          ).catch(function (err) {
-            if (isConflictError(err)) {
-              conflictAborted = true;
-              conflictError = err;
+          try {
+            if (conflictAborted) {
+              return Promise.reject(
+                conflictError ||
+                  new Error("State conflict detected; reload required before submitting.")
+              );
             }
-            throw err;
-          });
+            var nextState = explicitState !== null ? explicitState : deepClone(currentState);
+            return requestHost(
+              "bridge.submit",
+              { action: actionStr, payload: submitPayload, state: nextState, expectedRevision: stateRevision },
+              300000
+            ).catch(function (err) {
+              if (isConflictError(err)) {
+                conflictAborted = true;
+                conflictError = err;
+              }
+              throw err;
+            });
+          } finally {
+            finishSubmitPost();
+          }
         })
         .finally(function () {
-          submitInFlight = false;
+          activeSubmits = Math.max(0, activeSubmits - 1);
         });
       saveChain = run.catch(function () {});
       return run;

@@ -59,7 +59,7 @@
   var frameNonce = "";
   var hostNonce = "";
   var frameBootstrapped = false;
-  var loadSeq = 0;
+  var loadSeq = 0, writeGen = 0;
   var currentVersion = 0;
   var viewingVersion = "latest";
   var latestVersion = 0;
@@ -249,7 +249,7 @@
     frameNonce = ""; hostNonce = "";
     frameBootstrapped = false; frameReadyReceived = false;
     frameEditing = false; framePlayingMedia = false; frameLastInteractionAt = 0;
-    submitInFlight = false; savesInFlight = 0;
+    submitInFlight = false; savesInFlight = 0; writeGen += 1;
     dirtySeq = 0; cleanCoveredSeq = 0; writeFailed = false;
     deferredDuringSubmitVersion = null;
     submitExemptActive = false; submitStartedAt = 0; deferredStateUpdate = false;
@@ -333,6 +333,8 @@
     return notifyBeforeReload(pendingUpdateVersion || currentVersion).then(function () {
       if (seq !== loadSeq) return;
       invalidateFrame("loading_new_version");
+      setHostState("BOOTING");
+      chrome.setConflictVisible(false);
       viewingVersion = String(version || "latest");
       renderStartReqSeq = syncController.nextRequestSeq();
       var url = "/render?version=" + encodeURIComponent(viewingVersion) + "&theme=" + encodeURIComponent(host.getTheme());
@@ -481,8 +483,8 @@
       cleanCoveredSeq < dirtySeq || writeFailed || savesInFlight > 0 || submitInFlight || Boolean(pendingSubmit));
   }
 
-  function settleWrite(opLoadSeq, kind, outcome, opDirtySeq) {
-    if (opLoadSeq !== loadSeq) return;
+  function settleWrite(opLoadSeq, opWriteGen, kind, outcome, opDirtySeq) {
+    if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) return;
     if (kind === "save") savesInFlight = Math.max(0, savesInFlight - 1);
     else submitInFlight = false;
     if (lifecycleState !== "CONFLICT") {
@@ -503,8 +505,7 @@
   }
 
   function executeSaveState(reqId, msg) {
-    var opLoadSeq = loadSeq;
-    var opDirtySeq = dirtySeq;
+    var opLoadSeq = loadSeq, opWriteGen = writeGen, opDirtySeq = dirtySeq;
     savesInFlight += 1;
     setHostState("SAVING");
     var isMerge = msg.merge !== false;
@@ -519,12 +520,12 @@
     if (isMerge) body.patch = dataObj; else body.state = dataObj;
 
     return api.json("/state", { method: isMerge ? "PATCH" : "PUT", body: JSON.stringify(body) }).then(function (res) {
-      if (opLoadSeq !== loadSeq) return;
+      if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) return;
       var errKind = handleWriteError(res, reqId, "SAVE_FAILED", "Failed to save state", false);
-      if (errKind) { settleWrite(opLoadSeq, "save", errKind, opDirtySeq); return; }
+      if (errKind) { settleWrite(opLoadSeq, opWriteGen, "save", errKind, opDirtySeq); return; }
       var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
       currentRevision = Math.max(currentRevision, serverRev);
-      settleWrite(opLoadSeq, "save", "ok", opDirtySeq);
+      settleWrite(opLoadSeq, opWriteGen, "save", "ok", opDirtySeq);
       var authState = res.data && res.data.state && typeof res.data.state === "object" ? res.data.state
         : (res.data && res.data.draft_state && typeof res.data.draft_state === "object" ? res.data.draft_state : undefined);
       respondToFrame(reqId, true, { stateRevision: currentRevision, state: authState, result: { stateRevision: currentRevision } });
@@ -532,8 +533,7 @@
   }
 
   function executeSubmitEvent(reqId, msg) {
-    var opLoadSeq = loadSeq;
-    var opDirtySeq = dirtySeq;
+    var opLoadSeq = loadSeq, opWriteGen = writeGen, opDirtySeq = dirtySeq;
     submitInFlight = true;
     submitExemptActive = false;
     submitStartedAt = Date.now();
@@ -552,9 +552,9 @@
       client_event_id: clientEventId,
     };
     return api.json("/events", { method: "POST", body: JSON.stringify(body) }).then(function (res) {
-      if (opLoadSeq !== loadSeq) return;
+      if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) return;
       var errKind = handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true);
-      if (errKind) { submitExemptActive = false; settleWrite(opLoadSeq, "submit", errKind, opDirtySeq); return; }
+      if (errKind) { submitExemptActive = false; settleWrite(opLoadSeq, opWriteGen, "submit", errKind, opDirtySeq); return; }
       var serverRev = ui.numOrDefault(res.data && res.data.state_revision, currentRevision + 1);
       currentRevision = Math.max(currentRevision, serverRev);
       submitExemptActive = (hostInteractionGen === submitHostInteractionGen && frameInteractionGen === submitFrameInteractionGen);
@@ -569,7 +569,7 @@
           workflowStatus: res.data && res.data.workflow_status,
         },
       });
-      settleWrite(opLoadSeq, "submit", "ok", opDirtySeq);
+      settleWrite(opLoadSeq, opWriteGen, "submit", "ok", opDirtySeq);
       refreshMetadata();
     });
   }

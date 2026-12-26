@@ -1802,6 +1802,283 @@ function makeHarness(hOpts) {{
   await hPreConf.flush();
   assert.strictEqual(hPreConf.elements.get("artifact-lifecycle").textContent, "CONFLICT");
 
+  // 10. 409 during onBeforeReload -> fresh frame resets cleanly (before and after invalidateFrame)
+  const hRldA = makeHarness({{ userActivation: {{ isActive: true }} }});
+  let rldAVer = 1;
+  const rldASaveQ = [];
+  hRldA.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      const ver = rldAVer++;
+      hRldA.elements.get("artifact-frame")._nonce = "fn_ra_" + ver;
+      return hRldA.okJson({{
+        frame_nonce: "fn_ra_" + ver, host_nonce: "hn_ra_" + ver, rendered_version: ver, state_revision: ver,
+        artifact: {{ artifact_id: CUR, title: "RA", version: ver, display_badge: "active" }},
+        media: [], stream_cursor: ver, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/state")) {{ const d = hRldA.deferred(); rldASaveQ.push(d); return d.promise; }}
+    return hRldA.okJson({{}});
+  }});
+  hRldA.boot();
+  await hRldA.flush();
+  hRldA.elements.get("artifact-frame").dispatch("load");
+  hRldA.emitFrame({{ type: "bridge.ready" }});
+  await hRldA.flush();
+  // (a) Start reload, hit 409 DURING onBeforeReload (before invalidateFrame runs), then ACK reload
+  hRldA.elements.get("btn-reload-update").dispatch("click");
+  const rldAMsg = hRldA.posted.filter((m) => m.type === "host.before_reload").slice(-1)[0];
+  hRldA.emitFrame({{ type: "bridge.save_state", reqId: "ra_409", merge: true, data: {{ k: 1 }} }});
+  rldASaveQ.shift().resolve({{ ok: false, status: 409, json: () => Promise.resolve({{ error: {{ message: "conflict" }} }}) }});
+  await hRldA.flush();
+  assert.strictEqual(hRldA.elements.get("artifact-lifecycle").textContent, "CONFLICT");
+  assert.strictEqual(hRldA.elements.get("conflict-banner").hidden, false);
+  hRldA.emitFrame({{ type: "bridge.before_reload_ack", reqId: rldAMsg.reqId }});
+  await hRldA.flush();
+  hRldA.elements.get("artifact-frame").dispatch("load");
+  hRldA.emitFrame({{ type: "bridge.ready" }});
+  await hRldA.flush();
+  assert.strictEqual(hRldA.elements.get("artifact-lifecycle").textContent, "CLEAN");
+  assert.strictEqual(hRldA.elements.get("conflict-banner").hidden, true);
+  hRldA.emitFrame({{ type: "bridge.open_artifact", reqId: "ra_nav", artifactId: OTHER }});
+  assert.strictEqual(hRldA.confirmCalls.length, 0);
+  assert.strictEqual(hRldA.responses("ra_nav")[0].ok, true);
+
+  // (b) Slow 409 from old frame settles AFTER invalidateFrame / new frame render -> ignored!
+  const hRldB = makeHarness({{ userActivation: {{ isActive: true }} }});
+  let rldBVer = 1;
+  const rldBSaveQ = [];
+  hRldB.setFetch((url) => {{
+    if (url.includes("/render")) {{
+      const ver = rldBVer++;
+      hRldB.elements.get("artifact-frame")._nonce = "fn_rb_" + ver;
+      return hRldB.okJson({{
+        frame_nonce: "fn_rb_" + ver, host_nonce: "hn_rb_" + ver, rendered_version: ver, state_revision: ver,
+        artifact: {{ artifact_id: CUR, title: "RB", version: ver, display_badge: "active" }},
+        media: [], stream_cursor: ver, srcdoc: "<html></html>",
+      }});
+    }}
+    if (url.includes("/state")) {{ const d = hRldB.deferred(); rldBSaveQ.push(d); return d.promise; }}
+    return hRldB.okJson({{}});
+  }});
+  hRldB.boot();
+  await hRldB.flush();
+  hRldB.elements.get("artifact-frame").dispatch("load");
+  hRldB.emitFrame({{ type: "bridge.ready" }});
+  await hRldB.flush();
+  hRldB.elements.get("btn-reload-update").dispatch("click");
+  const rldBMsg = hRldB.posted.filter((m) => m.type === "host.before_reload").slice(-1)[0];
+  hRldB.emitFrame({{ type: "bridge.save_state", reqId: "rb_slow_409", merge: true, data: {{ k: 1 }} }});
+  const slow409 = rldBSaveQ.shift();
+  hRldB.emitFrame({{ type: "bridge.before_reload_ack", reqId: rldBMsg.reqId }});
+  await hRldB.flush();
+  hRldB.elements.get("artifact-frame").dispatch("load");
+  hRldB.emitFrame({{ type: "bridge.ready" }});
+  await hRldB.flush();
+  slow409.resolve({{ ok: false, status: 409, json: () => Promise.resolve({{ error: {{ message: "stale conflict" }} }}) }});
+  await hRldB.flush();
+  assert.strictEqual(hRldB.elements.get("artifact-lifecycle").textContent, "CLEAN");
+  assert.strictEqual(hRldB.elements.get("conflict-banner").hidden, true);
+  hRldB.emitFrame({{ type: "bridge.open_artifact", reqId: "rb_nav", artifactId: OTHER }});
+  assert.strictEqual(hRldB.confirmCalls.length, 0);
+  assert.strictEqual(hRldB.responses("rb_nav")[0].ok, true);
+
+  console.log(JSON.stringify({{ ok: true }}));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    assert _run_node_json(script) == {"ok": True}
+
+
+def test_connected_sdk_and_host_same_tick_submit_then_open_artifact() -> None:
+    activity_path = str(STATIC_DIR / "sdk" / "artifact-bridge-activity.js").replace("\\", "/")
+    sdk_path = str(STATIC_DIR / "sdk" / "artifact-bridge.js").replace("\\", "/")
+    sync_path = str(STATIC_DIR / "host-viewer-sync.js").replace("\\", "/")
+    ui_path = str(STATIC_DIR / "host-viewer-ui.js").replace("\\", "/")
+    viewer_path = str(STATIC_DIR / "host-viewer.js").replace("\\", "/")
+    cur_id = "art_0123456789abcdef"
+    other_id = "art_fedcba9876543210"
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const CUR = {json.dumps(cur_id)};
+const OTHER = {json.dumps(other_id)};
+const HOST_ORIGIN = "https://artifacts.example.ts.net";
+
+const hostWinListeners = new Map();
+const hostDocListeners = new Map();
+const sdkWinListeners = new Map();
+const sdkDocListeners = new Map();
+const hostElements = new Map();
+const hostConfirmCalls = [];
+const hostNavCalls = [];
+const wireOrder = [];
+let hostConfirmResult = false;
+let sdkCtx = null;
+let hostCtx = null;
+
+function makeHostEl(id) {{
+  const listeners = new Map();
+  const el = {{
+    id, hidden: id.includes("banner") || id === "mobile-menu",
+    textContent: "", className: "", dataset: {{}}, checked: false, srcdoc: "",
+    contentWindow: {{
+      postMessage: (msg) => {{
+        if (!sdkCtx) return;
+        for (const fn of (sdkWinListeners.get("message") || [])) {{
+          fn({{ source: sdkCtx.parent, origin: HOST_ORIGIN, data: JSON.parse(JSON.stringify(msg)) }});
+        }}
+      }},
+    }},
+    setAttribute: () => {{}}, focus: () => {{}}, contains: () => false,
+    addEventListener: (ev, fn) => {{
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    }},
+    dispatch: (ev, data) => {{
+      for (const fn of (listeners.get(ev) || [])) fn(data || {{}});
+    }},
+  }};
+  hostElements.set(id, el);
+  return el;
+}}
+
+[
+  "artifact-frame", "artifact-title", "artifact-status", "artifact-lifecycle",
+  "push-mode-badge", "bridge-badge", "version-badge", "reply-banner", "reply-text",
+  "btn-dismiss-reply", "update-banner", "update-text", "btn-reload-update",
+  "conflict-banner", "btn-conflict-reload", "render-error-banner", "render-error-text",
+  "btn-render-retry", "confirm-banner", "confirm-text", "btn-confirm-send",
+  "btn-confirm-cancel", "auto-confirm-toggle", "retry-banner", "btn-retry-delivery",
+  "btn-archive", "btn-delete", "btn-more-menu", "mobile-menu", "btn-archive-mobile",
+  "btn-delete-mobile", "viewer-conn",
+].forEach(makeHostEl);
+
+let uuidSeq = 1;
+const hostDoc = {{
+  title: "", visibilityState: "visible", activeElement: null,
+  getElementById: (id) => hostElements.get(id) || null,
+  addEventListener: (ev, fn) => {{
+    if (!hostDocListeners.has(ev)) hostDocListeners.set(ev, []);
+    hostDocListeners.get(ev).push(fn);
+  }},
+}};
+hostCtx = {{
+  window: null, document: hostDoc,
+  Date: {{ now: () => 10000, parse: Date.parse }},
+  TextEncoder, Promise, console,
+  location: {{ origin: HOST_ORIGIN, href: "", assign: (url) => hostNavCalls.push(url) }},
+  navigator: {{ userActivation: {{ isActive: true }} }},
+  open: () => null,
+  confirm: (msg) => {{ hostConfirmCalls.push(msg); return hostConfirmResult; }},
+  setTimeout: () => 1, clearTimeout: () => {{}},
+  addEventListener: (ev, fn) => {{
+    if (!hostWinListeners.has(ev)) hostWinListeners.set(ev, []);
+    hostWinListeners.get(ev).push(fn);
+  }},
+  LocalArtifactsHost: {{
+    CHANNEL: "local-artifacts:v1", MAX_MSG_BYTES: 262144, MAX_MSG_PER_SEC: 20,
+    cfg: {{ mode: "viewer", artifactId: CUR, streamCursor: 1, staleHeartbeatMs: 65000 }},
+    getTheme: () => "dark", setupThemeButton: () => {{}},
+    makeUuid: () => "h_" + (uuidSeq++),
+    showToast: () => {{}}, badgeClassFor: () => "badge",
+    apiFetch: (url) => {{
+      if (url.includes("/render")) {{
+        return Promise.resolve({{
+          ok: true, status: 200,
+          json: () => Promise.resolve({{
+            frame_nonce: "fn_conn", host_nonce: "hn_conn", rendered_version: 1, state_revision: 1,
+            artifact: {{ artifact_id: CUR, title: "Conn", version: 1, display_badge: "active", push_mode: "explicit_submit" }},
+            media: [], stream_cursor: 1, srcdoc: "<html></html>",
+          }}),
+        }});
+      }}
+      return Promise.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{}}) }});
+    }},
+    createSseManager: () => ({{ setCursor: () => {{}} }}),
+  }},
+}};
+hostCtx.window = hostCtx;
+vm.runInNewContext(fs.readFileSync({json.dumps(sync_path)}, "utf8"), hostCtx, {{ filename: "host-viewer-sync.js" }});
+vm.runInNewContext(fs.readFileSync({json.dumps(ui_path)}, "utf8"), hostCtx, {{ filename: "host-viewer-ui.js" }});
+vm.runInNewContext(fs.readFileSync({json.dumps(viewer_path)}, "utf8"), hostCtx, {{ filename: "host-viewer.js" }});
+
+const frameWin = hostElements.get("artifact-frame").contentWindow;
+const bootstrapEl = {{
+  textContent: JSON.stringify({{
+    frameNonce: "fn_conn",
+    hostNonce: "hn_conn",
+    parentOrigin: HOST_ORIGIN,
+    meta: {{ artifactId: CUR, version: 1, title: "Conn", pushMode: "explicit_submit", sdkVersion: "1.2.0" }},
+  }}),
+  parentNode: {{ removeChild: () => {{}} }},
+}};
+const sdkDoc = {{
+  readyState: "complete",
+  activeElement: null,
+  documentElement: {{ setAttribute: () => {{}} }},
+  body: {{}},
+  querySelector: (sel) => sel.includes("la-bootstrap") ? bootstrapEl : null,
+  addEventListener: (ev, fn) => {{
+    if (!sdkDocListeners.has(ev)) sdkDocListeners.set(ev, []);
+    sdkDocListeners.get(ev).push(fn);
+  }},
+  removeEventListener: () => {{}},
+}};
+sdkCtx = {{
+  window: null, document: sdkDoc, parent: null,
+  Date: {{ now: () => 10000 }},
+  Promise, console, setTimeout: () => 1, clearTimeout: () => {{}},
+  navigator: {{ userActivation: {{ isActive: true }} }},
+  addEventListener: (ev, fn) => {{
+    if (!sdkWinListeners.has(ev)) sdkWinListeners.set(ev, []);
+    sdkWinListeners.get(ev).push(fn);
+  }},
+  removeEventListener: () => {{}},
+}};
+sdkCtx.parent = {{
+  postMessage: (msg) => {{
+    wireOrder.push(msg.type);
+    for (const fn of (hostWinListeners.get("message") || [])) {{
+      fn({{ source: frameWin, origin: "null", data: JSON.parse(JSON.stringify(msg)) }});
+    }}
+  }},
+}};
+sdkCtx.window = sdkCtx;
+
+(async () => {{
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+  hostElements.get("artifact-frame").dispatch("load");
+  vm.runInNewContext(fs.readFileSync({json.dumps(activity_path)}, "utf8"), sdkCtx, {{ filename: "artifact-bridge-activity.js" }});
+  vm.runInNewContext(fs.readFileSync({json.dumps(sdk_path)}, "utf8"), sdkCtx, {{ filename: "artifact-bridge.js" }});
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+
+  assert.strictEqual(hostElements.get("artifact-lifecycle").textContent, "CLEAN");
+
+  // Fire a trusted click inside SDK iframe
+  for (const fn of (sdkDocListeners.get("click") || [])) {{
+    fn({{ isTrusted: true, target: {{ nodeType: 1, tagName: "BUTTON", getAttribute: () => null, hasAttribute: () => false, parentNode: null }} }});
+  }}
+
+  // Call submit() and openArtifact() in the exact same synchronous tick
+  const subPromise = sdkCtx.ArtifactBridge.submit("send", {{ ok: true }});
+  const openPromise = sdkCtx.ArtifactBridge.openArtifact(OTHER);
+  let openErr = null;
+  openPromise.catch((e) => {{ openErr = e; }});
+  subPromise.catch(() => {{}});
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+
+  const submitIdx = wireOrder.indexOf("bridge.submit");
+  const openIdx = wireOrder.indexOf("bridge.open_artifact");
+  assert.ok(submitIdx !== -1, "expected bridge.submit on wire");
+  assert.ok(openIdx !== -1, "expected bridge.open_artifact on wire");
+  assert.ok(submitIdx < openIdx, "bridge.submit must arrive strictly before bridge.open_artifact: " + JSON.stringify(wireOrder));
+  assert.strictEqual(hostElements.get("confirm-banner").hidden, false);
+  assert.strictEqual(hostConfirmCalls.length, 1);
+  assert.strictEqual(hostConfirmCalls[0], "You have unsaved changes. Leave this artifact?");
+  assert.strictEqual(hostNavCalls.length, 0);
+  assert.ok(openErr && openErr.code === "USER_CANCELLED");
+
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """

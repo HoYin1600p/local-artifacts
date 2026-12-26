@@ -1830,6 +1830,11 @@ function makeEl(tag, attrs, opts) {
         if (s === "[data-no-lightbox]") return el.hasAttribute("data-no-lightbox");
         if (s === "[onclick]") return el.hasAttribute("onclick");
         if (s === '[role="button"]') return el.getAttribute("role") === "button";
+        if (s === '[role="link"]') return el.getAttribute("role") === "link";
+        if (s === '[role="checkbox"]') return el.getAttribute("role") === "checkbox";
+        if (s === '[role="switch"]') return el.getAttribute("role") === "switch";
+        if (s === "video[controls]") return el.tagName === "VIDEO" && el.hasAttribute("controls");
+        if (s === "audio[controls]") return el.tagName === "AUDIO" && el.hasAttribute("controls");
         if (s === '[tabindex]:not([tabindex="-1"])') return el.hasAttribute("tabindex") && el.getAttribute("tabindex") !== "-1";
         if (s === "[contenteditable]") return el.hasAttribute("contenteditable");
         return el.tagName === s.toUpperCase();
@@ -2005,6 +2010,42 @@ const flush = () => new Promise((r) => setImmediate(r));
   hW.dispatchHost({ type: "host.response", reqId: subReq.msg.reqId, ok: false, error: "cancelled" });
   await assert.rejects(pendingSub, /cancelled/);
 
+  // Same-tick submit() + openArtifact() posts bridge.submit strictly before bridge.open_artifact
+  hW.advance(400);
+  hW.posted.length = 0;
+  const stSub = hW.bridge.submit("same_tick", {});
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const stNav = hW.bridge.openArtifact(dstAid);
+  await flush();
+  const stSubIdx = hW.posted.findIndex((x) => x.msg.type === "bridge.submit");
+  const stNavIdx = hW.posted.findIndex((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(stSubIdx !== -1 && stNavIdx !== -1 && stSubIdx < stNavIdx);
+  hW.dispatchHost({ type: "host.response", reqId: hW.posted[stNavIdx].msg.reqId, ok: true, result: {} });
+  await stNav;
+  hW.dispatchHost({ type: "host.response", reqId: hW.posted[stSubIdx].msg.reqId, ok: false, error: "done" });
+  await assert.rejects(stSub, /done/);
+
+  // submit() + saveState() + openArtifact() (with unsettled submit) does NOT stall on saveState behind submit
+  hW.advance(400);
+  hW.posted.length = 0;
+  const qSub = hW.bridge.submit("hold", {});
+  const qSave = hW.bridge.saveState({ queued: true });
+  hW.dispatchCapture("keydown", { isTrusted: true });
+  const qNav = hW.bridge.openArtifact(dstAid);
+  await flush();
+  const qSubIdx = hW.posted.findIndex((x) => x.msg.type === "bridge.submit");
+  const qNavIdx = hW.posted.findIndex((x) => x.msg.type === "bridge.open_artifact");
+  assert.ok(qSubIdx !== -1 && qNavIdx !== -1 && qSubIdx < qNavIdx);
+  hW.dispatchHost({ type: "host.response", reqId: hW.posted[qNavIdx].msg.reqId, ok: true, result: {} });
+  await qNav;
+  hW.dispatchHost({ type: "host.response", reqId: hW.posted[qSubIdx].msg.reqId, ok: false, error: "done" });
+  await assert.rejects(qSub, /done/);
+  await flush();
+  const qSaveReq = hW.posted.find((x) => x.msg.type === "bridge.save_state");
+  assert.ok(qSaveReq);
+  hW.dispatchHost({ type: "host.response", reqId: qSaveReq.msg.reqId, ok: true, stateRevision: 4, result: { stateRevision: 4 } });
+  await qSave;
+
   // 4. Lightbox vs navigation precedence
   const hP = createHarness();
   const anchor = makeEl("A", { href: `/a/${dstAid}` });
@@ -2062,6 +2103,11 @@ const flush = () => new Promise((r) => setImmediate(r));
   const nestedBtn = makeEl("BUTTON", {}, { parent: okCard });
   const nestedInput = makeEl("INPUT", { type: "checkbox" }, { parent: okCard });
   const nestedLabel = makeEl("LABEL", {}, { parent: okCard });
+  const nestedVideo = makeEl("VIDEO", { controls: "" }, { parent: okCard });
+  const nestedAudio = makeEl("AUDIO", { controls: "" }, { parent: okCard });
+  const nestedRoleChk = makeEl("SPAN", { role: "checkbox" }, { parent: okCard });
+  const nestedRoleSw = makeEl("SPAN", { role: "switch" }, { parent: okCard });
+  const nestedRoleLink = makeEl("SPAN", { role: "link" }, { parent: okCard });
   const selfBtn = makeEl("BUTTON", { "data-artifact-id": dstAid });
   hC.posted.length = 0;
   assert.equal(hC.dispatchClick({ target: spoofLink }).defaultPrevented, false);
@@ -2075,6 +2121,11 @@ const flush = () => new Promise((r) => setImmediate(r));
   assert.equal(hC.dispatchClick({ target: nestedBtn }).defaultPrevented, false);
   assert.equal(hC.dispatchClick({ target: nestedInput }).defaultPrevented, false);
   assert.equal(hC.dispatchClick({ target: nestedLabel }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: nestedVideo }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: nestedAudio }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: nestedRoleChk }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: nestedRoleSw }).defaultPrevented, false);
+  assert.equal(hC.dispatchClick({ target: nestedRoleLink }).defaultPrevented, false);
   assert.equal(hC.dispatchClick({ target: okCard, button: 2 }).defaultPrevented, false);
   assert.equal(hC.dispatchClick({ target: okCard, metaKey: true }).defaultPrevented, false);
   assert.equal(hC.dispatchClick({ target: okCard, ctrlKey: true }).defaultPrevented, false);

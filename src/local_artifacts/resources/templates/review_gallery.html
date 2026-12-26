@@ -881,7 +881,8 @@
   var isSubmitting = false;
   var noteSaveTimer = null;
   var inFlightSavePromise = null;
-  var saveSeq = 0;
+  var inFlightSaves = 0;
+  var lastSaveFailed = false;
   var activeModalCtx = null;
 
   if (bridge && typeof bridge.getState === "function") {
@@ -1228,30 +1229,24 @@
     var nKeys = Object.keys(draftNotes);
     for (var i = 0; i < nKeys.length; i++) {
       var nk = nKeys[i];
-      var nVal = String(draftNotes[nk] || "").trim().slice(0, NOTES_MAX);
-      if (!nVal) continue;
       var decN = hasOwn(decisions, nk) ? decisions[nk] : null;
-      if (!decN || !decN.decision || nVal !== String(decN.note || "")) return true;
+      if (decN && decN.decision) continue;
+      if (String(draftNotes[nk] || "").trim().slice(0, NOTES_MAX)) return true;
     }
     var vKeys = Object.keys(draftViews);
     for (var j = 0; j < vKeys.length; j++) {
       var vk = vKeys[j];
-      var vArr = Array.isArray(draftViews[vk]) ? draftViews[vk] : [];
-      if (!vArr.length) continue;
       var decV = hasOwn(decisions, vk) ? decisions[vk] : null;
-      if (!decV || !decV.decision || !deepJsonEqual(vArr, Array.isArray(decV.views) ? decV.views : [])) return true;
+      if (decV && decV.decision) continue;
+      var vArr = Array.isArray(draftViews[vk]) ? draftViews[vk] : [];
+      if (vArr.length) return true;
     }
     return false;
   }
 
-  function syncDraftDirtyState() {
+  function reconcileDirtyState() {
     if (!ENABLE_REVIEW || !bridge || typeof bridge.setDirty !== "function") return;
-    if (hasPendingDrafts()) {
-      saveSeq += 1;
-      bridge.setDirty(true);
-    } else if (noteSaveTimer === null && inFlightSavePromise === null) {
-      bridge.setDirty(false);
-    }
+    bridge.setDirty(Boolean(lastSaveFailed || noteSaveTimer !== null || inFlightSaves > 0 || hasPendingDrafts()));
   }
 
   function persistDecisionsNow() {
@@ -1259,15 +1254,17 @@
     refreshPickUI();
     applyFilters();
     if (!ENABLE_REVIEW || !bridge || typeof bridge.saveState !== "function") return Promise.resolve();
-    if (typeof bridge.setDirty === "function") bridge.setDirty(true);
-    saveSeq += 1;
-    var mySeq = saveSeq;
+    inFlightSaves += 1;
+    reconcileDirtyState();
     var nextFull = buildNextFullState(decisions);
     var p = bridge.saveState(nextFull, { merge: false }).then(function () {
-      if (mySeq === saveSeq && noteSaveTimer === null && typeof bridge.setDirty === "function") {
-        bridge.setDirty(hasPendingDrafts());
-      }
+      lastSaveFailed = false;
+      inFlightSaves = Math.max(0, inFlightSaves - 1);
+      reconcileDirtyState();
     }).catch(function (err) {
+      lastSaveFailed = true;
+      inFlightSaves = Math.max(0, inFlightSaves - 1);
+      reconcileDirtyState();
       var msg = (err && err.message) ? err.message : String(err || "Unknown error");
       var isConflict = err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT");
       showBanner(
@@ -1750,7 +1747,7 @@
         decisions[idStr].note = val.trim();
         scheduleNoteSave();
       } else {
-        syncDraftDirtyState();
+        reconcileDirtyState();
       }
     });
     noteIn.addEventListener("blur", function () { flushPendingNoteSave(); });
@@ -1797,7 +1794,7 @@
             persistDecisionsNow();
           }
         } else {
-          syncDraftDirtyState();
+          reconcileDirtyState();
         }
       });
       checkMap[vk] = cb;
@@ -2069,7 +2066,8 @@
             cleanupWarning = (cleanErr && cleanErr.message) ? cleanErr.message : String(cleanErr || "cleanup failed");
           }
         }
-        if (typeof bridge.setDirty === "function") bridge.setDirty(Boolean(cleanupWarning));
+        lastSaveFailed = Boolean(cleanupWarning);
+        reconcileDirtyState();
         if (cleanupWarning) {
           showBanner(
             "Submitted " + submittedList.length + " decision(s), but clearing saved draft failed (" +
@@ -2108,6 +2106,7 @@
       refreshPickUI();
       applyFilters();
       if (activeModalCtx) activeModalCtx.syncFromState(hasOwn(droppedIds, activeModalCtx.itemId));
+      reconcileDirtyState();
     });
   }
 
