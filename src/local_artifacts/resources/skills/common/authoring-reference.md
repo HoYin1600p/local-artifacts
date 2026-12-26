@@ -66,7 +66,7 @@ Displays a non-blocking host toast message.
 
 ### `setDirty(isDirty) -> void`
 Updates the host chrome unsaved-changes indicator (`CLEAN` vs `DIRTY`). When dirty, incoming HTML version updates show a non-destructive **"Update available — Reload"** banner instead of auto-reloading over the user's input.
-- **Compatibility note:** explicit `setDirty(true)` persists across partial `merge: true` (`PATCH`) saves and failed-save recovery so an unrelated partial save cannot hide unsaved edits. Call `setDirty(false)` once a `merge: true` save succeeds (or persist via a full `merge: false` `PUT` save covering the same dirty sequence or a successful `submit()`).
+- **Compatibility note:** explicit `setDirty(true)` persists across partial `merge: true` (`PATCH`) saves and failed-save recovery so an unrelated partial save cannot hide unsaved edits. Call `setDirty(false)` once a `merge: true` save succeeds (or persist via a full `merge: false` `PUT` save covering the same dirty sequence or a successful `submit()`). After any failed save, call `setDirty(false)` once a merge retry succeeds, even if you never called `setDirty(true)`.
 
 ### `onHostMessage(handler) -> unsubscribeFn`
 Subscribes to live replies sent by the agent via `reply_to_artifact` (or `update_artifact` with `reply_message`) without reloading the iframe HTML.

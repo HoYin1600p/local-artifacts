@@ -140,6 +140,11 @@ def create_mcp_server(
     owns_client = client is None
     api = client or ArtifactClient.from_config(cfg)
 
+    read_only_ann = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+    ack_ann = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+    write_ann = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+    destructive_ann = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+
     @asynccontextmanager
     async def _lifespan(_server: Any) -> AsyncIterator[dict[str, Any]]:
         try:
@@ -221,22 +226,10 @@ def create_mcp_server(
         publish_artifact,
         name="publish_artifact",
         description=publish_artifact.__doc__,
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=False,
-        ),
+        annotations=write_ann,
     )
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=True,
-            idempotentHint=False,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=destructive_ann)
     async def update_artifact(
         artifact_id: str,
         html: str | None = None,
@@ -281,14 +274,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=write_ann)
     async def reply_to_artifact(
         artifact_id: str,
         message: str,
@@ -313,14 +299,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=read_only_ann)
     async def get_artifact(
         artifact_id: str,
         include_html: bool = False,
@@ -348,14 +327,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=read_only_ann)
     async def get_event(event_id: str) -> dict[str, Any]:
         """Fetch the exact, untruncated payload and state snapshot for a single event_id."""
         try:
@@ -363,14 +335,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=read_only_ann)
     async def list_artifacts(
         lifecycle_status: Literal["active", "archived"] | None = None,
         workflow_status: Literal["idle", "waiting_for_input", "pending_agent", "replied"] | None = None,
@@ -396,14 +361,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=ack_ann)
     async def ack_event(
         event_id: str,
         note: str = "",
@@ -424,14 +382,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=True,
-            idempotentHint=False,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=destructive_ann)
     async def close_artifact(
         artifact_id: str,
         reason: str = "",
@@ -451,14 +402,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=write_ann)
     async def upload_media(
         artifact_id: str,
         file_path: str,
@@ -480,14 +424,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=read_only_ann)
     async def list_media(artifact_id: str) -> dict[str, Any]:
         """List all media files attached to an artifact."""
         try:
@@ -495,14 +432,7 @@ def create_mcp_server(
         except (LocalArtifactsError, ValidationError, ValueError) as exc:
             _raise_tool_error(exc, tool_error_cls)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(
-            readOnlyHint=False,
-            destructiveHint=True,
-            idempotentHint=False,
-            openWorldHint=False,
-        )
-    )
+    @mcp.tool(annotations=destructive_ann)
     async def delete_media(
         artifact_id: str,
         media_id: str,

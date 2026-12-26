@@ -2208,20 +2208,33 @@ const flush = () => new Promise((r) => setImmediate(r));
   hTap.advance(1200);
   hTap.dispatchCapture("click", { isTrusted: true });
   await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
-  // Auto-repeated keydown (repeat: true) does NOT grant activation
+  // Auto-repeated keydown (repeat: true) does NOT grant activation — even when paired with trusted click
   hTap.dispatchCapture("keydown", { isTrusted: true, repeat: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  hTap.dispatchCapture("click", { isTrusted: true });
+  await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
+  // Normal keydown + click followed by repeat keydown + click only grants ONCE
+  hTap.dispatchCapture("keydown", { isTrusted: true });
+  const enterNav = hTap.bridge.openArtifact(dstAid);
+  const enterReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[5];
+  assert.ok(enterReq);
+  hTap.dispatchHost({ type: "host.response", reqId: enterReq.msg.reqId, ok: true, result: {} });
+  await enterNav;
+  hTap.dispatchCapture("click", { isTrusted: true });
+  hTap.dispatchCapture("keydown", { isTrusted: true, repeat: true });
+  hTap.dispatchCapture("click", { isTrusted: true });
   await assert.rejects(() => hTap.bridge.openArtifact(dstAid2), (e) => e.code === "USER_ACTIVATION_REQUIRED");
   // Trusted pointercancel resets pointer gesture so a subsequent trusted click grants activation
   hTap.dispatchCapture("pointerdown", { isTrusted: true, pointerType: "mouse" });
   const cancelTap = hTap.bridge.openArtifact(dstAid);
-  const cancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[5];
+  const cancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[6];
   assert.ok(cancelReq);
   hTap.dispatchHost({ type: "host.response", reqId: cancelReq.msg.reqId, ok: true, result: {} });
   await cancelTap;
   hTap.dispatchCapture("pointercancel", { isTrusted: true });
   hTap.dispatchCapture("click", { isTrusted: true });
   const afterCancelTap = hTap.bridge.openArtifact(dstAid2);
-  const afterCancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[6];
+  const afterCancelReq = hTap.posted.filter((x) => x.msg.type === "bridge.open_artifact")[7];
   assert.ok(afterCancelReq);
   hTap.dispatchHost({ type: "host.response", reqId: afterCancelReq.msg.reqId, ok: true, result: {} });
   await afterCancelTap;

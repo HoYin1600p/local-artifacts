@@ -761,3 +761,18 @@ def test_portability_lint_no_personal_leaks() -> None:
                 violations.append(f"{rel}: matched {label} ({match.group(0)!r})")
 
     assert not violations, "Portability lint violations found:\n" + "\n".join(violations)
+
+
+def test_privacy_policy_packaged_and_linked() -> None:
+    """Ensure PRIVACY.md exists, is included in sdist packaging, and is linked from README.md."""
+    privacy_path = REPO_ROOT / "PRIVACY.md"
+    assert privacy_path.is_file()
+    privacy_text = privacy_path.read_text(encoding="utf-8")
+    assert "agent harness" in privacy_text.lower()
+    assert "?mt=" in privacy_text
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"PRIVACY.md"' in pyproject_text
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "[PRIVACY.md](PRIVACY.md)" in readme_text

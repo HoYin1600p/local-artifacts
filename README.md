@@ -153,15 +153,17 @@ Artifacts are standalone HTML documents or fragments communicating with the host
   </main>
   <script src="/vendor/chart.umd.min.js"></script>
   <script>
+    let editSeq = 0;
     const bridge = window.ArtifactBridge;
     const initial = bridge.getState();
     const notes = document.getElementById("notes");
     notes.value = initial.notes || "";
 
     notes.addEventListener("input", () => {
+      const seq = ++editSeq;
       bridge.setDirty(true);
       bridge.saveState({ notes: notes.value }) // merge PATCH by default
-        .then(() => bridge.setDirty(false))
+        .then(() => { if (seq === editSeq) bridge.setDirty(false); })
         .catch(() => {});
     });
 

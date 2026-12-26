@@ -380,7 +380,11 @@
     }
     function handleKeyDown(event) {
       recordInteraction();
-      if (isDisposed() || !event || event.isTrusted !== true || event.repeat === true) return;
+      if (isDisposed() || !event || event.isTrusted !== true) return;
+      if (event.repeat === true) {
+        if (!keyGestureActive) { keyGestureActive = true; keyGestureConsumed = true; }
+        return;
+      }
       clearPointerGesture();
       keyGestureActive = true; keyGestureConsumed = false;
       recordActivation(event);

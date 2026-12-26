@@ -74,7 +74,7 @@
   var pendingSubmit = null;
   var submitInFlight = false;
   var savesInFlight = 0;
-  var dirtySeq = 0, cleanCoveredSeq = 0, writeFailed = false, frameReadyReceived = false, lastInvalidationReason = "";
+  var dirtySeq = 0, cleanCoveredSeq = 0, writeFailed = false, frameReadyReceived = false;
   var hostNavigating = false, navigationCommitInFlight = false, navRecoveryTimer = null;
   var deferredDuringSubmitVersion = null;
   var submitExemptActive = false;
@@ -251,7 +251,6 @@
     frameEditing = false; framePlayingMedia = false; frameLastInteractionAt = 0;
     submitInFlight = false; savesInFlight = 0; writeGen += 1;
     dirtySeq = 0; cleanCoveredSeq = 0; writeFailed = false;
-    lastInvalidationReason = reason || "reload";
     deferredDuringSubmitVersion = null;
     submitExemptActive = false; submitStartedAt = 0; deferredStateUpdate = false;
     sync.resetRateState(rateState);
@@ -560,11 +559,9 @@
     };
     return api.json("/events", { method: "POST", body: JSON.stringify(body) }).then(function (res) {
       if (opLoadSeq !== loadSeq || opWriteGen !== writeGen) {
-        if (opLoadSeq === loadSeq && lastInvalidationReason === "unexpected_iframe_load") {
-          if (res.networkError) host.showToast(String((res.networkError && res.networkError.message) || "Submission failed"), "error");
-          else if (!res.ok) host.showToast(ui.errDetails(res, "SUBMIT_FAILED", "Submission failed").error, "error");
-          else { host.showToast("Sent to agent.", "success"); refreshMetadata(); }
-        }
+        if (res.networkError) host.showToast(String((res.networkError && res.networkError.message) || "Submission failed"), "error");
+        else if (!res.ok) host.showToast(ui.errDetails(res, "SUBMIT_FAILED", "Submission failed").error, "error");
+        else { host.showToast("Sent to agent.", "success"); refreshMetadata(); }
         return;
       }
       var errKind = handleWriteError(res, reqId, "SUBMIT_FAILED", "Submission failed", true);

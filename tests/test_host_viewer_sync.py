@@ -1954,6 +1954,24 @@ function makeHarness(hOpts) {{
   assert.ok(hUnexpOk.toasts.length > toastsBeforeOk);
   assert.ok(hUnexpOk.toasts.some((t) => String(t.msg || t.message || t).includes("Sent to agent.")));
 
+  // Manual reload during in-flight submit still surfaces completion toast
+  const hManSub = makeHarness({{ userActivation: {{ isActive: true }} }});
+  await hManSub.bootAndReady("debounced_live");
+  const manSubDef = hManSub.deferred();
+  hManSub.setFetch((url) => url.includes("/events") ? manSubDef.promise : hManSub.okJson({{
+    frame_nonce: "fn_m2", host_nonce: "hn_m2", rendered_version: 2, state_revision: 1,
+    artifact: {{ artifact_id: CUR, title: "Demo", version: 2, display_badge: "active", push_mode: "debounced_live" }},
+    media: [], stream_cursor: 2, srcdoc: "<html></html>",
+  }}));
+  hManSub.emitFrame({{ type: "bridge.submit", reqId: "man_sub", action: "send", state: {{}} }});
+  hManSub.elements.get("btn-reload-update").dispatch("click");
+  await hManSub.flush();
+  const toastsBeforeMan = hManSub.toasts.length;
+  manSubDef.resolve({{ ok: true, status: 200, json: () => Promise.resolve({{ state_revision: 2, event_id: "e_man" }}) }});
+  await hManSub.flush();
+  assert.ok(hManSub.toasts.length > toastsBeforeMan);
+  assert.ok(hManSub.toasts.some((t) => String(t.msg || t.message || t).includes("Sent to agent.")));
+
   console.log(JSON.stringify({{ ok: true }}));
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """

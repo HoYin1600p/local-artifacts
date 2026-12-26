@@ -1914,7 +1914,7 @@
         if (noteIn && (force || document.activeElement !== noteIn)) {
           noteIn.value = cur ? (cur.note || "") : (hasOwn(draftNotes, idStr) ? draftNotes[idStr] : "");
         }
-        var curViews = (cur && Array.isArray(cur.views)) ? cur.views : (hasOwn(draftViews, idStr) ? draftViews[idStr] : []);
+        var curViews = hasOwn(draftViews, idStr) ? draftViews[idStr] : ((cur && Array.isArray(cur.views)) ? cur.views : []);
         Object.keys(viewControls.checkMap).forEach(function (vk) {
           if (force || document.activeElement !== viewControls.checkMap[vk]) {
             viewControls.checkMap[vk].checked = curViews.indexOf(vk) !== -1;
@@ -2104,20 +2104,26 @@
       var prevDecisions = decisions;
       decisions = normalizeDecisions(rawNs);
       var droppedIds = makeMap();
+      var remoteChanged = false;
       Object.keys(prevDecisions).forEach(function (k) {
         if (!hasOwn(decisions, k)) {
           droppedIds[k] = true;
+          remoteChanged = true;
           delete draftNotes[k];
           delete draftViews[k];
         }
       });
       Object.keys(decisions).forEach(function (k) {
-        draftViews[k] = Array.isArray(decisions[k].views) ? decisions[k].views.slice() : [];
+        var prevDec = hasOwn(prevDecisions, k) ? prevDecisions[k] : null;
+        if (!prevDec || !deepJsonEqual(prevDec, decisions[k])) {
+          remoteChanged = true;
+          draftViews[k] = Array.isArray(decisions[k].views) ? decisions[k].views.slice() : [];
+        }
       });
       refreshPickUI();
       applyFilters();
       if (activeModalCtx) activeModalCtx.syncFromState(hasOwn(droppedIds, activeModalCtx.itemId));
-      lastSaveFailed = false;
+      if (remoteChanged && inFlightSaves === 0 && !hasPendingDrafts()) lastSaveFailed = false;
       reconcileDirtyState();
     });
   }
