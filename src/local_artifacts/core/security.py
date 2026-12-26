@@ -22,6 +22,7 @@ _OPENING_ARTIFACT_TAG_RE = re.compile(r"<\s*artifact_", re.IGNORECASE)
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SAFE_MEDIA_FILENAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 MEDIA_ID_RE = re.compile(r"^med_[0-9a-f]{16,64}$")
+ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{16,64}$")
 
 
 def validate_safe_identifier(value: str, *, field_name: str = "identifier", allow_empty: bool = True) -> str:

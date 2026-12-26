@@ -9,6 +9,11 @@
   var DEFAULT_MAX_MSG_PER_SEC = 20;
   var DEFAULT_MAX_MSG_BYTES = 262144;
   var NUMERIC_EXP_RE = /^\d+(?:\.\d+)?$/;
+  var ARTIFACT_ID_RE = /^art_[0-9a-f]{16,64}$/;
+
+  function normalizeArtifactId(raw) {
+    return typeof raw === "string" && ARTIFACT_ID_RE.test(raw) ? raw : "";
+  }
 
   function computeMediaSignature(items) {
     if (!Array.isArray(items) || items.length === 0) {
@@ -798,6 +803,7 @@
     createRateState: createRateState,
     resetRateState: resetRateState,
     resolveBridgePresence: resolveBridgePresence,
+    normalizeArtifactId: normalizeArtifactId,
     normalizeExpiresAtSec: normalizeExpiresAtSec,
     createSyncController: createSyncController,
   };

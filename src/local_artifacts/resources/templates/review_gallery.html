@@ -881,6 +881,8 @@
   var isSubmitting = false;
   var noteSaveTimer = null;
   var inFlightSavePromise = null;
+  var inFlightSaves = 0;
+  var lastSaveFailed = false;
   var activeModalCtx = null;
 
   if (bridge && typeof bridge.getState === "function") {
@@ -909,6 +911,22 @@
     statsEl.style.display = "none";
   }
 
+  function copyPageLinkFallback(url) {
+    function showFallback() {
+      var msg = "URL: " + url;
+      if (bridge && typeof bridge.notify === "function") bridge.notify(msg, "info");
+      else showBanner(msg, "info");
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(url).then(function () {
+        if (bridge && typeof bridge.notify === "function") bridge.notify("Link copied to clipboard.", "info");
+        else showBanner("Link copied to clipboard: " + url, "info");
+      }).catch(showFallback);
+    } else {
+      showFallback();
+    }
+  }
+
   function buildPager(container) {
     var links = Array.isArray(SPEC.page_links) ? SPEC.page_links : [];
     if (!links.length) return;
@@ -922,15 +940,30 @@
         a.href = lnk.url;
         a.rel = "noopener noreferrer";
         a.addEventListener("click", function (ev) {
+          var isPrimary = (ev.button === undefined || ev.button === 0) &&
+            !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey;
+          if (!isPrimary) return;
           ev.preventDefault();
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(lnk.url).then(function () {
-              if (bridge && bridge.notify) bridge.notify("Link copied to clipboard.", "info");
-            }).catch(function () {
-              if (bridge && bridge.notify) bridge.notify("URL: " + lnk.url, "info");
-            });
-          } else if (bridge && bridge.notify) {
-            bridge.notify("URL: " + lnk.url, "info");
+          if (bridge && typeof bridge.openArtifact === "function") {
+            var handleNavErr = function (err) {
+              var code = err && err.code;
+              if (code === "USER_CANCELLED") return;
+              if (code === "INVALID_ARTIFACT_ID") {
+                copyPageLinkFallback(lnk.url);
+                return;
+              }
+              var msg = (err && err.message) ? err.message : String(err || "Navigation failed.");
+              if (bridge && typeof bridge.notify === "function") bridge.notify(msg, "warning");
+              else showBanner(msg, "warning");
+            };
+            try {
+              var navRes = bridge.openArtifact(lnk.url, { newTab: false });
+              if (navRes && typeof navRes.catch === "function") navRes.catch(handleNavErr);
+            } catch (syncErr) {
+              handleNavErr(syncErr);
+            }
+          } else {
+            copyPageLinkFallback(lnk.url);
           }
         });
         container.appendChild(a);
@@ -1192,16 +1225,46 @@
     }
   }
 
+  function hasPendingDrafts() {
+    var nKeys = Object.keys(draftNotes);
+    for (var i = 0; i < nKeys.length; i++) {
+      var nk = nKeys[i];
+      var decN = hasOwn(decisions, nk) ? decisions[nk] : null;
+      if (decN && decN.decision) continue;
+      if (String(draftNotes[nk] || "").trim().slice(0, NOTES_MAX)) return true;
+    }
+    var vKeys = Object.keys(draftViews);
+    for (var j = 0; j < vKeys.length; j++) {
+      var vk = vKeys[j];
+      var decV = hasOwn(decisions, vk) ? decisions[vk] : null;
+      if (decV && decV.decision) continue;
+      var vArr = Array.isArray(draftViews[vk]) ? draftViews[vk] : [];
+      if (vArr.length) return true;
+    }
+    return false;
+  }
+
+  function reconcileDirtyState() {
+    if (!ENABLE_REVIEW || !bridge || typeof bridge.setDirty !== "function") return;
+    bridge.setDirty(Boolean(lastSaveFailed || noteSaveTimer !== null || inFlightSaves > 0 || hasPendingDrafts()));
+  }
+
   function persistDecisionsNow() {
     cancelNoteSaveTimer();
     refreshPickUI();
     applyFilters();
     if (!ENABLE_REVIEW || !bridge || typeof bridge.saveState !== "function") return Promise.resolve();
-    if (typeof bridge.setDirty === "function") bridge.setDirty(true);
+    inFlightSaves += 1;
+    reconcileDirtyState();
     var nextFull = buildNextFullState(decisions);
     var p = bridge.saveState(nextFull, { merge: false }).then(function () {
-      if (noteSaveTimer === null && typeof bridge.setDirty === "function") bridge.setDirty(false);
+      lastSaveFailed = false;
+      inFlightSaves = Math.max(0, inFlightSaves - 1);
+      reconcileDirtyState();
     }).catch(function (err) {
+      lastSaveFailed = true;
+      inFlightSaves = Math.max(0, inFlightSaves - 1);
+      reconcileDirtyState();
       var msg = (err && err.message) ? err.message : String(err || "Unknown error");
       var isConflict = err && (err.code === "STATE_CONFLICT" || err.code === "VERSION_CONFLICT");
       showBanner(
@@ -1683,6 +1746,8 @@
       if (hasOwn(decisions, idStr) && decisions[idStr] && decisions[idStr].decision) {
         decisions[idStr].note = val.trim();
         scheduleNoteSave();
+      } else {
+        reconcileDirtyState();
       }
     });
     noteIn.addEventListener("blur", function () { flushPendingNoteSave(); });
@@ -1716,20 +1781,20 @@
         var picked = Object.keys(checkMap).filter(function (k) { return checkMap[k].checked; });
         draftViews[idStr] = picked;
         var cur = hasOwn(decisions, idStr) ? decisions[idStr] : null;
-        if (cur && cur.decision) {
-          var curAct = findActionMeta(item, cur.decision);
-          if (curAct && curAct.requires_views) {
-            if (!picked.length) {
-              delete decisions[idStr];
-              updateStatusText();
-              persistDecisionsNow();
-              if (bridge && bridge.notify) bridge.notify("Cleared pick (no views selected).", "info");
-            } else {
-              cur.views = picked;
-              updateStatusText();
-              persistDecisionsNow();
-            }
+        var curAct = (cur && cur.decision) ? findActionMeta(item, cur.decision) : null;
+        if (curAct && curAct.requires_views) {
+          if (!picked.length) {
+            delete decisions[idStr];
+            updateStatusText();
+            persistDecisionsNow();
+            if (bridge && bridge.notify) bridge.notify("Cleared pick (no views selected).", "info");
+          } else {
+            cur.views = picked;
+            updateStatusText();
+            persistDecisionsNow();
           }
+        } else {
+          reconcileDirtyState();
         }
       });
       checkMap[vk] = cb;
@@ -2001,7 +2066,8 @@
             cleanupWarning = (cleanErr && cleanErr.message) ? cleanErr.message : String(cleanErr || "cleanup failed");
           }
         }
-        if (typeof bridge.setDirty === "function") bridge.setDirty(Boolean(cleanupWarning));
+        lastSaveFailed = Boolean(cleanupWarning);
+        reconcileDirtyState();
         if (cleanupWarning) {
           showBanner(
             "Submitted " + submittedList.length + " decision(s), but clearing saved draft failed (" +
@@ -2040,6 +2106,7 @@
       refreshPickUI();
       applyFilters();
       if (activeModalCtx) activeModalCtx.syncFromState(hasOwn(droppedIds, activeModalCtx.itemId));
+      reconcileDirtyState();
     });
   }
 

@@ -188,6 +188,7 @@ Artifacts are standalone HTML documents or fragments communicating with the host
 - `setDirty(bool)` — Tracks unsaved edits so incoming HTML updates prompt instead of clobbering input.
 - `onHostMessage(fn)` / `onStateChanged(fn)` / `onMediaChanged(fn)` / `onBeforeReload(fn)` — Lifecycle subscriptions returning an unsubscribe function.
 - `getMedia()` / `openLightbox({ items, index })` / `mediaUrl(...)` — Returns the current media list (canonical tokenless `src` + ephemeral capability `url`), opens the built-in host fullscreen lightbox, and resolves artifact media capability URLs.
+- `openArtifact(idOrUrl, { newTab? })` — Requests host-mediated navigation to another artifact (`art_<hex>`, `/a/art_<hex>`, or `http(s)://<parentOrigin>/a/art_<hex>`) with gesture activation checks and queued-write flushing.
 - `ready()` / `getMeta()` — Signals readiness and exposes metadata (`artifactId`, `version`, `pushMode`, `debounceMs`, `stateSchemaVersion`, `sdkVersion`, `theme`, `title`).
 
 ### Media Attachments & Host Lightbox (Zero-Base64)
@@ -200,6 +201,22 @@ Local-artifacts stores images, video, and audio on disk under `<data_dir>/media/
 - **Mobile video & fullscreen lightbox:** use `<video controls playsinline>` for iOS Safari inline playback. `<img>` elements get automatic click-to-open host fullscreen lightbox (`<img>` auto-lightbox); opt out with `data-no-lightbox`, group galleries with `data-lightbox-group`, or open programmatically with `ArtifactBridge.openLightbox({ items, index })`.
 - **Live-streaming galleries & smart auto-reload:** Uploading or deleting media pushes `artifact.media_changed` over SSE so open galleries receive live updates via `ArtifactBridge.getMedia()` and `ArtifactBridge.onMediaChanged(fn)` without reloading the iframe. Keep `src` as the canonical tokenless path and treat `url` as an ephemeral capability URL — persist `media_id` or `src` in state, never full resolved objects containing `?mt=`. When new HTML versions arrive while the frame is idle, the host auto-reloads safely; if the user has unsaved edits, an open lightbox, active input focus, or playing `<video>`/`<audio>`, it defers to a non-destructive reload banner.
 - **Historical version caveat:** deleting an attachment removes its file from disk, so older artifact versions that still reference that `media_id` will return `404` for that asset.
+
+### Artifact-to-Artifact Navigation (`openArtifact` & 1-Tap Links)
+
+Artifacts can link directly to other artifacts on the same server without leaving the sandbox trust boundary, using either `window.ArtifactBridge.openArtifact(idOrUrl, { newTab? })` or automatic 1-tap click interception:
+
+- **Accepted inputs:** bare canonical `art_<hex>` (`16..64` lowercase hex chars), same-origin `/a/art_<hex>`, or full `http(s)://<parentOrigin>/a/art_<hex>` (for example `https://artifacts.example.ts.net/a/art_0123456789abcdef`). Query strings, fragments, `..`, `%`, `\`, control chars, and cross-origin URLs are rejected.
+- **Return value:** returns a Promise resolving to `{ artifactId, requested, navigated, newTab, sameArtifact }`. Same-tab settlement is best-effort as the page unloads; for new-tab requests, `window.open(..., "noopener,noreferrer")` returns `null` per WHATWG, so `requested: true` indicates the open request was issued.
+- **Error codes:**
+  - *SDK pre-flight:* `BRIDGE_DISPOSED`, `INVALID_ARTIFACT_ID`, `USER_ACTIVATION_REQUIRED`, `WRITE_FAILED`
+  - *Host:* `INVALID_REQUEST`, `FRAME_NOT_READY`, `NAVIGATION_IN_PROGRESS`, `USER_CANCELLED`, `NAVIGATION_UNAVAILABLE`, `NAVIGATION_FAILED`
+- **Queued-write barrier:** same-tab navigation to a different artifact waits for pending SDK `saveState` calls to succeed before navigating (not unconfirmed `submit` confirmations, which trigger the host unsaved-work prompt), aborting with `WRITE_FAILED` if any fails.
+- **Security & activation:** guarded by a single-use 5s SDK gesture grant (`activationConsumed` latched per trusted gesture, even where `navigator.userActivation` exists; requires `isTrusted === true`, and `touchstart`, `wheel`, and `input` do not grant activation) plus a host-side `navigator.userActivation.isActive` check when available. The host prompts with a trusted `window.confirm` whenever unsaved work exists or when `navigator.userActivation` is present and `isActive` is `false` — untrusted iframe code cannot bypass it (`force` is ignored).
+- **Automatic 1-tap click interception:** primary unmodified clicks on `<a href="/a/art_<hex>">`, `<a href="<parentOrigin>/a/art_<hex>">`, and `[data-artifact-id="art_<hex>"]` delegate to `openArtifact` automatically.
+  - *Opt-out & modifiers:* `data-no-open-artifact`, `download`, non-standard `target`, modifier clicks, and right/middle-click bypass interception. Use `data-artifact-new-tab` or `target="_blank"` to open in a new tab.
+  - *Lightbox precedence:* an explicit `img[data-lightbox]` inside a link opens the lightbox and prevents navigation; an ordinary `<img>` inside `[data-artifact-id]` navigates only.
+- **Browser caveats:** real iOS Safari and desktop browser checks remain recommended for popup blocking, transient activation behavior, and bfcache Back restoration.
 
 ### Push Modes
 

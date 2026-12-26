@@ -757,6 +757,420 @@ def test_validation_catches_edge_cases_and_reserved_keys() -> None:
         ReviewGallerySpec.model_validate({"page_links": [{"label": "Evil", "url": "javascript:alert(1)"}]})
 
 
+def test_page_links_bare_artifact_id_normalization_and_rejection() -> None:
+    aid = "art_0123456789abcdef01234567"
+    spec = ReviewGallerySpec.model_validate(
+        {
+            "page_links": [
+                {"label": "Page 1", "url": aid},
+                {"label": "Page 2", "url": f"  {aid}  "},
+                {"label": "Same origin", "url": f"/a/{aid}"},
+                {"label": "External", "url": "https://example.test/docs"},
+            ]
+        }
+    )
+    assert spec.page_links[0].url == f"/a/{aid}"
+    assert spec.page_links[1].url == f"/a/{aid}"
+    assert spec.page_links[2].url == f"/a/{aid}"
+    assert spec.page_links[3].url == "https://example.test/docs"
+
+    for bad_id in (
+        "art_short",
+        "art_0123456789ABCDEF01234567",
+        "art_0123456789abcdefg",
+        "art_" + "a" * 65,
+        f"{aid}?foo=bar",
+        f"{aid}#frag",
+        f"{aid}/extra",
+        "../art_0123456789abcdef01234567",
+    ):
+        with pytest.raises(ValidationError, match="page link"):
+            ReviewGallerySpec.model_validate({"page_links": [{"label": "Bad", "url": bad_id}]})
+
+
+def test_runtime_page_links_navigation_fallbacks_and_save_dirty_race(tmp_path: Path) -> None:
+    aid_a = "art_111111111111111111111111"
+    aid_b = "art_222222222222222222222222"
+    aid_c = "art_333333333333333333333333"
+    ext_url = "https://docs.example.test/guide"
+
+    sample = get_sample_data("review-gallery")
+    sample["page_links"] = [
+        {"label": "Active", "url": aid_a, "active": True},
+        {"label": "Next", "url": aid_a},
+        {"label": "Cancel", "url": aid_b},
+        {"label": "Fail", "url": aid_c},
+        {"label": "External", "url": ext_url},
+    ]
+    rendered = render_review_gallery(sample)
+    assembled = assemble_srcdoc(
+        rendered,
+        public_origin="https://artifacts.example.test",
+        artifact_id=aid_a,
+        version=1,
+        frame_nonce="f" * 64,
+        host_nonce="h" * 64,
+    )
+
+    harness = """
+let openCalls = [];
+let notifications = [];
+let clipboardWrites = [];
+let dirtyHistory = [];
+let currentDirty = false;
+let pendingSaves = [];
+
+navigator.clipboard = {
+  writeText: (txt) => {
+    clipboardWrites.push(String(txt));
+    return Promise.resolve();
+  }
+};
+
+window.ArtifactBridge = {
+  getState: () => ({}),
+  saveState: () => new Promise((res) => { pendingSaves.push(res); }),
+  submit: async () => ({}),
+  setDirty: (d) => { currentDirty = Boolean(d); dirtyHistory.push(currentDirty); },
+  notify: (msg, level) => { notifications.push({ msg: String(msg), level: String(level) }); },
+  ready: () => {},
+  openArtifact: (target, opts) => {
+    openCalls.push({ target, opts });
+    if (target.endsWith("222222222222222222222222")) {
+      return Promise.reject({ code: "USER_CANCELLED", message: "Cancelled" });
+    }
+    if (target.endsWith("333333333333333333333333")) {
+      return Promise.reject({ code: "WRITE_FAILED", message: "Pre-navigation save failed" });
+    }
+    if (target.startsWith("https://")) {
+      return Promise.reject({ code: "INVALID_ARTIFACT_ID", message: "Not an artifact URL" });
+    }
+    return Promise.resolve({ artifactId: target, requested: true, navigated: true, newTab: false, sameArtifact: false });
+  },
+  onStateChanged: () => {},
+  onHostMessage: () => {},
+  onMediaChanged: () => {},
+  onBeforeReload: () => {},
+};
+eval(window.__gallerySource);
+
+const pagerChildren = __ids["rg-pager-top"].children;
+// [0] = "Pages:" label, [1] = Active span, [2] = Next <a>, [3] = Cancel <a>, [4] = Fail <a>, [5] = External <a>
+const linkNext = pagerChildren[2];
+const linkCancel = pagerChildren[3];
+const linkFail = pagerChildren[4];
+const linkExt = pagerChildren[5];
+
+// 1. Modifier click does NOT intercept or call openArtifact
+let modPrevented = false;
+await linkNext.dispatchEvent("click", { button: 0, ctrlKey: true, preventDefault() { modPrevented = true; } });
+const openCountAfterMod = openCalls.length;
+
+// 2. Primary unmodified click calls bridge.openArtifact(url, { newTab: false })
+let primaryPrevented = false;
+await linkNext.dispatchEvent("click", { button: 0, preventDefault() { primaryPrevented = true; } });
+await new Promise(r => setTimeout(r, 10));
+
+// 3. USER_CANCELLED aborts silently (no notification, no clipboard write)
+const notifBeforeCancel = notifications.length;
+const clipBeforeCancel = clipboardWrites.length;
+await linkCancel.dispatchEvent("click", { button: 0 });
+await new Promise(r => setTimeout(r, 10));
+const cancelSilent = notifications.length === notifBeforeCancel && clipboardWrites.length === clipBeforeCancel;
+
+// 4. WRITE_FAILED notifies warning WITHOUT clobbering clipboard
+const clipBeforeFail = clipboardWrites.length;
+await linkFail.dispatchEvent("click", { button: 0 });
+await new Promise(r => setTimeout(r, 10));
+const failNotif = notifications[notifications.length - 1];
+const failSkippedClipboard = clipboardWrites.length === clipBeforeFail;
+
+// 5. INVALID_ARTIFACT_ID falls back to clipboard copy + info toast
+await linkExt.dispatchEvent("click", { button: 0 });
+await new Promise(r => setTimeout(r, 10));
+const extClipboard = clipboardWrites[clipboardWrites.length - 1];
+const extNotif = notifications[notifications.length - 1];
+
+// 6. Save dirty-clear race: save A resolves while save B is still queued -> stays dirty!
+const card1 = __ids["rg-grid"].children[0];
+await card1.click();
+const approveBtn1 = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
+await approveBtn1.click(); // enqueue save A
+await __ids["rg-modal-close"].click();
+
+const card2 = __ids["rg-grid"].children[1];
+await card2.click();
+const approveBtn2 = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
+await approveBtn2.click(); // enqueue save B
+const savesQueued = pendingSaves.length;
+pendingSaves[0]({ stateRevision: 1 }); // resolve save A first
+await new Promise(r => setTimeout(r, 10));
+const dirtyAfterSaveA = currentDirty;
+pendingSaves[1]({ stateRevision: 2 }); // resolve save B (latest)
+await new Promise(r => setTimeout(r, 10));
+const dirtyAfterSaveB = currentDirty;
+
+// 7. Local note & view edits before any decision mark dirty immediately
+await __ids["rg-modal-close"].click();
+await __ids["rg-sb-clear"].click();
+pendingSaves[pendingSaves.length - 1]({ stateRevision: 3 });
+await new Promise(r => setTimeout(r, 10));
+currentDirty = false;
+await card1.click();
+const noteEl = __ids["rg-modal-content"].querySelector("textarea");
+noteEl.value = "draft note before decision";
+await noteEl.dispatchEvent("input");
+const dirtyAfterDraftNote = currentDirty;
+
+currentDirty = false;
+const viewCb = __ids["rg-modal-content"].querySelector('input[type="checkbox"]');
+viewCb.checked = true;
+await viewCb.dispatchEvent("change");
+const dirtyAfterDraftView = currentDirty;
+
+// Clear draft note and checkbox -> clears dirty cleanly when no drafts or saves remain
+noteEl.value = "";
+await noteEl.dispatchEvent("input");
+const dirtyAfterClearNoteOnly = currentDirty;
+viewCb.checked = false;
+await viewCb.dispatchEvent("change");
+const dirtyAfterClearAllDrafts = currentDirty;
+
+// 8. Opus #3 regression: type draft note on item A (no decision), approve item B ->
+//    save B completes -> dirty MUST remain true (do NOT clear to false)!
+noteEl.value = "unsaved draft on A";
+await noteEl.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+
+await card2.click();
+const approveBtn2Again = __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0];
+await approveBtn2Again.click();
+pendingSaves[pendingSaves.length - 1]({ stateRevision: 4 });
+await new Promise(r => setTimeout(r, 10));
+const dirtyAfterSaveBWithDraftA = currentDirty;
+
+return {
+  modPrevented,
+  openCountAfterMod,
+  primaryPrevented,
+  firstOpenCall: openCalls[0],
+  cancelSilent,
+  failNotif,
+  failSkippedClipboard,
+  extClipboard,
+  extNotif,
+  savesQueued,
+  dirtyAfterSaveA,
+  dirtyAfterSaveB,
+  dirtyAfterDraftNote,
+  dirtyAfterDraftView,
+  dirtyAfterClearNoteOnly,
+  dirtyAfterClearAllDrafts,
+  dirtyAfterSaveBWithDraftA,
+};
+"""
+    res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
+    assert res["modPrevented"] is False
+    assert res["openCountAfterMod"] == 0
+    assert res["primaryPrevented"] is True
+    assert res["firstOpenCall"] == {"target": f"/a/{aid_a}", "opts": {"newTab": False}}
+    assert res["cancelSilent"] is True
+    assert res["failNotif"] == {"msg": "Pre-navigation save failed", "level": "warning"}
+    assert res["failSkippedClipboard"] is True
+    assert res["extClipboard"] == ext_url
+    assert res["extNotif"] == {"msg": "Link copied to clipboard.", "level": "info"}
+    assert res["savesQueued"] == 2
+    assert res["dirtyAfterSaveA"] is True
+    assert res["dirtyAfterSaveB"] is False
+    assert res["dirtyAfterDraftNote"] is True
+    assert res["dirtyAfterDraftView"] is True
+    assert res["dirtyAfterClearNoteOnly"] is True
+    assert res["dirtyAfterClearAllDrafts"] is False
+    assert res["dirtyAfterSaveBWithDraftA"] is True
+
+    # 8. Standalone preview without bridge.openArtifact and without clipboard API shows visible URL fallback
+    standalone_harness = """
+navigator.clipboard = undefined;
+window.ArtifactBridge = null;
+eval(window.__gallerySource);
+
+const linkNext = __ids["rg-pager-top"].children[2];
+let prevented = false;
+await linkNext.dispatchEvent("click", { button: 0, preventDefault() { prevented = true; } });
+await new Promise(r => setTimeout(r, 10));
+return {
+  prevented,
+  bannerText: __ids["rg-agent-reply"].textContent,
+  bannerDisplay: __ids["rg-agent-reply"].style.display,
+};
+"""
+    standalone_res = _run_gallery_runtime_in_node(tmp_path, assembled, standalone_harness)
+    assert standalone_res["prevented"] is True
+    assert f"/a/{aid_a}" in standalone_res["bannerText"]
+    assert standalone_res["bannerDisplay"] == "block"
+
+
+def test_runtime_dirty_reconciliation_round3(tmp_path: Path) -> None:
+    """Cover Round 3 dirty-state reconciliation invariants:
+    - submit with undecided draft note on item A keeps dirty true
+    - draft typed on undecided item A while decision save is in flight stays dirty after save resolves
+    - failed decision save followed by typing & erasing a draft note never calls setDirty(false)
+    - remote edit updating a decided item's note does not stay falsely dirty once undecided drafts clear
+    """
+    sample = get_sample_data("review-gallery")
+    rendered = render_review_gallery(sample)
+    assembled = assemble_srcdoc(
+        rendered,
+        public_origin="https://artifacts.example.test",
+        artifact_id="art_0123456789abcdef01234567",
+        version=1,
+        frame_nonce="f" * 64,
+        host_nonce="h" * 64,
+    )
+
+    harness = """
+let dirtyEvents = [];
+let currentDirty = false;
+let pendingSaves = [];
+let failNextSave = false;
+let serverState = {};
+let onStateCb = null;
+
+window.ArtifactBridge = {
+  getState: () => JSON.parse(JSON.stringify(serverState)),
+  saveState: (st) => {
+    const snap = JSON.parse(JSON.stringify(st));
+    if (failNextSave) {
+      failNextSave = false;
+      return Promise.reject(new Error("save boom"));
+    }
+    return new Promise((res) => {
+      pendingSaves.push(() => {
+        serverState = snap;
+        res({ stateRevision: pendingSaves.length });
+      });
+    });
+  },
+  submit: async (action, payload, opts) => {
+    serverState = opts && opts.state ? JSON.parse(JSON.stringify(opts.state)) : {};
+    return { ok: true };
+  },
+  setDirty: (d) => { currentDirty = Boolean(d); dirtyEvents.push(currentDirty); },
+  notify: () => {},
+  ready: () => {},
+  onStateChanged: (fn) => { onStateCb = fn; },
+  onHostMessage: () => {},
+  onMediaChanged: () => {},
+  onBeforeReload: () => {},
+};
+eval(window.__gallerySource);
+
+const card1 = __ids["rg-grid"].children[0];
+const card2 = __ids["rg-grid"].children[1];
+
+// 1. Draft note on undecided item A, approve item B, submit -> dirty stays true AFTER submit
+await card1.click();
+let note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "undecided draft on A";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+
+await card2.click();
+await __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0].click();
+pendingSaves.shift()();
+await new Promise(r => setTimeout(r, 10));
+await __ids["rg-modal-close"].click();
+
+const eventsBeforeSubmit = dirtyEvents.length;
+await __ids["rg-sb-go"].click();
+await new Promise(r => setTimeout(r, 10));
+const dirtyEventsAfterSubmit = dirtyEvents.slice(eventsBeforeSubmit);
+const dirtyAfterSubmit = currentDirty;
+
+// Clear draft on A so state becomes clean again
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+const dirtyAfterClearingA = currentDirty;
+
+// 2. Start decision save on B, type draft note on undecided A while save is in flight,
+//    then resolve save B -> setDirty(true) emitted AFTER save B resolves
+await card2.click();
+await __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0].click();
+await __ids["rg-modal-close"].click();
+
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "draft while save B in flight";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+
+const eventsBeforeSaveBResolve = dirtyEvents.length;
+pendingSaves.shift()();
+await new Promise(r => setTimeout(r, 10));
+const dirtyEventsOnSaveBResolve = dirtyEvents.slice(eventsBeforeSaveBResolve);
+const dirtyAfterSaveBResolve = currentDirty;
+
+// 3. Remote edit via onStateChanged updates decided item B's note ->
+//    clearing undecided draft on A results in setDirty(false) (no false-dirty from B)
+onStateCb({
+  state: {
+    decisions: {
+      "item-002": { item_id: "item-002", decision: "APPROVED", views: [], note: "remote edited note" }
+    }
+  }
+});
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+const dirtyAfterRemoteEditAndClearA = currentDirty;
+
+// 4. Failed decision save, then type & erase draft note on undecided A ->
+//    setDirty(false) is NEVER called (host stays dirty)
+failNextSave = true;
+const eventsBeforeFail = dirtyEvents.length;
+await card2.click();
+await __ids["rg-modal-content"].querySelectorAll("button.rg-rbtn")[0].click();
+await new Promise(r => setTimeout(r, 10));
+await __ids["rg-modal-close"].click();
+
+await card1.click();
+note1 = __ids["rg-modal-content"].querySelector("textarea");
+note1.value = "temp draft after fail";
+await note1.dispatchEvent("input");
+note1.value = "";
+await note1.dispatchEvent("input");
+await __ids["rg-modal-close"].click();
+const dirtyEventsAfterFail = dirtyEvents.slice(eventsBeforeFail);
+const dirtyAfterFailAndErase = currentDirty;
+
+return {
+  dirtyEventsAfterSubmit,
+  dirtyAfterSubmit,
+  dirtyAfterClearingA,
+  dirtyEventsOnSaveBResolve,
+  dirtyAfterSaveBResolve,
+  dirtyAfterRemoteEditAndClearA,
+  dirtyEventsAfterFail,
+  dirtyAfterFailAndErase,
+};
+"""
+    res = _run_gallery_runtime_in_node(tmp_path, assembled, harness)
+    assert res["dirtyAfterSubmit"] is True
+    assert res["dirtyEventsAfterSubmit"][-1] is True
+    assert False not in res["dirtyEventsAfterSubmit"]
+    assert res["dirtyAfterClearingA"] is False
+    assert res["dirtyAfterSaveBResolve"] is True
+    assert res["dirtyEventsOnSaveBResolve"] == [True]
+    assert res["dirtyAfterRemoteEditAndClearA"] is False
+    assert res["dirtyAfterFailAndErase"] is True
+    assert False not in res["dirtyEventsAfterFail"]
+
+
 def test_rendered_javascript_parses_cleanly_with_node(tmp_path: Path) -> None:
     node = shutil.which("node")
     if not node:

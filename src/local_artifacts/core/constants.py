@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 PROTOCOL_VERSION = 1
-SDK_VERSION = "1.1.0"
+SDK_VERSION = "1.2.0"
 SCHEMA_VERSION = 2
 
 # Network defaults

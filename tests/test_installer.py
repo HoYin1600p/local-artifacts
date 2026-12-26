@@ -315,6 +315,7 @@ def test_packaged_skills_are_portable_and_complete() -> None:
         "onHostMessage",
         "onStateChanged",
         "onBeforeReload",
+        "openArtifact",
         "ready",
         "getMeta",
     ):

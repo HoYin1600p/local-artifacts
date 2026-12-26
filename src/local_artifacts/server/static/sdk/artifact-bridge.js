@@ -1,4 +1,4 @@
-/* local-artifacts ArtifactBridge SDK v1.1.0 (runs inside sandboxed srcdoc iframe) */
+/* local-artifacts ArtifactBridge SDK v1.2.0 (runs inside sandboxed srcdoc iframe) */
 (function () {
   "use strict";
 
@@ -47,7 +47,7 @@
     pushMode: String(rawMeta.pushMode || "explicit_submit"),
     debounceMs: Number(rawMeta.debounceMs || 2000),
     stateSchemaVersion: Number(rawMeta.stateSchemaVersion || 1),
-    sdkVersion: String(rawMeta.sdkVersion || "1.1.0"),
+    sdkVersion: String(rawMeta.sdkVersion || "1.2.0"),
     theme: rawMeta.theme === "light" ? "light" : "dark",
   });
 
@@ -128,13 +128,32 @@
   var stateRevision = Number(rawMeta.stateRevision || 0);
   var disposed = false;
   var readySent = false;
-  var submitInFlight = false;
+  var activeSubmits = 0;
   var lastSubmitAtMs = 0;
   var conflictAborted = false;
   var conflictError = null;
   var reqCounter = 0;
   var pending = new Map();
   var saveChain = Promise.resolve();
+  var pendingWriteCount = 0;
+  var pendingWritePromises = [];
+  var pendingSubmitPostPromises = [];
+  function trackWrite(promise) {
+    pendingWriteCount += 1;
+    pendingWritePromises.push(promise);
+    function done() {
+      pendingWriteCount = Math.max(0, pendingWriteCount - 1);
+      var idx = pendingWritePromises.indexOf(promise);
+      if (idx !== -1) pendingWritePromises.splice(idx, 1);
+    }
+    promise.then(done, done);
+    return promise;
+  }
+  function waitForPendingWrites() {
+    if (pendingWriteCount > 0) return Promise.all(pendingWritePromises.slice());
+    if (pendingSubmitPostPromises.length > 0) return Promise.all(pendingSubmitPostPromises.slice());
+    return null;
+  }
 
   var hostMessageHandlers = new Set();
   var stateChangedHandlers = new Set();
@@ -203,6 +222,7 @@
           computeSnapshot: function () {
             return { editing: false, playingMedia: false, lastInteractionAgeMs: null };
           },
+          consumeNavigationActivation: function () { return false; },
           syncReported: function () {},
           dispose: function () {},
         };
@@ -362,6 +382,12 @@
             return false;
           },
         };
+  function sendNotify(message, level) {
+    postToHost("bridge.notify", { message: String(message || ""), level: String(level || "info") });
+  }
+  var navHelper = internals && typeof internals.createNavigationHelper === "function"
+    ? internals.createNavigationHelper({ document: document, parentOrigin: parentOrigin, artifactId: meta.artifactId, isDisposed: isDisposed, consumeNavigationActivation: activityTracker.consumeNavigationActivation, waitForPendingWrites: waitForPendingWrites, requestHost: requestHost, notify: sendNotify })
+    : { openArtifact: function () { return Promise.reject(new Error("Navigation unavailable")); } };
 
   function handleHostResponse(data) {
     var entry = pending.get(data.reqId);
@@ -528,9 +554,6 @@
     }
     rejectAllPending("Frame unloaded");
   });
-  window.addEventListener("beforeunload", function () {
-    rejectAllPending("Frame unloading");
-  });
 
   function subscribe(set, handler) {
     if (typeof handler !== "function") {
@@ -620,63 +643,65 @@
         );
       });
       saveChain = run.catch(function () {});
-      return run;
+      return activeSubmits === 0 ? trackWrite(run) : run;
     },
 
     submit: function submit(action, payload, opts) {
       var options = opts && typeof opts === "object" ? opts : {};
       var allowConcurrent = Boolean(options.allowConcurrent);
       var now = Date.now();
-      if (!allowConcurrent && (submitInFlight || now - lastSubmitAtMs < 350)) {
+      if (!allowConcurrent && (activeSubmits > 0 || now - lastSubmitAtMs < 350)) {
         return Promise.reject(new Error("Submission already in progress"));
       }
       var explicitState =
         options.state && typeof options.state === "object" ? deepClone(options.state) : null;
       var submitPayload = payload && typeof payload === "object" ? deepClone(payload) : {};
       var actionStr = String(action || "submit");
-      submitInFlight = true;
+      activeSubmits += 1;
       lastSubmitAtMs = now;
+      var markPosted;
+      var postedPromise = new Promise(function (resolve) { markPosted = resolve; });
+      pendingSubmitPostPromises.push(postedPromise);
+      function finishSubmitPost() {
+        var idx = pendingSubmitPostPromises.indexOf(postedPromise);
+        if (idx !== -1) pendingSubmitPostPromises.splice(idx, 1);
+        markPosted();
+      }
 
       // Chain onto saveChain so all queued saves flush and stateRevision is fresh.
       var run = saveChain
         .then(function () {
-          if (conflictAborted) {
-            return Promise.reject(
-              conflictError ||
-                new Error("State conflict detected; reload required before submitting.")
-            );
-          }
-          var nextState = explicitState !== null ? explicitState : deepClone(currentState);
-          return requestHost(
-            "bridge.submit",
-            {
-              action: actionStr,
-              payload: submitPayload,
-              state: nextState,
-              expectedRevision: stateRevision,
-            },
-            300000
-          ).catch(function (err) {
-            if (isConflictError(err)) {
-              conflictAborted = true;
-              conflictError = err;
+          try {
+            if (conflictAborted) {
+              return Promise.reject(
+                conflictError ||
+                  new Error("State conflict detected; reload required before submitting.")
+              );
             }
-            throw err;
-          });
+            var nextState = explicitState !== null ? explicitState : deepClone(currentState);
+            return requestHost(
+              "bridge.submit",
+              { action: actionStr, payload: submitPayload, state: nextState, expectedRevision: stateRevision },
+              300000
+            ).catch(function (err) {
+              if (isConflictError(err)) {
+                conflictAborted = true;
+                conflictError = err;
+              }
+              throw err;
+            });
+          } finally {
+            finishSubmitPost();
+          }
         })
         .finally(function () {
-          submitInFlight = false;
+          activeSubmits = Math.max(0, activeSubmits - 1);
         });
       saveChain = run.catch(function () {});
       return run;
     },
 
-    notify: function notify(message, level) {
-      postToHost("bridge.notify", {
-        message: String(message || ""),
-        level: String(level || "info"),
-      });
-    },
+    notify: sendNotify,
 
     setDirty: function setDirty(flag) {
       postToHost("bridge.dirty", { dirty: Boolean(flag) });
@@ -720,6 +745,10 @@
 
     openLightbox: function openLightbox(opts) {
       return lightboxHelper.openLightbox(opts);
+    },
+
+    openArtifact: function openArtifact(target, opts) {
+      return navHelper.openArtifact(target, opts);
     },
   };
 

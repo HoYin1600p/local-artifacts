@@ -25,6 +25,7 @@ from local_artifacts.core.models import (
     derive_display_badge,
 )
 from local_artifacts.core.security import (
+    ARTIFACT_ID_RE,
     escape_prompt_json,
     escape_prompt_xml,
     escape_script_json,
@@ -276,3 +277,21 @@ def test_token_verifiers_reject_unicode_digits_oversized_ts_and_enforce_boundari
     mtok = sign_media_token("sec", "art_1", expires_at_sec=2000, extra_secret="b1")
     assert verify_media_token("sec", "art_1", mtok, now_sec=2000, extra_secret="b1")
     assert not verify_media_token("sec", "art_1", mtok, now_sec=2001, extra_secret="b1")
+
+
+def test_artifact_id_regex_contract() -> None:
+    assert ARTIFACT_ID_RE.fullmatch("art_" + "0123456789abcdef")
+    assert ARTIFACT_ID_RE.fullmatch("art_" + "a" * 24)
+    assert ARTIFACT_ID_RE.fullmatch("art_" + "f" * 64)
+    for bad in (
+        "",
+        "art_short",
+        "art_" + "a" * 15,
+        "art_" + "a" * 65,
+        "art_" + "A" * 16,
+        "med_" + "a" * 16,
+        "art_" + "a" * 16 + "\n",
+        "../art_" + "a" * 16,
+        "art_" + "a" * 16 + "?x=1",
+    ):
+        assert ARTIFACT_ID_RE.fullmatch(bad) is None, f"Expected reject for {bad!r}"

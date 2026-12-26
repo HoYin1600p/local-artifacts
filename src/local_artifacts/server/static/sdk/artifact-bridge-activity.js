@@ -3,19 +3,41 @@
   "use strict";
 
   var MEDIA_TARGET_RE = /^med_[0-9a-f]{16,64}(?:\.(?:png|jpg|jpeg|webp|gif|mp4|webm|mov|mp3|wav|ogg))?$/i;
+  var ARTIFACT_ID_RE = /^art_[0-9a-f]{16,64}$/;
+  var USER_ACTIVATION_WINDOW_MS = 5000;
   var ACTIVITY_THROTTLE_MS = 1000;
   var LIGHTBOX_MAX_PAYLOAD_BYTES = 200 * 1024;
-  var NON_EDITABLE_INPUT_TYPES = {
-    button: true,
-    submit: true,
-    reset: true,
-    checkbox: true,
-    radio: true,
-    image: true,
-    hidden: true,
-  };
+  var NAV_ALLOWED_TARGETS = { "": true, _self: true, _top: true, _parent: true, _blank: true };
+  var NON_EDITABLE_INPUT_TYPES = { button: true, submit: true, reset: true, checkbox: true, radio: true, image: true, hidden: true };
   var INTERACTIVE_LIGHTBOX_SKIP_SELECTOR =
-    '[onclick], [role="button"], [tabindex]:not([tabindex="-1"]), a[href], a, button, summary, label, input, select, textarea';
+    '[onclick], [role="button"], [tabindex]:not([tabindex="-1"]), [data-artifact-id], a[href], a, button, summary, label, input, select, textarea';
+  var NESTED_INTERACTIVE_SELECTOR =
+    'button, input, select, textarea, label, summary, video[controls], audio[controls], [role="button"], [role="link"], [role="checkbox"], [role="switch"], [contenteditable]';
+
+  function parseArtifactTarget(rawTarget, parentOrigin, allowBareId) {
+    if (typeof rawTarget !== "string" || /[\x00-\x1f\x7f]/.test(rawTarget) || rawTarget.indexOf("\\") !== -1) {
+      return "";
+    }
+    var trimmed = rawTarget.trim();
+    if (!trimmed || trimmed.indexOf("?") !== -1 || trimmed.indexOf("#") !== -1 || trimmed.indexOf("..") !== -1 || trimmed.indexOf("%") !== -1) {
+      return "";
+    }
+    if (allowBareId && ARTIFACT_ID_RE.test(trimmed)) return trimmed;
+    if (trimmed.indexOf("/a/") === 0) {
+      var relId = trimmed.slice(3);
+      return ARTIFACT_ID_RE.test(relId) ? relId : "";
+    }
+    if (parentOrigin && /^https?:\/\//i.test(trimmed)) {
+      var slashIdx = trimmed.indexOf("/", trimmed.indexOf("://") + 3);
+      if (slashIdx === -1 || trimmed.slice(0, slashIdx).toLowerCase() !== parentOrigin.toLowerCase()) return "";
+      var pathPart = trimmed.slice(slashIdx);
+      if (pathPart.indexOf("/a/") === 0) {
+        var absId = pathPart.slice(3);
+        return ARTIFACT_ID_RE.test(absId) ? absId : "";
+      }
+    }
+    return "";
+  }
 
   function stripQueryFromUrl(rawUrl) {
     if (typeof rawUrl !== "string") {
@@ -78,19 +100,14 @@
       resolvedUrl = resolveMediaUrl(tokenlessSrc);
     }
     return {
-      media_id: mediaId,
-      artifact_id: artifactId,
+      media_id: mediaId, artifact_id: artifactId,
       filename: typeof m.filename === "string" ? m.filename : "",
       mime_type: typeof m.mime_type === "string" ? m.mime_type : "",
       size_bytes: typeof m.size_bytes === "number" && isFinite(m.size_bytes) ? m.size_bytes : 0,
       sha256: typeof m.sha256 === "string" ? m.sha256 : "",
-      src: tokenlessSrc,
-      url: resolvedUrl,
-      width: finiteOrNull(m.width),
-      height: finiteOrNull(m.height),
-      duration_ms: finiteOrNull(m.duration_ms),
-      created_at_ms:
-        typeof m.created_at_ms === "number" && isFinite(m.created_at_ms) ? m.created_at_ms : 0,
+      src: tokenlessSrc, url: resolvedUrl,
+      width: finiteOrNull(m.width), height: finiteOrNull(m.height), duration_ms: finiteOrNull(m.duration_ms),
+      created_at_ms: typeof m.created_at_ms === "number" && isFinite(m.created_at_ms) ? m.created_at_ms : 0,
     };
   }
 
@@ -173,6 +190,8 @@
     var activeMediaEls = new Set();
     var mediaObserver = null;
     var lastInteractionAt = 0;
+    var lastActivationAt = 0;
+    var activationConsumed = false;
     var lastActivityEmitAt = 0;
     var activityThrottleTimer = null;
     var activityTrailingPending = false;
@@ -325,6 +344,36 @@
       }
     }
 
+    function recordActivation(event) {
+      if (!isDisposed() && event && event.isTrusted === true) {
+        lastActivationAt = Date.now();
+        activationConsumed = false;
+      }
+    }
+
+    function consumeNavigationActivation() {
+      if (isDisposed() || activationConsumed) return false;
+      var now = Date.now();
+      var timerOk = lastActivationAt > 0 && now - lastActivationAt >= 0 && now - lastActivationAt <= USER_ACTIVATION_WINDOW_MS;
+      var nativeOk = Boolean(win && win.navigator && win.navigator.userActivation && win.navigator.userActivation.isActive === true);
+      if (timerOk || (nativeOk && lastActivationAt === 0)) {
+        lastActivationAt = 0;
+        activationConsumed = true;
+        return true;
+      }
+      return false;
+    }
+
+    function handlePointerDown(event) {
+      recordInteraction();
+      if (event && event.pointerType !== "touch") recordActivation(event);
+    }
+
+    function handleActivationInteraction(event) {
+      recordActivation(event);
+      recordInteraction();
+    }
+
     function handleFocusIn() {
       if (doc && typeof doc.hasFocus === "function") {
         try {
@@ -381,8 +430,10 @@
       doc.addEventListener("ended", handleMediaPlaybackStop, true);
       doc.addEventListener("emptied", handleMediaPlaybackStop, true);
       doc.addEventListener("error", handleMediaPlaybackStop, true);
-      doc.addEventListener("pointerdown", recordInteraction, true);
-      doc.addEventListener("keydown", recordInteraction, true);
+      doc.addEventListener("pointerdown", handlePointerDown, true);
+      doc.addEventListener("pointerup", handleActivationInteraction, true);
+      doc.addEventListener("keydown", handleActivationInteraction, true);
+      doc.addEventListener("click", recordActivation, true);
       doc.addEventListener("input", recordInteraction, true);
       doc.addEventListener("touchstart", recordInteraction, true);
       doc.addEventListener("wheel", recordInteraction, true);
@@ -401,11 +452,14 @@
 
     return {
       computeSnapshot: computeSnapshot,
+      consumeNavigationActivation: consumeNavigationActivation,
       syncReported: function syncReported(snap) {
         lastReportedEditing = snap.editing;
         lastReportedPlaying = snap.playingMedia;
       },
       dispose: function dispose() {
+        lastActivationAt = 0;
+        activationConsumed = false;
         stopMediaObserver();
         if (activityThrottleTimer !== null) {
           clearTimeout(activityThrottleTimer);
@@ -432,20 +486,18 @@
   }
 
   function closestMatching(el, selector) {
-    if (!el) {
-      return null;
-    }
-    if (typeof el.closest === "function") {
-      return el.closest(selector);
-    }
-    var cur = el;
+    var cur = el ? (el.nodeType === 3 ? el.parentNode : el) : null;
+    if (!cur) return null;
+    if (typeof cur.closest === "function") return cur.closest(selector);
     while (cur && cur.nodeType === 1) {
-      if (typeof cur.matches === "function" && cur.matches(selector)) {
-        return cur;
-      }
+      if (typeof cur.matches === "function" && cur.matches(selector)) return cur;
       cur = cur.parentNode;
     }
     return null;
+  }
+
+  function isExplicitLightboxImg(el) {
+    return Boolean(el && String(el.tagName || "").toUpperCase() === "IMG" && el.hasAttribute && el.hasAttribute("data-lightbox") && !el.hasAttribute("data-no-lightbox") && !closestMatching(el, "[data-no-lightbox]"));
   }
 
   function hasInteractiveSelfAttrs(el) {
@@ -583,8 +635,9 @@
         return;
       }
       var target = event.target;
-      if (!isEligibleLightboxImg(target)) {
-        return;
+      if (!isEligibleLightboxImg(target)) return;
+      if (typeof event.preventDefault === "function" && target.hasAttribute && target.hasAttribute("data-lightbox") && closestMatching(target, "a, [data-artifact-id]")) {
+        event.preventDefault();
       }
       var groupName =
         target.getAttribute && target.getAttribute("data-lightbox-group")
@@ -625,18 +678,100 @@
     };
   }
 
+  function makeBridgeError(code, message) {
+    var err = new Error(message);
+    err.code = code;
+    return err;
+  }
+
+  function hasInteractiveBetween(el, trigger) {
+    var cur = el;
+    while (cur && cur !== trigger && cur.nodeType === 1) {
+      if (typeof cur.matches === "function" && cur.matches(NESTED_INTERACTIVE_SELECTOR)) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function resolveTriggerNavigation(trigger, parentOrigin) {
+    var hasAttr = typeof trigger.hasAttribute === "function";
+    var getAttr = typeof trigger.getAttribute === "function";
+    var isAnchor = String(trigger.tagName || "").toUpperCase() === "A";
+    var rawTarget = getAttr ? String(trigger.getAttribute("target") || "").trim().toLowerCase() : "";
+    if (isAnchor && ((hasAttr && trigger.hasAttribute("download")) || !Object.prototype.hasOwnProperty.call(NAV_ALLOWED_TARGETS, rawTarget))) {
+      return null;
+    }
+    var newTab = Boolean((hasAttr && trigger.hasAttribute("data-artifact-new-tab")) || rawTarget === "_blank");
+    if (hasAttr && trigger.hasAttribute("data-artifact-id")) {
+      var cleanId = getAttr ? String(trigger.getAttribute("data-artifact-id") || "").trim() : "";
+      return ARTIFACT_ID_RE.test(cleanId) ? { artifactId: cleanId, newTab: newTab } : null;
+    }
+    if (!isAnchor || !getAttr) return null;
+    var parsedId = parseArtifactTarget(trigger.getAttribute("href"), parentOrigin, false);
+    return parsedId ? { artifactId: parsedId, newTab: newTab } : null;
+  }
+
+  function createNavigationHelper(opts) {
+    var doc = opts.document;
+    var parentOrigin = opts.parentOrigin || "";
+    var currentArtifactId = opts.artifactId || "";
+    var isDisposed = opts.isDisposed;
+    var consumeNavigationActivation = opts.consumeNavigationActivation;
+    var waitForPendingWrites = opts.waitForPendingWrites;
+    var requestHost = opts.requestHost;
+    var notifyFn = opts.notify;
+
+    function openArtifact(target, navOpts) {
+      if (isDisposed()) return Promise.reject(makeBridgeError("BRIDGE_DISPOSED", "ArtifactBridge disposed"));
+      var targetId = parseArtifactTarget(target, parentOrigin, true);
+      if (!targetId) return Promise.reject(makeBridgeError("INVALID_ARTIFACT_ID", "Invalid artifact target"));
+      if (!consumeNavigationActivation()) return Promise.reject(makeBridgeError("USER_ACTIVATION_REQUIRED", "User activation required"));
+      var newTab = Boolean(navOpts && navOpts.newTab);
+      function drainAndSend(remaining) {
+        if (isDisposed()) return Promise.reject(makeBridgeError("BRIDGE_DISPOSED", "ArtifactBridge disposed"));
+        var pending = remaining > 0 && typeof waitForPendingWrites === "function" ? waitForPendingWrites() : null;
+        if (pending) {
+          return pending.then(
+            function () { return drainAndSend(remaining - 1); },
+            function () { return Promise.reject(makeBridgeError("WRITE_FAILED", "Pending write failed before navigation")); }
+          );
+        }
+        return requestHost("bridge.open_artifact", { artifactId: targetId, newTab: newTab }, 60000);
+      }
+      return !newTab && targetId !== currentArtifactId ? drainAndSend(8) : drainAndSend(0);
+    }
+
+    function handleClick(event) {
+      if (!event || event.defaultPrevented || isDisposed() || event.isTrusted !== true) return;
+      if ((event.button !== undefined && event.button !== 0) || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var el = event.target && event.target.nodeType === 3 ? event.target.parentNode : event.target;
+      if (!el || closestMatching(el, "[data-no-open-artifact]") || isExplicitLightboxImg(el)) return;
+      var trigger = closestMatching(el, "[data-artifact-id], a[href]");
+      if (!trigger || hasInteractiveBetween(el, trigger)) return;
+      if (trigger.disabled === true || (trigger.getAttribute && trigger.getAttribute("aria-disabled") === "true")) return;
+      var nav = resolveTriggerNavigation(trigger, parentOrigin);
+      if (!nav) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      openArtifact(nav.artifactId, { newTab: nav.newTab }).catch(function (err) {
+        if (err && err.code === "USER_CANCELLED") return;
+        if (typeof notifyFn === "function") {
+          notifyFn("Could not open artifact: " + (err && err.message ? err.message : "navigation failed"), "warning");
+        }
+      });
+    }
+
+    if (doc && typeof doc.addEventListener === "function") doc.addEventListener("click", handleClick, false);
+    return { openArtifact: openArtifact };
+  }
+
   Object.defineProperty(window, "__laBridgeInternals", {
     value: {
-      stripQueryFromUrl: stripQueryFromUrl,
-      toCanonicalMediaSrc: toCanonicalMediaSrc,
-      normalizeMediaItem: normalizeMediaItem,
-      normalizeMediaList: normalizeMediaList,
-      isEditableElement: isEditableElement,
-      createActivityTracker: createActivityTracker,
-      createLightboxHelper: createLightboxHelper,
+      stripQueryFromUrl: stripQueryFromUrl, toCanonicalMediaSrc: toCanonicalMediaSrc,
+      normalizeMediaItem: normalizeMediaItem, normalizeMediaList: normalizeMediaList,
+      isEditableElement: isEditableElement, parseArtifactTarget: parseArtifactTarget,
+      createActivityTracker: createActivityTracker, createLightboxHelper: createLightboxHelper,
+      createNavigationHelper: createNavigationHelper,
     },
-    configurable: true,
-    enumerable: false,
-    writable: false,
+    configurable: true, enumerable: false, writable: false,
   });
 })();
