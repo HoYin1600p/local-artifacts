@@ -350,3 +350,5 @@ Hosted storage stays on your own host and tailnet; interactive submissions forwa
 Released under the [MIT License](LICENSE).
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/hoyin1600p-local-artifacts-gmp7k4?v=65f965e4e1b8981261071f5da97fcdfa)](https://m8ven.ai/mcp/hoyin1600p-local-artifacts-gmp7k4?s=readme)
+
+<!-- m8ven-verify: 6b3659adcc7aa10892d890de199d19dd731e4671acd39ffacf04faa6 -->
